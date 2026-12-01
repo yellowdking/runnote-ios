@@ -16,6 +16,7 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // RunNoteCore
             .deletingLastPathComponent() // Packages
+            .deletingLastPathComponent() // repoRoot
         let fixtureURL = repoRoot
             .appendingPathComponent("Tests")
             .appendingPathComponent("Fixtures")
