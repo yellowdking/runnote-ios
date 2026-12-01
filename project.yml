@@ -1,0 +1,61 @@
+name: RunNote
+
+options:
+  bundleIdPrefix: com.yellowdking
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+packages:
+  SyncToolSDK:
+    path: Packages/SyncToolSDK
+  RunNoteCore:
+    path: Packages/RunNoteCore
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  RunNote:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: RunNoteApp/Sources
+    resources:
+      - path: RunNoteApp/Resources/Assets.xcassets
+      - path: RunNoteApp/WebCanvas
+        type: folder
+    dependencies:
+      - package: RunNoteCore
+        product: RunNoteCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yellowdking.runnote
+        PRODUCT_NAME: RunNote
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "10000"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: RunNoteApp/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+
+schemes:
+  RunNote:
+    build:
+      targets:
+        RunNote: all
+    run:
+      config: Debug
+    archive:
+      config: Release
