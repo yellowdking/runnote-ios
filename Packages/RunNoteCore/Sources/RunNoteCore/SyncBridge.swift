@@ -1,0 +1,879 @@
+import CryptoKit
+import Foundation
+import SyncToolSDK
+
+// MARK: - High-Level Multi-Device E2EE Sync Bridge
+
+public final class SyncBridge: @unchecked Sendable {
+    public enum RelayMode: String, Codable, Sendable {
+        case builtin
+        case custom
+    }
+
+    public struct RelayPingResult: Sendable, Equatable {
+        public let ok: Bool
+        public let latencyMs: Int64
+        public let statusText: String
+        public let error: String
+
+        public init(ok: Bool, latencyMs: Int64 = 0, statusText: String = "", error: String = "") {
+            self.ok = ok
+            self.latencyMs = latencyMs
+            self.statusText = statusText
+            self.error = error
+        }
+    }
+
+    public struct RelayStatus: Sendable, Equatable {
+        public let mode: RelayMode
+        public let hasBuiltin: Bool
+        public let customUriSet: Bool
+        public let deviceLabel: String
+        public let deviceId: String
+        public let deviceCount: Int
+        public let configured: Bool
+        public let statusText: String
+
+        public init(
+            mode: RelayMode,
+            hasBuiltin: Bool,
+            customUriSet: Bool,
+            deviceLabel: String,
+            deviceId: String,
+            deviceCount: Int,
+            configured: Bool,
+            statusText: String
+        ) {
+            self.mode = mode
+            self.hasBuiltin = hasBuiltin
+            self.customUriSet = customUriSet
+            self.deviceLabel = deviceLabel
+            self.deviceId = deviceId
+            self.deviceCount = deviceCount
+            self.configured = configured
+            self.statusText = statusText
+        }
+    }
+
+    public struct PairedDevice: Codable, Sendable, Equatable, Identifiable {
+        public var id: String { deviceId }
+        public let deviceId: String
+        public let label: String
+        public let platform: String
+        public let pairedAt: Int64
+
+        public init(deviceId: String, label: String, platform: String, pairedAt: Int64) {
+            self.deviceId = deviceId
+            self.label = label
+            self.platform = platform
+            self.pairedAt = pairedAt
+        }
+    }
+
+    public struct InboxItem: Sendable, Equatable, Identifiable {
+        public var id: String { itemId }
+        public let itemId: String
+        public let noteId: String
+        public let title: String
+        public let noteType: String
+        public let senderDeviceId: String
+        public let senderLabel: String
+        public let senderPlatform: String
+        public let totalBytes: Int64
+        public let createdAt: Int64
+        public let expiresAt: Int64
+        public let updatedAt: String
+
+        public init(
+            itemId: String,
+            noteId: String,
+            title: String,
+            noteType: String,
+            senderDeviceId: String,
+            senderLabel: String,
+            senderPlatform: String,
+            totalBytes: Int64,
+            createdAt: Int64,
+            expiresAt: Int64,
+            updatedAt: String
+        ) {
+            self.itemId = itemId
+            self.noteId = noteId
+            self.title = title
+            self.noteType = noteType
+            self.senderDeviceId = senderDeviceId
+            self.senderLabel = senderLabel
+            self.senderPlatform = senderPlatform
+            self.totalBytes = totalBytes
+            self.createdAt = createdAt
+            self.expiresAt = expiresAt
+            self.updatedAt = updatedAt
+        }
+    }
+
+    public struct SendNoteResult: Sendable, Equatable {
+        public let msgId: String
+        public let itemId: String
+        public let mode: String
+        public let totalBytes: Int64
+        public let peerLabel: String
+        public let summary: NoteSummary?
+
+        public init(msgId: String, itemId: String, mode: String, totalBytes: Int64, peerLabel: String, summary: NoteSummary?) {
+            self.msgId = msgId
+            self.itemId = itemId
+            self.mode = mode
+            self.totalBytes = totalBytes
+            self.peerLabel = peerLabel
+            self.summary = summary
+        }
+    }
+
+    public struct PairOfferInfo: Sendable, Equatable {
+        public let roomId: String
+        public let displayCode: String
+        public let pairUri: String
+        public let qrSvg: String
+        public let qrMatrix: [[Bool]]
+        public let mode: Int
+        public let expiresAt: Int64
+
+        public init(roomId: String, displayCode: String, pairUri: String, qrSvg: String, qrMatrix: [[Bool]], mode: Int, expiresAt: Int64) {
+            self.roomId = roomId
+            self.displayCode = displayCode
+            self.pairUri = pairUri
+            self.qrSvg = qrSvg
+            self.qrMatrix = qrMatrix
+            self.mode = mode
+            self.expiresAt = expiresAt
+        }
+    }
+
+    public enum SmartAcceptResult: Sendable {
+        case paired(device: PairedDevice, pulledNotes: [IncomingMergeResult])
+        case received(merged: IncomingMergeResult)
+    }
+
+    public static let defaultDeviceLabel: String = "润记 iOS"
+    public static let relayDeployCommand: String =
+        "# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）\n" +
+        "docker run --rm -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest init\n\n" +
+        "# 2. 后台启动中继服务（放行 TCP 54843）\n" +
+        "docker run -d --name synctool-relay --restart unless-stopped -p 54843:54843 -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -e SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true -v synctool_data:/data bbplin/synctool:latest"
+
+    private static let builtinAppId = Data("com.yellowdking.runnote".utf8)
+    private static let builtinRelayDomain = Data("runnote:builtin-relay:v1".utf8)
+    private static let builtinRelaySealedHex =
+        "cfedaa5c6277ab54cfead09855a52b7dbcc45216bf7fdf988928a66125594e0c" +
+        "bbdb79883aec9abe9efdc876452a7ddf537d06d34f5365aefa3445b08319c140" +
+        "5f7755e0f2e62fbd7a5d9fc620173a8076c9a9c15d08d58bfee3a1cf98ca7852" +
+        "e16314805413dd191564cadcf16d8ea9a8f7bfedf697e91ae87500cd7bce132f" +
+        "7a8088ec4c2ec62290a460d24beeda6b8a7cc2bcb897c41b5178e766e8e11b89" +
+        "a880d834432e5e13efdc7996eb"
+
+    private static let relayExtractRegex = try! NSRegularExpression(pattern: #"synctool://relay[^\s"'`<>|;]+"#, options: [.caseInsensitive])
+    private static let pairExtractRegex = try! NSRegularExpression(pattern: #"synctool://(?:pair|oneshot)[^\s"'`<>|;]+"#, options: [.caseInsensitive])
+    private static let trimUriPunctuation = CharacterSet(charactersIn: " \t\r\n'\"`<>.,;)]}")
+
+    private static let errorCodeMap: [String: String] = [
+        "ERR_BAD_REQUEST": "请求参数无效",
+        "ERR_URI_INVALID": "链接格式不正确",
+        "ERR_RELAY_UNREACHABLE": "无法连接中继服务",
+        "ERR_TLS_PIN_MISMATCH": "中继证书校验未通过",
+        "ERR_TLS_CERT_INVALID": "中继证书无效",
+        "ERR_AUTH_FAILED": "中继认证失败",
+        "ERR_UNAUTHORIZED_TOKEN": "设备授权已失效，请重新配对",
+        "ERR_DEVICE_UNTRUSTED": "设备未配对或已被移除",
+        "ERR_HANDSHAKE_TIMEOUT": "等待对方响应超时",
+        "ERR_PIPE_PEER_TIMEOUT": "等待接收方超时",
+        "ERR_SAS_MISMATCH": "核验码不匹配，已取消",
+        "ERR_ROOM_BURNED": "配对会话已失效，请重试",
+        "ERR_ROOM_BUSY": "房间已被占用，请重试",
+        "ERR_NOT_FOUND": "未找到对应记录或已过期",
+        "ERR_SPOOL_DISABLED": "中继未开启离线暂存",
+        "ERR_OFFLINE_QUOTA_EXCEEDED": "暂存空间不足",
+        "ERR_RATE_LIMITED": "操作过于频繁，请稍后再试",
+        "ERR_CLOCK_SKEW": "本机系统时间偏差过大",
+        "ERR_KEYSTORE_ERROR": "同步配置异常，请重新配置中继",
+        "ERR_CANCELLED": "已取消",
+        "ERR_CRYPTO_DECRYPT_FAILED": "数据校验失败",
+        "ERR_CRYPTO_SIGNATURE_INVALID": "签名校验失败",
+        "ERR_CRYPTO_HANDSHAKE_FAILED": "连接建立失败，请重试",
+        "ERR_HASH_MISMATCH": "文件完整性校验失败",
+        "ERR_MSG_REPLAY_DETECTED": "重复消息已忽略",
+        "ERR_REPLAY_DETECTED": "重复消息已忽略",
+        "ERR_DOWNLOAD_LIMIT_EXCEEDED": "接收次数已达上限",
+        "ERR_INVALID_STATE": "当前状态不可执行此操作",
+        "ERR_CONFLICT": "状态冲突，请重试",
+        "ERR_CHUNK_TOO_LARGE": "单次数据过大",
+        "ERR_STREAM_TRUNCATED": "数据接收不完整，请重试",
+        "ERR_UNSUPPORTED_VERSION": "组件版本不兼容，请升级",
+        "ERR_INTERRUPTED_RESUMABLE": "传输中断，可重试继续",
+        "ERR_MANIFEST_INVALID": "同步数据格式异常",
+        "ERR_STORAGE_IO": "本地读写失败"
+    ]
+
+    private let vault: VaultManager
+    private let keyStore: VaultSyncKeyStore
+    private let tempDir: URL?
+    private let lockObj = NSLock()
+    private var cachedClient: SyncClient?
+    private var cachedRelayUri: String = ""
+    private var cachedDeviceLabel: String = ""
+    private var activeRoomCancel: (@Sendable () -> Void)?
+
+    public init(vault: VaultManager, tempDir: URL? = nil) {
+        self.vault = vault
+        self.keyStore = VaultSyncKeyStore(vault: vault)
+        self.tempDir = tempDir
+    }
+
+    // MARK: - Sealed Built-in Relay Unsealing
+
+    internal static func unsealBuiltinRelayUri() -> String {
+        guard let raw = hexDecode(builtinRelaySealedHex), !raw.isEmpty else { return "" }
+        var stream = Data()
+        var ctr: UInt32 = 0
+        let symKey = SymmetricKey(data: builtinAppId)
+        while stream.count < raw.count {
+            var ctrBE = ctr.bigEndian
+            var msg = Data(builtinRelayDomain)
+            Swift.withUnsafeBytes(of: &ctrBE) { msg.append(contentsOf: $0) }
+            let mac = HMAC<SHA256>.authenticationCode(for: msg, using: symKey)
+            stream.append(contentsOf: mac)
+            ctr &+= 1
+        }
+        var out = [UInt8](repeating: 0, count: raw.count)
+        for i in 0..<raw.count { out[i] = raw[i] ^ stream[i] }
+        return (String(bytes: out, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static var hasBuiltinRelay: Bool {
+        !unsealBuiltinRelayUri().isEmpty
+    }
+
+    internal static func extractRelayUri(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        guard let m = relayExtractRegex.firstMatch(in: trimmed, options: [], range: range),
+              let r = Range(m.range, in: trimmed) else { return "" }
+        let cand = String(trimmed[r]).trimmingCharacters(in: trimUriPunctuation)
+        return cand.lowercased().hasPrefix("synctool://relay") ? cand : ""
+    }
+
+    internal static func extractPairInput(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if let m = pairExtractRegex.firstMatch(in: trimmed, options: [], range: range),
+           let r = Range(m.range, in: trimmed) {
+            return String(trimmed[r]).trimmingCharacters(in: trimUriPunctuation)
+        }
+        return trimmed.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n'\"`<>"))
+    }
+
+    private static func mapError(_ error: Error, fallback: String = "同步操作失败") -> SyncUserError {
+        if let ue = error as? SyncUserError { return ue }
+        if let se = error as? SyncError {
+            let msg = errorCodeMap[se.wireCode] ?? errorCodeMap[se.code.rawValue] ?? fallback
+            return SyncUserError(code: se.wireCode, message: msg)
+        }
+        if error is CancellationError {
+            return SyncUserError(code: "ERR_CANCELLED", message: "已取消")
+        }
+        if let ve = error as? VaultError {
+            return SyncUserError(code: "ERR_VAULT", message: ve.errorDescription ?? fallback)
+        }
+        return SyncUserError(code: "ERR_SYNC", message: fallback)
+    }
+
+    private static func unixTsToIso(_ ts: Int64) -> String {
+        guard ts > 0 else { return "" }
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+
+    // MARK: - Client Management
+
+    private func resolveClient(overrideRelay: RelayProfile? = nil, labelOverride: String = "") async throws -> SyncClient {
+        guard vault.isUnlocked else { throw VaultError.locked }
+        let cfg = try await keyStore.getRelayConfig()
+        let cleanOverrideLabel = labelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effLabel = cleanOverrideLabel.isEmpty ? cfg.label : String(cleanOverrideLabel.prefix(64))
+        if !cleanOverrideLabel.isEmpty && cleanOverrideLabel != cfg.label {
+            try await keyStore.setLocalLabel(effLabel)
+        }
+
+        if let customProfile = overrideRelay {
+            try await keyStore.saveRelayProfile(customProfile)
+            return try SyncClient(
+                relay: customProfile,
+                keyStore: keyStore,
+                appId: NoteParcelCodec.appId,
+                deviceLabel: effLabel,
+                platform: "ios",
+                tempDir: tempDir
+            )
+        }
+
+        let targetUri: String
+        if cfg.mode == .custom {
+            guard !cfg.customUri.isEmpty else {
+                throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置自定义中继")
+            }
+            targetUri = cfg.customUri
+        } else {
+            targetUri = Self.unsealBuiltinRelayUri()
+            guard !targetUri.isEmpty else {
+                throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置同步中继")
+            }
+        }
+
+        lockObj.lock()
+        if let existing = cachedClient, cachedRelayUri == targetUri, cachedDeviceLabel == effLabel {
+            lockObj.unlock()
+            return existing
+        }
+        let stale = cachedClient
+        cachedClient = nil
+        lockObj.unlock()
+        if let s = stale { await s.close() }
+
+        let profile = try SyncUri.parseRelayUri(targetUri)
+        try await keyStore.saveRelayProfile(profile)
+        let fresh = try SyncClient(
+            relay: profile,
+            keyStore: keyStore,
+            appId: NoteParcelCodec.appId,
+            deviceLabel: effLabel,
+            platform: "ios",
+            tempDir: tempDir
+        )
+        lockObj.lock()
+        cachedClient = fresh
+        cachedRelayUri = targetUri
+        cachedDeviceLabel = effLabel
+        lockObj.unlock()
+        return fresh
+    }
+
+    private func invalidateCachedClient() async {
+        let stale: SyncClient? = {
+            lockObj.lock()
+            defer { lockObj.unlock() }
+            let c = cachedClient
+            cachedClient = nil
+            cachedRelayUri = ""
+            cachedDeviceLabel = ""
+            return c
+        }()
+        if let s = stale { await s.close() }
+    }
+
+    // MARK: - Relay Configuration & Status
+
+    public func getRelayStatus() async -> RelayStatus {
+        let hasBuiltin = Self.hasBuiltinRelay
+        guard vault.isUnlocked, let cfg = try? await keyStore.getRelayConfig() else {
+            return RelayStatus(
+                mode: .builtin,
+                hasBuiltin: hasBuiltin,
+                customUriSet: false,
+                deviceLabel: Self.defaultDeviceLabel,
+                deviceId: "",
+                deviceCount: 0,
+                configured: hasBuiltin,
+                statusText: hasBuiltin ? "官方默认中继" : "未配置中继"
+            )
+        }
+        let customSet = !cfg.customUri.isEmpty
+        let configured = (cfg.mode == .builtin) ? hasBuiltin : customSet
+        let statusText: String
+        if cfg.mode == .builtin {
+            statusText = hasBuiltin ? "官方默认中继" : "未配置中继"
+        } else {
+            statusText = customSet ? "自定义中继" : "未配置自定义中继"
+        }
+        return RelayStatus(
+            mode: cfg.mode,
+            hasBuiltin: hasBuiltin,
+            customUriSet: customSet,
+            deviceLabel: cfg.label,
+            deviceId: cfg.deviceId,
+            deviceCount: cfg.deviceCount,
+            configured: configured,
+            statusText: statusText
+        )
+    }
+
+    public func useDefaultRelay(deviceLabel: String = "") async -> RelayPingResult {
+        do {
+            try await keyStore.setRelayMode(mode: .builtin, customUri: "", deviceLabel: deviceLabel)
+            await invalidateCachedClient()
+            return await ping()
+        } catch {
+            let mapped = Self.mapError(error, fallback: "切换默认中继失败")
+            return RelayPingResult(ok: false, error: mapped.message)
+        }
+    }
+
+    public func configureCustomRelay(rawUri: String, deviceLabel: String = "") async -> RelayPingResult {
+        let extracted = Self.extractRelayUri(rawUri)
+        guard !extracted.isEmpty else {
+            return RelayPingResult(ok: false, error: "链接格式不正确")
+        }
+        do {
+            let profile = try SyncUri.parseRelayUri(extracted)
+            let normalizedUri = try SyncUri.formatRelayUri(profile)
+            try await keyStore.setRelayMode(mode: .custom, customUri: normalizedUri, deviceLabel: deviceLabel)
+            await invalidateCachedClient()
+            let res = await ping()
+            if res.ok {
+                if let client = try? await resolveClient() {
+                    _ = try? await client.registerMailbox()
+                }
+            }
+            return res
+        } catch {
+            let mapped = Self.mapError(error, fallback: "配置中继失败")
+            return RelayPingResult(ok: false, error: mapped.message)
+        }
+    }
+
+    public func setDeviceLabel(_ label: String) async {
+        try? await keyStore.setLocalLabel(label)
+        await invalidateCachedClient()
+    }
+
+    public func ping() async -> RelayPingResult {
+        do {
+            let client = try await resolveClient()
+            let pong = try await client.ping()
+            let ms = max(1, pong.rttMs)
+            return RelayPingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
+        } catch {
+            let mapped = Self.mapError(error, fallback: "无法连接中继服务")
+            return RelayPingResult(ok: false, error: mapped.message)
+        }
+    }
+
+    // MARK: - Device Management
+
+    public func listDevices() async -> [PairedDevice] {
+        guard vault.isUnlocked, let cards = try? await keyStore.listDevices() else { return [] }
+        return cards.map {
+            PairedDevice(deviceId: $0.deviceId, label: $0.label, platform: $0.platform, pairedAt: $0.pairedAt)
+        }
+    }
+
+    public func removeDevice(deviceId: String) async throws {
+        do {
+            let client = try await resolveClient()
+            try await client.revokeDevice(deviceId: deviceId)
+        } catch {
+            try? await keyStore.deleteDevice(deviceId)
+        }
+    }
+
+    // MARK: - Pairing, One-Shot Send & Smart Accept
+
+    private func runCancellableRoom<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let task = Task<T, Error> {
+            try await operation()
+        }
+        lockObj.lock()
+        let prevCancel = activeRoomCancel
+        activeRoomCancel = { task.cancel() }
+        lockObj.unlock()
+        prevCancel?()
+
+        defer {
+            lockObj.lock()
+            activeRoomCancel = nil
+            lockObj.unlock()
+        }
+        do {
+            return try await task.value
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let se as SyncError where se.code == .errCancelled {
+            throw CancellationError()
+        } catch {
+            throw Self.mapError(error)
+        }
+    }
+
+    public func pairOffer(
+        mode: Int = 1,
+        deviceLabel: String = "",
+        includeRelay: Bool = true,
+        onOfferReady: @escaping @Sendable (PairOfferInfo) async -> Void,
+        onSasInputRequired: (@Sendable () async throws -> String)? = nil,
+        onSasConfirmRequired: (@Sendable (String) async throws -> Bool)? = nil
+    ) async throws -> PairedDevice {
+        try await runCancellableRoom {
+            let client = try await self.resolveClient(labelOverride: deviceLabel)
+            let opts = PairOptions(
+                mode: mode,
+                label: deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+                includeRelay: includeRelay,
+                ttlSec: 300,
+                onOfferReady: { rawOffer in
+                    let matrix = (try? QrCodeGenerator.encodeMatrix(rawOffer.pairUri)) ?? []
+                    let svg = (try? QrCodeGenerator.encodeSVG(rawOffer.pairUri)) ?? ""
+                    await onOfferReady(
+                        PairOfferInfo(
+                            roomId: rawOffer.roomId,
+                            displayCode: rawOffer.displayCode,
+                            pairUri: rawOffer.pairUri,
+                            qrSvg: svg,
+                            qrMatrix: matrix,
+                            mode: rawOffer.mode,
+                            expiresAt: rawOffer.expiresAt
+                        )
+                    )
+                },
+                onSASInput: onSasInputRequired,
+                onSASConfirm: onSasConfirmRequired
+            )
+            let card = try await client.initiateDeviceBind(options: opts)
+            _ = try? await client.registerMailbox()
+            return PairedDevice(deviceId: card.deviceId, label: card.label, platform: card.platform, pairedAt: card.pairedAt)
+        }
+    }
+
+    public func sendOneShotOffer(
+        noteId: String,
+        mode: Int = 1,
+        includeRelay: Bool = true,
+        onOfferReady: @escaping @Sendable (PairOfferInfo) async -> Void,
+        onSasInputRequired: (@Sendable () async throws -> String)? = nil
+    ) async throws -> SendNoteResult {
+        try await runCancellableRoom {
+            let client = try await self.resolveClient()
+            let identity = try await client.getIdentity()
+            let note = try self.vault.getNote(noteId: noteId)
+            let ocrText = (try? self.vault.getNoteOcrText(noteId: noteId)) ?? note.syncMeta.ocrText
+            let (parcelInput, _) = try NoteParcelCodec.encodeParcel(note: note, ocrText: ocrText, originDeviceId: identity.deviceId, vault: self.vault)
+
+            let opts = PairOptions(
+                mode: mode,
+                includeRelay: includeRelay,
+                ttlSec: 300,
+                onOfferReady: { rawOffer in
+                    let matrix = (try? QrCodeGenerator.encodeMatrix(rawOffer.pairUri)) ?? []
+                    let svg = (try? QrCodeGenerator.encodeSVG(rawOffer.pairUri)) ?? ""
+                    await onOfferReady(
+                        PairOfferInfo(
+                            roomId: rawOffer.roomId,
+                            displayCode: rawOffer.displayCode,
+                            pairUri: rawOffer.pairUri,
+                            qrSvg: svg,
+                            qrMatrix: matrix,
+                            mode: rawOffer.mode,
+                            expiresAt: rawOffer.expiresAt
+                        )
+                    )
+                },
+                onSASInput: onSasInputRequired
+            )
+            let res = try await client.startOneShotSend(parcel: parcelInput, options: opts)
+            return SendNoteResult(
+                msgId: res.msgId,
+                itemId: res.itemId,
+                mode: res.mode,
+                totalBytes: res.totalBytes,
+                peerLabel: "接收方",
+                summary: nil
+            )
+        }
+    }
+
+    public func acceptSmartInput(
+        rawInput: String,
+        deviceLabel: String = "",
+        onSasConfirmRequired: (@Sendable (String) async throws -> Bool)? = nil,
+        onStatusHint: (@Sendable (String) async -> Void)? = nil
+    ) async throws -> SmartAcceptResult {
+        try await runCancellableRoom {
+            let cleanInput = Self.extractPairInput(rawInput)
+            guard !cleanInput.isEmpty else {
+                throw SyncUserError(code: "ERR_URI_INVALID", message: "请输入配对码或扫描二维码")
+            }
+
+            let embeddedRelay = try? SyncUri.extractRelayFromPairUri(cleanInput)
+            let tempClient = try await self.resolveClient(overrideRelay: embeddedRelay, labelOverride: deviceLabel)
+            defer {
+                if embeddedRelay != nil {
+                    Task { await tempClient.close() }
+                }
+            }
+
+            await onStatusHint?("正在连接…")
+            let pairOpts = PairOptions(
+                label: deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+                onSASConfirm: onSasConfirmRequired
+            )
+            let recvOpts = ReceiveOptions(
+                onSASConfirm: onSasConfirmRequired,
+                appId: NoteParcelCodec.appId,
+                autoAck: true
+            )
+
+            let outcome = try await tempClient.acceptAnyRoom(
+                pairInput: cleanInput,
+                pairOptions: pairOpts,
+                receiveOptions: recvOpts
+            )
+
+            switch outcome {
+            case .paired(let card):
+                _ = try? await tempClient.registerMailbox()
+                let pairedDevice = PairedDevice(
+                    deviceId: card.deviceId,
+                    label: card.label,
+                    platform: card.platform,
+                    pairedAt: card.pairedAt
+                )
+                await onStatusHint?("已配对，正在同步笔记…")
+                var pulled: [IncomingMergeResult] = []
+                for attempt in 0..<4 {
+                    if Task.isCancelled { break }
+                    if let batch = try? await self.pullInboxFromClient(tempClient), !batch.isEmpty {
+                        pulled.append(contentsOf: batch)
+                        break
+                    }
+                    if attempt < 3 {
+                        try? await Task.sleep(nanoseconds: 1_300_000_000)
+                    }
+                }
+                return .paired(device: pairedDevice, pulledNotes: pulled)
+
+            case .received(let parcel):
+                guard let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: self.vault) else {
+                    throw SyncUserError(code: "ERR_MANIFEST_INVALID", message: "同步数据格式异常")
+                }
+                return .received(merged: merged)
+            }
+        }
+    }
+
+    // MARK: - Spool Send & Inbox Pull
+
+    public func sendNote(noteId: String, toDeviceId: String) async throws -> SendNoteResult {
+        do {
+            let client = try await resolveClient()
+            let identity = try await client.getIdentity()
+            let cleanPeerId = toDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let peerCard = try await keyStore.getDevice(cleanPeerId)
+            let peerLabel = peerCard?.label ?? "已配对设备"
+            let peerPlatform = peerCard?.platform ?? ""
+
+            let note = try vault.getNote(noteId: noteId)
+            let ocrText = (try? vault.getNoteOcrText(noteId: noteId)) ?? note.syncMeta.ocrText
+            let (parcelInput, inlineMeta) = try NoteParcelCodec.encodeParcel(note: note, ocrText: ocrText, originDeviceId: identity.deviceId, vault: vault)
+
+            let res = try await client.sendToPeer(
+                targetDeviceId: cleanPeerId,
+                parcel: parcelInput,
+                options: SendOptions(deliveryMode: DeliveryMode.spool)
+            )
+            let updatedSummary = try? vault.recordNoteSynced(
+                noteId: noteId,
+                peerId: cleanPeerId,
+                peerLabel: peerLabel,
+                peerPlatform: peerPlatform,
+                syncedHash: inlineMeta.localContentHash,
+                peerLastHash: inlineMeta.contentHash,
+                syncedRev: inlineMeta.rev,
+                localDeviceId: identity.deviceId
+            )
+            return SendNoteResult(
+                msgId: res.msgId,
+                itemId: res.itemId,
+                mode: res.mode,
+                totalBytes: res.totalBytes,
+                peerLabel: peerLabel,
+                summary: updatedSummary
+            )
+        } catch {
+            throw Self.mapError(error, fallback: "发送笔记失败")
+        }
+    }
+
+    public func pushNoteToAutoPeers(noteId: String) async -> [Result<SendNoteResult, Error>] {
+        guard vault.isUnlocked,
+              let note = try? vault.getNote(noteId: noteId) else {
+            return []
+        }
+        let activeDevices = await listDevices()
+        let activeIds = Set(activeDevices.map { $0.deviceId.lowercased() })
+        let targetPeerIds = note.syncMeta.peers.compactMap { (peerId, info) -> String? in
+            let low = peerId.lowercased()
+            return (info.autoPush && activeIds.contains(low)) ? low : nil
+        }
+        guard !targetPeerIds.isEmpty else { return [] }
+
+        var results: [Result<SendNoteResult, Error>] = []
+        for pid in targetPeerIds {
+            do {
+                let sent = try await sendNote(noteId: noteId, toDeviceId: pid)
+                results.append(.success(sent))
+            } catch {
+                results.append(.failure(error))
+            }
+        }
+        return results
+    }
+
+    public func listInbox() async throws -> [InboxItem] {
+        do {
+            let client = try await resolveClient()
+            let previews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
+            return previews.map { p in
+                let inline = p.manifest.inlinePayload
+                let noteId = inline?["noteId"]?.stringValue ?? ""
+                let title = inline?["title"]?.stringValue ?? "同步笔记"
+                let noteType = inline?["noteType"]?.stringValue ?? "text"
+                let updatedAt = inline?["updatedAt"]?.stringValue ?? Self.unixTsToIso(p.createdAt)
+                return InboxItem(
+                    itemId: p.itemId,
+                    noteId: noteId,
+                    title: title.isEmpty ? "同步笔记" : title,
+                    noteType: noteType.isEmpty ? "text" : noteType,
+                    senderDeviceId: p.manifest.sender.deviceId,
+                    senderLabel: p.manifest.sender.label.isEmpty ? "已配对设备" : p.manifest.sender.label,
+                    senderPlatform: p.manifest.sender.platform ?? "",
+                    totalBytes: p.totalBytes,
+                    createdAt: p.createdAt,
+                    expiresAt: p.expiresAt,
+                    updatedAt: updatedAt
+                )
+            }
+        } catch {
+            throw Self.mapError(error, fallback: "获取收件箱失败")
+        }
+    }
+
+    private func pullInboxFromClient(_ client: SyncClient) async throws -> [IncomingMergeResult] {
+        let previews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
+        guard !previews.isEmpty else { return [] }
+        var mergedResults: [IncomingMergeResult] = []
+        for preview in previews {
+            do {
+                let parcel = try await client.fetchParcel(
+                    itemId: preview.itemId,
+                    appId: NoteParcelCodec.appId,
+                    autoAck: false
+                )
+                if let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault) {
+                    mergedResults.append(merged)
+                }
+                try? await client.ackItem(itemId: preview.itemId)
+            } catch let se as SyncError where se.code == .errMsgReplayDetected || se.code == .errReplayDetected {
+                try? await client.ackItem(itemId: preview.itemId)
+            } catch {
+                continue
+            }
+        }
+        return mergedResults
+    }
+
+    public func pullAllInbox() async throws -> [IncomingMergeResult] {
+        do {
+            let client = try await resolveClient()
+            return try await pullInboxFromClient(client)
+        } catch {
+            throw Self.mapError(error, fallback: "接收笔记失败")
+        }
+    }
+
+    public func pullInboxItem(itemId: String) async throws -> IncomingMergeResult? {
+        do {
+            let client = try await resolveClient()
+            let parcel = try await client.fetchParcel(
+                itemId: itemId,
+                appId: NoteParcelCodec.appId,
+                autoAck: false
+            )
+            let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault)
+            try? await client.ackItem(itemId: itemId)
+            return merged
+        } catch let se as SyncError where se.code == .errMsgReplayDetected || se.code == .errReplayDetected {
+            if let client = try? await resolveClient() {
+                try? await client.ackItem(itemId: itemId)
+            }
+            return nil
+        } catch {
+            throw Self.mapError(error, fallback: "接收笔记失败")
+        }
+    }
+
+    // MARK: - Scene Lifecycle, Cancellation & Memory Zeroization
+
+    public func cancelActiveRoom() {
+        lockObj.lock()
+        let cancel = activeRoomCancel
+        activeRoomCancel = nil
+        lockObj.unlock()
+        cancel?()
+    }
+
+    public func handleSceneDidEnterBackground() {
+        cancelActiveRoom()
+    }
+
+    public func handleSceneDidBecomeActive() async -> [IncomingMergeResult] {
+        guard vault.isUnlocked else { return [] }
+        let devices = await listDevices()
+        guard !devices.isEmpty else { return [] }
+        return (try? await pullAllInbox()) ?? []
+    }
+
+    public func lock() {
+        cancelActiveRoom()
+        let ks = keyStore
+        let stale: SyncClient? = {
+            lockObj.lock()
+            defer { lockObj.unlock() }
+            let c = cachedClient
+            cachedClient = nil
+            cachedRelayUri = ""
+            cachedDeviceLabel = ""
+            return c
+        }()
+        Task {
+            if let s = stale { await s.close() }
+            await ks.wipeMemory()
+        }
+    }
+
+    public func close() {
+        lock()
+    }
+
+    private static func hexDecode(_ hex: String) -> Data? {
+        let utf8 = Array(hex.utf8)
+        guard utf8.count % 2 == 0 else { return nil }
+        var out = Data(capacity: utf8.count / 2)
+        var i = 0
+        while i < utf8.count {
+            guard let hn = nibble(utf8[i]), let ln = nibble(utf8[i + 1]) else { return nil }
+            out.append((hn << 4) | ln)
+            i += 2
+        }
+        return out
+    }
+
+    private static func nibble(_ b: UInt8) -> UInt8? {
+        switch b {
+        case 0x30...0x39: return b - 0x30
+        case 0x41...0x46: return b - 0x41 + 10
+        case 0x61...0x66: return b - 0x61 + 10
+        default: return nil
+        }
+    }
+}
