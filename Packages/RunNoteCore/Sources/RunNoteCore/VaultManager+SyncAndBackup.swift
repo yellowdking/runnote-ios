@@ -523,7 +523,7 @@ extension VaultManager {
                     peerLastHash: incHash,
                     syncedRev: nextRev
                 )
-                return IncomingMergeResult(action: "conflict", note: try getNote(noteId: cleanId), summary: mainSummary, conflictCopy: conflictSummary)
+                return IncomingMergeResult(action: "conflict", note: try getNote(cleanId), summary: mainSummary, conflictCopy: conflictSummary)
             } else {
                 let incTitle = inc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? localNote.title : inc.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let copyNote = try createNoteInternal(
@@ -551,7 +551,7 @@ extension VaultManager {
                     peerLastHash: incHash,
                     syncedRev: incRev
                 )
-                return IncomingMergeResult(action: "conflict", note: try getNote(noteId: cleanId), summary: mainSummary, conflictCopy: conflictSummary)
+                return IncomingMergeResult(action: "conflict", note: try getNote(cleanId), summary: mainSummary, conflictCopy: conflictSummary)
             }
         }
     }
