@@ -282,7 +282,7 @@ public enum CanonicalJSON {
         case .object(let dict):
             out.append("{")
             if sortKeys {
-                let sortedKeys = dict.keys.sorted { $0.utf8.lexicographicalCompare($1.utf8) }
+                let sortedKeys = dict.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
                 for (idx, k) in sortedKeys.enumerated() {
                     if idx > 0 { out.append(",") }
                     appendEscapedString(k, to: &out)
