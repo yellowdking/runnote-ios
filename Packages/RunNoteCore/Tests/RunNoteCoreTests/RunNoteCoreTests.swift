@@ -3,6 +3,8 @@ import XCTest
 import SyncToolSDK
 @testable import RunNoteCore
 
+private typealias JSONValue = RunNoteCore.JSONValue
+
 final class RunNoteCoreTests: XCTestCase {
 
     // MARK: - Fixture Loader
@@ -63,7 +65,7 @@ final class RunNoteCoreTests: XCTestCase {
 
         for item in cases {
             let name = item["name"]?.stringValue ?? "unknown"
-            let kind = UInt8(item["kind"]?.intValue ?? 0)
+            let kind = item["kind"]?.intValue ?? 0
             let compressed = item["compressed"]?.boolValue ?? false
             let fileId = item["fileId"]?.stringValue ?? ""
             let ptB64 = item["plaintextBase64"]?.stringValue ?? ""
@@ -252,7 +254,7 @@ final class RunNoteCoreTests: XCTestCase {
         }
 
         let proof = OcrClient.computeHandshakeProof(
-            timestamp: hs["timestamp"]!.intValue.map(Int64.init)!,
+            timestamp: hs["timestamp"]!.int64Value!,
             clientNonce: hs["clientNonce"]!.stringValue!,
             clientName: hs["clientName"]!.stringValue!
         )
