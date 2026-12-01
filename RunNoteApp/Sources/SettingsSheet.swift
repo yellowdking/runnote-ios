@@ -1,0 +1,730 @@
+import RunNoteCore
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+private struct BackupArchiveDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.data] }
+    var data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+public struct SettingsSheet: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.runPalette) private var palette
+
+    // Password state
+    @State private var currentPassword: String = ""
+    @State private var newPassword: String = ""
+    @State private var confirmPassword: String = ""
+    @State private var pwdError: String = ""
+
+    // OCR state
+    @State private var ocrChoice: String = "builtin"
+    @State private var ocrHostDraft: String = ""
+    @State private var ocrPortDraft: String = "18620"
+    @State private var ocrAutoIndex: Bool = true
+    @State private var ocrStatusLabel: String = "官方中继"
+    @State private var ocrPingOk: Bool?
+
+    // Sync Relay state
+    @State private var relayStatus: SyncBridge.RelayStatus?
+    @State private var relayChoice: String = "builtin"
+    @State private var deviceLabelDraft: String = SyncBridge.defaultDeviceLabel
+    @State private var customRelayUriDraft: String = ""
+    @State private var relayPingText: String = ""
+    @State private var relayPingOk: Bool?
+
+    // Backup export / import
+    @State private var exportDocument: BackupArchiveDocument?
+    @State private var showExporter: Bool = false
+    @State private var showImporter: Bool = false
+
+    public init() {}
+
+    private var isProtected: Bool {
+        viewModel.vaultStatus.authMode == "password"
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    appearanceCard
+                    securityCard
+                    ocrCard
+                    syncRelayCard
+                    backupCard
+                }
+                .padding(16)
+            }
+            .background(palette.bgApp.ignoresSafeArea())
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                loadInitialStates()
+            }
+            .fileExporter(
+                isPresented: $showExporter,
+                document: exportDocument,
+                contentType: .data,
+                defaultFilename: backupDefaultFilename()
+            ) { result in
+                switch result {
+                case .success:
+                    viewModel.showToast("已导出备份")
+                case .failure(let err):
+                    viewModel.showToast(err.localizedDescription)
+                }
+            }
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.data, .item],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let first = urls.first {
+                        dismiss()
+                        Task { await viewModel.handleImportedBackupURL(first) }
+                    }
+                case .failure(let err):
+                    viewModel.showToast(err.localizedDescription)
+                }
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    private var appearanceCard: some View {
+        settingsCard(title: "外观") {
+            PillSegmentedControl(
+                options: [("light", "羊脂浅色"), ("dark", "墨玉深色")],
+                selectedKey: viewModel.config.theme
+            ) { nextTheme in
+                if let updated = try? viewModel.vault.saveConfig({ $0.theme = nextTheme }) {
+                    viewModel.config = updated
+                }
+            }
+        }
+    }
+
+    private var securityCard: some View {
+        settingsCard(title: isProtected ? "修改密码" : "设置密码") {
+            if isProtected {
+                SecureField("当前密码", text: $currentPassword)
+                    .textFieldStyle(.plain)
+                    .modifier(RunInputBoxModifier())
+            }
+            SecureField(isProtected ? "新密码" : "设置密码", text: $newPassword)
+                .textFieldStyle(.plain)
+                .modifier(RunInputBoxModifier())
+            SecureField(isProtected ? "确认新密码" : "确认密码", text: $confirmPassword)
+                .textFieldStyle(.plain)
+                .modifier(RunInputBoxModifier())
+
+            if !pwdError.isEmpty {
+                Text(pwdError)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.danger)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    savePasswordAction()
+                } label: {
+                    Text(isProtected ? "保存密码" : "开启密码")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(palette.accent, in: Capsule())
+                }
+
+                if isProtected {
+                    Button {
+                        disablePasswordAction()
+                    } label: {
+                        Text("关闭密码")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(palette.bgInset, in: Capsule())
+                    }
+                }
+            }
+
+            Divider().overlay(palette.borderSubtle)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("自动锁屏")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.textSecondary)
+                PillSegmentedControl(
+                    options: [("0", "关闭"), ("5", "5分钟"), ("15", "15分钟"), ("30", "30分钟")],
+                    selectedKey: isProtected ? "\(viewModel.config.idleLockMin)" : "0"
+                ) { raw in
+                    guard isProtected else {
+                        viewModel.showToast("需先开启密码")
+                        return
+                    }
+                    let mins = Int(raw) ?? 0
+                    if let updated = try? viewModel.vault.saveConfig({ $0.idleLockMin = mins }) {
+                        viewModel.config = updated
+                    }
+                }
+                .opacity(isProtected ? 1.0 : 0.55)
+            }
+
+            if isProtected {
+                Toggle(isOn: Binding(
+                    get: { viewModel.config.biometricEnabled },
+                    set: { viewModel.setBiometricEnabled($0) }
+                )) {
+                    Text("面容解锁")
+                        .font(.system(size: 14))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                .tint(palette.accent)
+
+                Button {
+                    dismiss()
+                    Task { await viewModel.lockVaultNow() }
+                } label: {
+                    Text("立即锁定")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(palette.bgInset, in: Capsule())
+                }
+            }
+        }
+    }
+
+    private var ocrCard: some View {
+        let isCustomSaved = viewModel.config.ocr.mode == "custom"
+        return settingsCard(title: "文字识别") {
+            PillSegmentedControl(
+                options: [("builtin", "官方中继"), ("custom", "自定义中继")],
+                selectedKey: ocrChoice
+            ) { next in
+                ocrChoice = next
+                ocrPingOk = nil
+                if next == "builtin" {
+                    ocrStatusLabel = "官方中继"
+                    if isCustomSaved {
+                        let portNum = Int(ocrPortDraft) ?? 18620
+                        if let saved = try? viewModel.vault.saveOcrConfig(
+                            host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                            port: portNum,
+                            autoIndex: ocrAutoIndex,
+                            mode: "builtin"
+                        ) {
+                            viewModel.config.ocr = saved
+                            viewModel.showToast("已切换为官方中继")
+                        }
+                    }
+                } else {
+                    ocrStatusLabel = (isCustomSaved && !viewModel.config.ocr.host.isEmpty) ? "自定义中继" : "未配置自定义中继"
+                }
+            }
+
+            HStack {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(ocrPingOk == false ? palette.danger : palette.success)
+                        .frame(width: 8, height: 8)
+                    Text(ocrStatusLabel)
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                Spacer()
+                Button("测试") {
+                    pingOcrAction()
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.accent)
+            }
+
+            if ocrChoice == "custom" {
+                HStack(spacing: 8) {
+                    TextField("IP 地址或域名", text: $ocrHostDraft)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .onChange(of: ocrHostDraft) { newVal in
+                            splitHostPortIfNeeded(newVal)
+                        }
+                        .modifier(RunInputBoxModifier())
+
+                    TextField("18620", text: $ocrPortDraft)
+                        .textFieldStyle(.plain)
+                        .keyboardType(.numberPad)
+                        .frame(width: 88)
+                        .modifier(RunInputBoxModifier())
+                }
+
+                HStack(spacing: 8) {
+                    if isCustomSaved {
+                        Button {
+                            let portNum = Int(ocrPortDraft) ?? 18620
+                            if let saved = try? viewModel.vault.saveOcrConfig(
+                                host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                                port: portNum,
+                                autoIndex: ocrAutoIndex,
+                                mode: "builtin"
+                            ) {
+                                viewModel.config.ocr = saved
+                                ocrChoice = "builtin"
+                                ocrPingOk = nil
+                                ocrStatusLabel = "官方中继"
+                                viewModel.showToast("已切换为官方中继")
+                            }
+                        } label: {
+                            Text("恢复默认")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(palette.bgInset, in: Capsule())
+                        }
+                    }
+
+                    Button {
+                        saveCustomOcrAction()
+                    } label: {
+                        Text("保存")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(palette.accent, in: Capsule())
+                    }
+                }
+
+                DeployCommandGuideBox(
+                    title: "自建中继部署命令（Docker，放行 TCP 18620）",
+                    command: OcrClient.deployCommand
+                ) {
+                    UIPasteboard.general.string = OcrClient.deployCommand
+                    viewModel.showToast("已复制命令")
+                }
+            }
+
+            Toggle(isOn: $ocrAutoIndex) {
+                Text("自动索引图片")
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.textPrimary)
+            }
+            .tint(palette.accent)
+            .onChange(of: ocrAutoIndex) { nextVal in
+                let effMode = (viewModel.config.ocr.mode == "custom" && !viewModel.config.ocr.host.isEmpty) ? "custom" : "builtin"
+                let effHost = effMode == "custom" ? viewModel.config.ocr.host : ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effPort = effMode == "custom" ? viewModel.config.ocr.port : (Int(ocrPortDraft) ?? 18620)
+                if let saved = try? viewModel.vault.saveOcrConfig(
+                    host: effHost,
+                    port: effPort,
+                    autoIndex: nextVal,
+                    mode: effMode
+                ) {
+                    viewModel.config.ocr = saved
+                }
+            }
+        }
+    }
+
+    private var syncRelayCard: some View {
+        let isCustomSaved = relayStatus?.mode == .custom
+        let statusText = !relayPingText.isEmpty
+            ? relayPingText
+            : (relayChoice == "builtin" ? "官方默认中继" : (isCustomSaved ? "自定义中继" : "未配置自定义中继"))
+
+        return settingsCard(title: "同步中继") {
+            PillSegmentedControl(
+                options: [("builtin", "官方默认"), ("custom", "自定义中继")],
+                selectedKey: relayChoice
+            ) { next in
+                relayChoice = next
+                relayPingText = ""
+                relayPingOk = nil
+                if next == "builtin" && isCustomSaved {
+                    Task {
+                        let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+                        relayPingOk = res.ok
+                        relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : "官方默认中继"
+                        relayStatus = await viewModel.syncBridge.getRelayStatus()
+                        viewModel.showToast("已切换为官方默认中继")
+                    }
+                }
+            }
+
+            HStack {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(relayPingOk == false ? palette.danger : palette.success)
+                        .frame(width: 8, height: 8)
+                    Text(statusText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                Spacer()
+                Button("测试") {
+                    Task {
+                        relayPingText = "测试中…"
+                        let res = await viewModel.syncBridge.ping()
+                        relayPingOk = res.ok
+                        relayPingText = res.ok ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText) : (res.error.isEmpty ? "连接失败" : res.error)
+                    }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.accent)
+            }
+
+            if relayChoice == "custom" {
+                TextField("本机名称", text: $deviceLabelDraft)
+                    .textFieldStyle(.plain)
+                    .modifier(RunInputBoxModifier())
+
+                TextField("粘贴 synctool://relay?... 中继链接", text: $customRelayUriDraft)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .modifier(RunInputBoxModifier())
+
+                HStack(spacing: 8) {
+                    if isCustomSaved {
+                        Button {
+                            Task {
+                                _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+                                relayStatus = await viewModel.syncBridge.getRelayStatus()
+                                relayChoice = "builtin"
+                                relayPingText = ""
+                                viewModel.showToast("已切换为官方默认中继")
+                            }
+                        } label: {
+                            Text("恢复默认")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(palette.bgInset, in: Capsule())
+                        }
+                    }
+
+                    Button {
+                        Task {
+                            let cleanUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if cleanUri.isEmpty && isCustomSaved {
+                                await viewModel.syncBridge.setDeviceLabel(deviceLabelDraft)
+                                relayStatus = await viewModel.syncBridge.getRelayStatus()
+                                viewModel.showToast("已保存")
+                                return
+                            }
+                            guard !cleanUri.isEmpty else {
+                                viewModel.showToast("请粘贴中继链接")
+                                return
+                            }
+                            let res = await viewModel.syncBridge.configureCustomRelay(
+                                rawUri: cleanUri,
+                                deviceLabel: deviceLabelDraft
+                            )
+                            relayPingOk = res.ok
+                            relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : (res.error.isEmpty ? "配置失败" : res.error)
+                            relayStatus = await viewModel.syncBridge.getRelayStatus()
+                            if res.ok {
+                                customRelayUriDraft = ""
+                                viewModel.showToast("已保存自定义中继")
+                            }
+                        }
+                    } label: {
+                        Text("保存")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(palette.accent, in: Capsule())
+                    }
+                }
+
+                DeployCommandGuideBox(
+                    title: "自建中转部署命令（Docker，放行 TCP 54843）",
+                    command: SyncBridge.relayDeployCommand
+                ) {
+                    UIPasteboard.general.string = SyncBridge.relayDeployCommand
+                    viewModel.showToast("已复制命令")
+                }
+            }
+        }
+    }
+
+    private var backupCard: some View {
+        settingsCard(title: "备份与存储") {
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        await viewModel.flushActiveEditorIfNeeded()
+                        if let data = try? viewModel.vault.exportBackupData() {
+                            exportDocument = BackupArchiveDocument(data: data)
+                            showExporter = true
+                        } else {
+                            viewModel.showToast("导出失败")
+                        }
+                    }
+                } label: {
+                    Text("导出备份")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(palette.bgInset, in: Capsule())
+                }
+
+                Button {
+                    showImporter = true
+                } label: {
+                    Text("恢复备份")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(palette.bgInset, in: Capsule())
+                }
+            }
+
+            Button {
+                let pruned = (try? viewModel.vault.pruneOrphanAssets()) ?? 0
+                viewModel.showToast(pruned > 0 ? "已清理 \(pruned) 个无用附件" : "无需清理")
+            } label: {
+                Text("清理缓存")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            }
+        }
+    }
+
+    // MARK: - Actions & Helpers
+
+    private func loadInitialStates() {
+        let ocr = viewModel.config.ocr
+        ocrChoice = ocr.mode == "custom" ? "custom" : "builtin"
+        ocrHostDraft = ocr.host
+        ocrPortDraft = "\(ocr.port)"
+        ocrAutoIndex = ocr.autoIndex
+        ocrStatusLabel = ocrChoice == "builtin" ? "官方中继" : (ocr.host.isEmpty ? "未配置自定义中继" : "自定义中继")
+
+        Task {
+            let st = await viewModel.syncBridge.getRelayStatus()
+            relayStatus = st
+            relayChoice = st.mode == .custom ? "custom" : "builtin"
+            deviceLabelDraft = st.deviceLabel
+        }
+    }
+
+    private func savePasswordAction() {
+        pwdError = ""
+        guard newPassword.count >= 4 else {
+            pwdError = "密码至少 4 位"
+            return
+        }
+        guard newPassword == confirmPassword else {
+            pwdError = "两次密码不一致"
+            return
+        }
+        let wasProtected = isProtected
+        do {
+            try viewModel.setOrChangePassword(current: isProtected ? currentPassword : "", next: newPassword)
+            currentPassword = ""
+            newPassword = ""
+            confirmPassword = ""
+            viewModel.showToast(wasProtected ? "密码已更新" : "已开启密码")
+        } catch {
+            pwdError = "当前密码不正确"
+        }
+    }
+
+    private func disablePasswordAction() {
+        pwdError = ""
+        guard !currentPassword.isEmpty else {
+            pwdError = "请输入当前密码"
+            return
+        }
+        do {
+            try viewModel.removePassword(current: currentPassword)
+            currentPassword = ""
+            newPassword = ""
+            confirmPassword = ""
+            viewModel.showToast("已关闭密码")
+        } catch {
+            pwdError = "当前密码不正确"
+        }
+    }
+
+    private func splitHostPortIfNeeded(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains(":") || trimmed.contains("/") else { return }
+        let candidate = trimmed.lowercased().hasPrefix("http") ? trimmed : "http://\(trimmed)"
+        if let url = URL(string: candidate), let host = url.host, !host.isEmpty {
+            if ocrHostDraft != host {
+                ocrHostDraft = host
+            }
+            if let port = url.port {
+                ocrPortDraft = "\(port)"
+            }
+        }
+    }
+
+    private func pingOcrAction() {
+        let mode = ocrChoice
+        let host = ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(ocrPortDraft) ?? 18620
+        if mode == "custom" && host.isEmpty {
+            ocrPingOk = false
+            ocrStatusLabel = "请输入服务地址"
+            return
+        }
+        ocrStatusLabel = "测试中…"
+        ocrPingOk = nil
+        Task {
+            let res = await OcrClient.ping(
+                host: mode == "builtin" ? "" : host,
+                port: port,
+                mode: mode
+            )
+            ocrPingOk = res.ok
+            ocrStatusLabel = res.ok
+                ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
+                : (res.error.isEmpty ? "连接失败" : res.error)
+        }
+    }
+
+    private func saveCustomOcrAction() {
+        let cleanHost = ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPort = Int(ocrPortDraft) ?? 18620
+        guard !cleanHost.isEmpty else {
+            viewModel.showToast("请输入服务地址")
+            return
+        }
+        do {
+            let saved = try viewModel.vault.saveOcrConfig(
+                host: cleanHost,
+                port: cleanPort,
+                autoIndex: ocrAutoIndex,
+                mode: "custom"
+            )
+            viewModel.config.ocr = saved
+            ocrStatusLabel = "自定义中继"
+            ocrPingOk = nil
+            viewModel.showToast("已保存")
+        } catch {
+            viewModel.showToast("服务地址无效")
+        }
+    }
+
+    private func backupDefaultFilename() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmm"
+        return "runnote-\(df.string(from: Date())).rnbak"
+    }
+
+    @ViewBuilder
+    private func settingsCard<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+    }
+}
+
+public struct DeployCommandGuideBox: View {
+    public let title: String
+    public let command: String
+    public let onCopy: () -> Void
+    @Environment(\.runPalette) private var palette
+
+    public init(title: String, command: String, onCopy: @escaping () -> Void) {
+        self.title = title
+        self.command = command
+        self.onCopy = onCopy
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                Button("复制命令", action: onCopy)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(command)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.textPrimary)
+                    .padding(10)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
+        }
+        .padding(12)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                .strokeBorder(palette.border, lineWidth: 1)
+        )
+    }
+}
+
+public struct RunInputBoxModifier: ViewModifier {
+    @Environment(\.runPalette) private var palette
+
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        content
+            .font(.system(size: 14))
+            .foregroundStyle(palette.textPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
+            .overlay(
+                RoundedRectangle(cornerRadius: RunNoteRadii.sm)
+                    .strokeBorder(palette.border, lineWidth: 1)
+            )
+    }
+}
