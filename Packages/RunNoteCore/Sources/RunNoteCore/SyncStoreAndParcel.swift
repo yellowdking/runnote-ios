@@ -1,0 +1,594 @@
+import Foundation
+import SyncToolSDK
+
+// MARK: - Minimalist Localized Sync Error Wrapper
+
+public struct SyncUserError: LocalizedError, Sendable, Equatable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
+// MARK: - Vault-Backed Encrypted `SyncKeyStore`
+
+internal struct PersistedVaultSyncState: Codable, Sendable {
+    var version: Int = 1
+    var relayMode: String = "builtin"
+    var customRelayUri: String = ""
+    var masterSeedB64u: String?
+    var localLabel: String?
+    var replayWatermarkTs: Int64 = 0
+    var pendingTokenDeletes: [String] = []
+    var relays: [String: RelayProfile] = [:]
+    var devices: [String: DeviceCard] = [:]
+    var seenMsgs: [String: SeenMsgEntry] = [:]
+    var sealedManifestCache: [String: String] = [:]
+    var sealedCheckpoints: [String: String] = [:]
+}
+
+internal actor VaultSyncKeyStore: SyncKeyStore {
+    private let vault: VaultManager
+    private var loaded = false
+    private var state = PersistedVaultSyncState()
+    private var masterSeed: Data?
+    private var localMetaKey: Data?
+
+    init(vault: VaultManager) {
+        self.vault = vault
+    }
+
+    func wipeMemory() {
+        loaded = false
+        state = PersistedVaultSyncState()
+        masterSeed = nil
+        localMetaKey = nil
+    }
+
+    private func ensureLoaded() throws {
+        guard !loaded else { return }
+        guard vault.isUnlocked else { throw VaultError.locked }
+        if let raw = try? vault.loadSyncState(),
+           let decoded = try? JSONDecoder().decode(PersistedVaultSyncState.self, from: raw) {
+            state = decoded
+            if let b64 = decoded.masterSeedB64u,
+               let seed = try? SyncCrypto.b64uDecode(b64),
+               seed.count == SyncCrypto.masterSeedSize {
+                masterSeed = seed
+                localMetaKey = (try? DeviceKeys.fromMasterSeed(seed))?.localMetaKey
+            }
+        } else {
+            state = PersistedVaultSyncState()
+        }
+        loaded = true
+    }
+
+    private func persist() throws {
+        guard vault.isUnlocked else { throw VaultError.locked }
+        let encoded = try JSONEncoder().encode(state)
+        try vault.saveSyncState(encoded)
+    }
+
+    private func ensureSeed() throws -> Data {
+        try ensureLoaded()
+        if let existing = masterSeed { return existing }
+        let generated = try SyncCrypto.generateMasterSeed()
+        masterSeed = generated
+        localMetaKey = try DeviceKeys.fromMasterSeed(generated).localMetaKey
+        state.masterSeedB64u = SyncCrypto.b64uEncode(generated)
+        try persist()
+        return generated
+    }
+
+    private func ensureMetaKey() throws -> Data {
+        if let k = localMetaKey { return k }
+        let s = try ensureSeed()
+        let k = try DeviceKeys.fromMasterSeed(s).localMetaKey
+        localMetaKey = k
+        return k
+    }
+
+    func getRelayConfig() throws -> (mode: SyncBridge.RelayMode, customUri: String, label: String, deviceCount: Int, deviceId: String) {
+        try ensureLoaded()
+        let mode: SyncBridge.RelayMode = (state.relayMode == "custom") ? .custom : .builtin
+        let label = (state.localLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? SyncBridge.defaultDeviceLabel
+        let activeCount = state.devices.values.filter { !$0.revoked }.count
+        let devId: String
+        if let seed = masterSeed, let dk = try? DeviceKeys.fromMasterSeed(seed) {
+            devId = dk.deviceId
+        } else {
+            devId = ""
+        }
+        return (mode, state.customRelayUri, label, activeCount, devId)
+    }
+
+    func setRelayMode(mode: SyncBridge.RelayMode, customUri: String, deviceLabel: String?) throws {
+        try ensureLoaded()
+        state.relayMode = mode.rawValue
+        if mode == .custom {
+            state.customRelayUri = customUri
+        }
+        if let lbl = deviceLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !lbl.isEmpty {
+            state.localLabel = String(lbl.prefix(64))
+        } else if (state.localLabel ?? "").isEmpty {
+            state.localLabel = SyncBridge.defaultDeviceLabel
+        }
+        _ = try ensureSeed()
+        try persist()
+    }
+
+    func loadOrCreateMasterSeed() async throws -> Data { try ensureSeed() }
+    func getLocalLabel() async throws -> String? { try ensureLoaded(); return state.localLabel ?? SyncBridge.defaultDeviceLabel }
+
+    func setLocalLabel(_ label: String) async throws {
+        try ensureLoaded()
+        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        state.localLabel = clean.isEmpty ? SyncBridge.defaultDeviceLabel : String(clean.prefix(64))
+        try persist()
+    }
+
+    func getRelayProfile(_ relayIdOrAlias: String) async throws -> RelayProfile? {
+        try ensureLoaded()
+        return state.relays[relayIdOrAlias] ?? state.relays.values.first {
+            !$0.alias.isEmpty && $0.alias.caseInsensitiveCompare(relayIdOrAlias) == .orderedSame
+        }
+    }
+
+    func getDefaultRelayProfile() async throws -> RelayProfile? {
+        try ensureLoaded()
+        return state.relays.values.first { $0.isDefault } ?? state.relays.values.min { $0.relayId < $1.relayId }
+    }
+
+    func listRelayProfiles() async throws -> [RelayProfile] {
+        try ensureLoaded()
+        return state.relays.values.sorted { $0.relayId < $1.relayId }
+    }
+
+    func saveRelayProfile(_ profile: RelayProfile) async throws {
+        try ensureLoaded()
+        var updated = profile
+        if updated.isDefault || state.relays.isEmpty {
+            updated.isDefault = true
+            for k in state.relays.keys where k != updated.relayId { state.relays[k]?.isDefault = false }
+        }
+        state.relays[updated.relayId] = updated
+        try persist()
+    }
+
+    func listDevices() async throws -> [DeviceCard] {
+        try ensureLoaded()
+        return state.devices.values.filter { !$0.revoked }.sorted { $0.pairedAt < $1.pairedAt }
+    }
+
+    func listAllDevices() async throws -> [DeviceCard] {
+        try ensureLoaded()
+        return state.devices.values.sorted { $0.pairedAt < $1.pairedAt }
+    }
+
+    func getDevice(_ deviceId: String) async throws -> DeviceCard? {
+        try ensureLoaded()
+        return state.devices[deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    }
+
+    func putDevice(_ card: DeviceCard) async throws {
+        try ensureLoaded()
+        var c = card
+        c.deviceId = c.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        state.devices[c.deviceId] = c
+        try persist()
+    }
+
+    func deleteDevice(_ deviceId: String) async throws {
+        try ensureLoaded()
+        let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        state.devices.removeValue(forKey: key)
+        try persist()
+    }
+
+    func addPendingTokenDelete(_ tokenId: String) async throws {
+        try ensureLoaded()
+        let t = tokenId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty && !state.pendingTokenDeletes.contains(t) else { return }
+        state.pendingTokenDeletes.append(t)
+        try persist()
+    }
+
+    func listPendingTokenDeletes() async throws -> [String] { try ensureLoaded(); return state.pendingTokenDeletes }
+
+    func removePendingTokenDelete(_ tokenId: String) async throws {
+        try ensureLoaded()
+        let before = state.pendingTokenDeletes.count
+        state.pendingTokenDeletes.removeAll { $0 == tokenId }
+        if state.pendingTokenDeletes.count != before { try persist() }
+    }
+
+    func hasSeenMsgId(_ msgId: String) async throws -> Bool {
+        try ensureLoaded()
+        return state.seenMsgs[msgId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] != nil
+    }
+
+    func markSeenMsgId(_ msgId: String, createdAt: Int64, seenAt: Int64) async throws {
+        try ensureLoaded()
+        let id = msgId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        state.seenMsgs[id] = SeenMsgEntry(msgId: id, createdAt: createdAt, seenAt: seenAt)
+        if state.seenMsgs.count > defaultSeenMsgMinEntries {
+            let cutoff = Int64(Date().timeIntervalSince1970) - defaultSeenMsgRetentionDays * 86_400
+            for entry in state.seenMsgs.values.sorted(by: { $0.seenAt < $1.seenAt }) {
+                if state.seenMsgs.count <= defaultSeenMsgMinEntries { break }
+                if entry.seenAt < cutoff {
+                    state.seenMsgs.removeValue(forKey: entry.msgId)
+                    if entry.createdAt > state.replayWatermarkTs { state.replayWatermarkTs = entry.createdAt }
+                }
+            }
+        }
+        try persist()
+    }
+
+    func getReplayWatermark() async throws -> Int64 { try ensureLoaded(); return state.replayWatermarkTs }
+
+    func getCachedManifest(_ itemId: String) async throws -> CachedManifestEntry? {
+        try ensureLoaded()
+        let mk = try ensureMetaKey()
+        guard let sealed = state.sealedManifestCache[itemId] else { return nil }
+        if let opened = LocalMetaCacheCodec.openCachedManifest(localMetaKey32: mk, itemId: itemId, sealedB64u: sealed) {
+            return opened
+        }
+        state.sealedManifestCache.removeValue(forKey: itemId)
+        try? persist()
+        return nil
+    }
+
+    func putCachedManifest(_ entry: CachedManifestEntry) async throws {
+        try ensureLoaded()
+        let mk = try ensureMetaKey()
+        state.sealedManifestCache[entry.itemId] = try LocalMetaCacheCodec.sealCachedManifest(localMetaKey32: mk, entry: entry)
+        try persist()
+    }
+
+    func deleteCachedManifest(_ itemId: String) async throws {
+        try ensureLoaded()
+        if state.sealedManifestCache.removeValue(forKey: itemId) != nil { try persist() }
+    }
+
+    func pruneCachedManifests(_ activeItemIds: Set<String>) async throws {
+        try ensureLoaded()
+        var changed = false
+        for k in Array(state.sealedManifestCache.keys) where !activeItemIds.contains(k) {
+            state.sealedManifestCache.removeValue(forKey: k)
+            changed = true
+        }
+        if changed { try persist() }
+    }
+
+    func getCheckpoint(direction: String, msgId: String, partId: Int) async throws -> TransferCheckpoint? {
+        try ensureLoaded()
+        let mk = try ensureMetaKey()
+        let k = TransferCheckpoint.buildKey(direction: direction, msgId: msgId, partId: partId)
+        guard let sealed = state.sealedCheckpoints[k] else { return nil }
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        if let cp = LocalMetaCacheCodec.openCheckpoint(localMetaKey32: mk, key: k, sealedB64u: sealed),
+           cp.expiresAt <= 0 || cp.expiresAt >= nowSec {
+            return cp
+        }
+        state.sealedCheckpoints.removeValue(forKey: k)
+        try? persist()
+        return nil
+    }
+
+    func putCheckpoint(_ cp: TransferCheckpoint) async throws {
+        try ensureLoaded()
+        let mk = try ensureMetaKey()
+        let k = cp.key.isEmpty ? TransferCheckpoint.buildKey(direction: cp.direction, msgId: cp.msgId, partId: cp.partId) : cp.key
+        state.sealedCheckpoints[k] = try LocalMetaCacheCodec.sealCheckpoint(localMetaKey32: mk, cp: cp)
+        try persist()
+    }
+
+    func deleteCheckpoint(direction: String, msgId: String, partId: Int) async throws {
+        try ensureLoaded()
+        let k = TransferCheckpoint.buildKey(direction: direction, msgId: msgId, partId: partId)
+        if state.sealedCheckpoints.removeValue(forKey: k) != nil { try persist() }
+    }
+}
+
+// MARK: - `runnote.note.v2` Parcel Codec
+
+internal enum NoteParcelCodec {
+    static let appId = "com.yellowdking.runnote"
+    static let schema = "runnote.note.v2"
+
+    private static let assetIdRegex = try! NSRegularExpression(pattern: #"^[a-f0-9]{64}$"#, options: [.caseInsensitive])
+    private static let htmlAssetRegex = try! NSRegularExpression(pattern: #"data-asset-id=["']([a-f0-9]{64})["']"#, options: [.caseInsensitive])
+    private static let mdAssetRegex = try! NSRegularExpression(pattern: #"asset://([a-f0-9]{64})"#, options: [.caseInsensitive])
+
+    struct ParcelAssetMeta: Codable, Sendable, Equatable {
+        var assetId: String
+        var sha256: String
+        var mime: String = "application/octet-stream"
+        var fileName: String = ""
+    }
+
+    struct NoteParcelInlineMeta: Codable, Sendable, Equatable {
+        var schemaVersion: Int = 2
+        var format: Int = 2
+        var noteId: String = ""
+        var title: String = "未命名笔记"
+        var noteType: String = "text"
+        var rev: Int = 1
+        var contentHash: String = ""
+        var localContentHash: String = ""
+        var baseHash: String = ""
+        var sortOrder: Double = 0.0
+        var originDeviceId: String = ""
+        var originPlatform: String = "ios"
+        var updatedAt: String = ""
+        var assetCount: Int = 0
+        var assets: [ParcelAssetMeta] = []
+        var ocrText: String = ""
+        var ocrAssetIds: [String] = []
+    }
+
+    static func mimeToExt(_ mime: String) -> String {
+        switch mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "image/png": return ".png"
+        case "image/jpeg", "image/jpg": return ".jpg"
+        case "image/webp": return ".webp"
+        case "image/gif": return ".gif"
+        case "image/svg+xml": return ".svg"
+        case "application/pdf": return ".pdf"
+        default: return ".bin"
+        }
+    }
+
+    static func extToMime(_ fileName: String) -> String {
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "svg": return "image/svg+xml"
+        case "pdf": return "application/pdf"
+        default: return "application/octet-stream"
+        }
+    }
+
+    static func collectNoteAssetIds(_ note: Note) -> [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+
+        func appendId(_ raw: String) {
+            let low = raw.lowercased()
+            if seen.insert(low).inserted { ordered.append(low) }
+        }
+
+        func walk(_ val: JSONValue) {
+            switch val {
+            case .string(let s):
+                let fullRange = NSRange(s.startIndex..<s.endIndex, in: s)
+                if s.count == 64 && assetIdRegex.firstMatch(in: s, options: [], range: fullRange) != nil {
+                    appendId(s)
+                } else {
+                    for m in htmlAssetRegex.matches(in: s, options: [], range: fullRange) {
+                        if let r = Range(m.range(at: 1), in: s) { appendId(String(s[r])) }
+                    }
+                    for m in mdAssetRegex.matches(in: s, options: [], range: fullRange) {
+                        if let r = Range(m.range(at: 1), in: s) { appendId(String(s[r])) }
+                    }
+                }
+            case .array(let arr):
+                arr.forEach(walk)
+            case .object(let obj):
+                for k in obj.keys.sorted() {
+                    if let v = obj[k] { walk(v) }
+                }
+            default:
+                break
+            }
+        }
+
+        walk(.object(note.content))
+        return ordered
+    }
+
+    static func normalizeNoteForExport(_ note: Note) -> Note {
+        var copy = note
+        copy.schemaVersion = 2
+        if copy.type == "text" {
+            var content = copy.content
+            let htmlVal = content["html"]?.stringValue ?? ""
+            let mdVal = content["markdown"]?.stringValue ?? ""
+            if htmlVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !mdVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                content["html"] = .string(NoteCodec.markdownToHtml(mdVal))
+            } else if htmlVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                content["html"] = .string("<p></p>")
+            }
+            if mdVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !htmlVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                content["markdown"] = .string(NoteCodec.htmlToMarkdown(htmlVal))
+            }
+            if content["embeds"] == nil {
+                content["embeds"] = .array([])
+            }
+            copy.content = content
+        }
+        return copy
+    }
+
+    static func encodeParcel(note: Note, ocrText: String, originDeviceId: String, vault: VaultManager) throws -> (ParcelInput, NoteParcelInlineMeta) {
+        let exportNote = normalizeNoteForExport(note)
+        let noteJsonBytes = Data(try exportNote.toJSONValue().toJSONString().utf8)
+
+        var blobs: [BlobInput] = [
+            BlobInput.fromData(noteJsonBytes, name: "note.json", role: "note", mime: "application/json")
+        ]
+        var assetMetas: [ParcelAssetMeta] = []
+        let assetIds = collectNoteAssetIds(exportNote)
+        for (idx, aid) in assetIds.enumerated() {
+            guard let (rawBytes, mime) = try? vault.getAssetBytes(assetId: aid) else { continue }
+            let cleanMime = mime.isEmpty ? "application/octet-stream" : mime
+            let fname = "asset_\(idx)_\(aid.prefix(12))\(mimeToExt(cleanMime))"
+            blobs.append(BlobInput.fromData(rawBytes, name: fname, role: "asset", mime: cleanMime))
+            assetMetas.append(ParcelAssetMeta(assetId: aid, sha256: aid, mime: cleanMime, fileName: fname))
+        }
+
+        let localHash = NoteCodec.computeNoteContentHash(note)
+        let exportHash = NoteCodec.computeNoteContentHash(exportNote)
+        let rev = max(1, note.syncMeta.rev)
+        let inlineMeta = NoteParcelInlineMeta(
+            schemaVersion: 2,
+            format: 2,
+            noteId: note.id,
+            title: String((note.title.isEmpty ? "未命名笔记" : note.title).prefix(120)),
+            noteType: note.type.isEmpty ? "text" : note.type,
+            rev: rev,
+            contentHash: exportHash,
+            localContentHash: localHash,
+            baseHash: note.syncMeta.baseHash,
+            sortOrder: note.sortOrder,
+            originDeviceId: originDeviceId,
+            originPlatform: "ios",
+            updatedAt: note.updatedAt,
+            assetCount: assetMetas.count,
+            assets: assetMetas,
+            ocrText: String(ocrText.prefix(4000)),
+            ocrAssetIds: note.syncMeta.ocrAssetIds
+        )
+
+        let metaData = try JSONEncoder().encode(inlineMeta)
+        let sdkInline = try JSONDecoder().decode([String: SyncToolSDK.JSONValue].self, from: metaData)
+        let input = ParcelInput(appId: appId, schema: schema, inlinePayload: sdkInline, blobs: blobs)
+        return (input, inlineMeta)
+    }
+
+    static func importReceivedParcel(_ received: ReceivedParcel, into vault: VaultManager) throws -> IncomingMergeResult? {
+        var inlineMeta = NoteParcelInlineMeta()
+        if let inlineObj = received.manifest.inlinePayload,
+           let rawInline = try? JSONEncoder().encode(inlineObj),
+           let parsed = try? JSONDecoder().decode(NoteParcelInlineMeta.self, from: rawInline) {
+            inlineMeta = parsed
+        }
+
+        var mimeByName: [String: String] = [:]
+        for am in inlineMeta.assets where !am.fileName.isEmpty && !am.mime.isEmpty {
+            mimeByName[am.fileName] = am.mime
+        }
+        for bm in received.manifest.blobs where !bm.name.isEmpty && !bm.mime.isEmpty {
+            if mimeByName[bm.name] == nil { mimeByName[bm.name] = bm.mime }
+        }
+
+        var decodedNote: Note?
+        var savedAssets: [String: (mime: String, fileName: String)] = [:]
+
+        for blob in received.blobs {
+            let fname = blob.safeName
+            let raw = try blob.readBytesVerified()
+            if decodedNote == nil && (fname == "note.json" || (fname.hasPrefix("note_") && fname.hasSuffix(".json"))) {
+                if let text = String(data: raw, encoding: .utf8),
+                   let jv = try? JSONValue.parseJSONString(text),
+                   let parsed = try? Note.fromJSONValue(jv) {
+                    decodedNote = parsed
+                    continue
+                }
+            }
+            let mime = mimeByName[fname] ?? (blob.descriptor.mime.isEmpty ? extToMime(fname) : blob.descriptor.mime)
+            let (aid, resolvedMime) = try vault.saveAsset(rawBytes: raw, mime: mime, transcodeIfNeeded: false)
+            savedAssets[aid] = (resolvedMime, fname)
+        }
+
+        if decodedNote == nil, let inlineObj = received.manifest.inlinePayload {
+            if let noteSdk = inlineObj["note"],
+               let rawNote = try? JSONEncoder().encode(noteSdk),
+               let text = String(data: rawNote, encoding: .utf8),
+               let jv = try? JSONValue.parseJSONString(text),
+               let parsed = try? Note.fromJSONValue(jv) {
+                decodedNote = parsed
+            } else if let textBody = inlineObj["text"]?.stringValue {
+                let firstLine = textBody.split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .first { !$0.isEmpty } ?? ""
+                let title = (!inlineMeta.title.isEmpty && inlineMeta.title != "未命名笔记")
+                    ? inlineMeta.title
+                    : (firstLine.isEmpty ? "同步笔记" : String(firstLine.prefix(36)))
+                decodedNote = Note(
+                    id: inlineMeta.noteId.isEmpty ? UUID().uuidString.lowercased() : inlineMeta.noteId,
+                    type: "text",
+                    title: title,
+                    content: [
+                        "html": .string(NoteCodec.markdownToHtml(textBody)),
+                        "markdown": .string(textBody),
+                        "embeds": .array([])
+                    ]
+                )
+            }
+        }
+
+        guard var finalNote = decodedNote else { return nil }
+        if finalNote.type == "text" {
+            finalNote = backfillTextEmbeds(note: finalNote, savedAssets: savedAssets, parcelAssets: inlineMeta.assets)
+        }
+
+        let sender = received.manifest.sender
+        let senderId = sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? inlineMeta.originDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            : sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let senderLabel = sender.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "已配对设备"
+            : sender.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let senderPlatform = (sender.platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? inlineMeta.originPlatform
+            : (sender.platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return try vault.applyIncomingSyncNote(
+            incomingNote: finalNote,
+            senderId: senderId,
+            senderLabel: senderLabel,
+            senderPlatform: senderPlatform,
+            incomingRev: inlineMeta.rev,
+            incomingContentHash: inlineMeta.contentHash,
+            incomingBaseHash: inlineMeta.baseHash,
+            incomingOcrText: inlineMeta.ocrText,
+            incomingOcrAssetIds: inlineMeta.ocrAssetIds
+        )
+    }
+
+    private static func backfillTextEmbeds(
+        note: Note,
+        savedAssets: [String: (mime: String, fileName: String)],
+        parcelAssets: [ParcelAssetMeta]
+    ) -> Note {
+        let referencedIds = collectNoteAssetIds(note)
+        guard !referencedIds.isEmpty else { return note }
+
+        var embeds = note.content["embeds"]?.arrayValue ?? []
+        var existingIds = Set<String>()
+        for el in embeds {
+            if let aid = el["assetId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
+                existingIds.insert(aid)
+            }
+        }
+
+        var changed = false
+        for aid in referencedIds where !existingIds.contains(aid) {
+            let saved = savedAssets[aid]
+            let meta = parcelAssets.first { $0.assetId.caseInsensitiveCompare(aid) == .orderedSame }
+            let mime = saved?.mime ?? meta?.mime ?? "image/png"
+            let name = (meta?.fileName.isEmpty == false ? meta!.fileName : nil)
+                ?? (saved?.fileName.isEmpty == false ? saved!.fileName : nil)
+                ?? "image"
+            embeds.append(.object([
+                "assetId": .string(aid),
+                "mime": .string(mime),
+                "name": .string(name)
+            ]))
+            existingIds.insert(aid)
+            changed = true
+        }
+        guard changed else { return note }
+        var updated = note
+        updated.content["embeds"] = .array(embeds)
+        return updated
+    }
+}
