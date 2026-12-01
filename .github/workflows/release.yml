@@ -19,6 +19,7 @@ on:
 permissions:
   contents: read
 
+# Trigger CI re-run after transient macos-15 runner capacity timeout
 concurrency:
   group: runnote-ios-ci-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
