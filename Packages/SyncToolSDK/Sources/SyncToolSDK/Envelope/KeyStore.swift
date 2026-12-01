@@ -431,7 +431,7 @@ public actor KeychainKeyStore: SyncKeyStore {
         st.sealedCheckpoints[k] = try LocalMetaCacheCodec.sealCheckpoint(localMetaKey32: mk, cp: cp); try persist(mk)
     }
     public func deleteCheckpoint(direction: String, msgId: String, partId: Int) async throws {
-        let (_, mk) = try ensureLoaded(); st.sealedCheckpoints.removeValue(forKey: TransferCheckpoint.buildKey(direction: direction, msgId: msgId, partId: cp.partId)); try persist(mk)
+        let (_, mk) = try ensureLoaded(); st.sealedCheckpoints.removeValue(forKey: TransferCheckpoint.buildKey(direction: direction, msgId: msgId, partId: partId)); try persist(mk)
     }
 }
 
