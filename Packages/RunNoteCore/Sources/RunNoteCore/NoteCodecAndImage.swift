@@ -9,7 +9,7 @@ public enum NoteCodec {
     internal static let assetHexScanRegex = try! NSRegularExpression(pattern: "[a-f0-9]{64}", options: [.caseInsensitive])
     private static let htmlTagRegex = try! NSRegularExpression(pattern: "<[^>]+>")
     private static let wsRegex = try! NSRegularExpression(pattern: "\\s+")
-    private static let textAssetRefRegex = try! NSRegularExpression(pattern: """(?:data-asset-id=["']|asset://)([a-f0-9]{64})""", options: [.caseInsensitive])
+    private static let textAssetRefRegex = try! NSRegularExpression(pattern: #"(?:data-asset-id=["']|asset://)([a-f0-9]{64})"#, options: [.caseInsensitive])
     private static let mdAssetLineRegex = try! NSRegularExpression(pattern: "^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
     private static let mdInlineAssetImgRegex = try! NSRegularExpression(pattern: "!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", options: [.caseInsensitive])
     private static let mdHeadingRegex = try! NSRegularExpression(pattern: "^(#{1,3})\\s+(.*)$")
@@ -530,19 +530,19 @@ public enum NoteCodec {
         s = replaceDotAll("<blockquote[^>]*>(.*?)</blockquote>", in: s) { g in
             "\n> \(stripHtml(g[1]))\n"
         }
-        s = replaceDotAll("""<li[^>]*data-checked=["']true["'][^>]*>(.*?)</li>""", in: s) { g in
+        s = replaceDotAll(#"<li[^>]*data-checked=["']true["'][^>]*>(.*?)</li>"#, in: s) { g in
             "\n- [x] \(inlineHtmlToMd(g[1]))"
         }
-        s = replaceDotAll("""<li[^>]*data-checked=["']false["'][^>]*>(.*?)</li>""", in: s) { g in
+        s = replaceDotAll(#"<li[^>]*data-checked=["']false["'][^>]*>(.*?)</li>"#, in: s) { g in
             "\n- [ ] \(inlineHtmlToMd(g[1]))"
         }
         s = replaceDotAll("<li[^>]*>(.*?)</li>", in: s) { g in
             "\n- \(inlineHtmlToMd(g[1]))"
         }
-        s = replaceDotAll("""<figure[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*>.*?</figure>""", in: s) { g in
+        s = replaceDotAll(#"<figure[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*>.*?</figure>"#, in: s) { g in
             "\n![image](asset://\(g[1].lowercased()))\n"
         }
-        s = replaceDotAll("""<img[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*/?>""", in: s) { g in
+        s = replaceDotAll(#"<img[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*/?>"#, in: s) { g in
             "\n![image](asset://\(g[1].lowercased()))\n"
         }
         s = replaceDotAll("<p[^>]*>(.*?)</p>", in: s) { g in
