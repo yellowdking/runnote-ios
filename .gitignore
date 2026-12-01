@@ -1,0 +1,14 @@
+.DS_Store
+.build/
+DerivedData/
+dist/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.ipa
+*.xcarchive
+RunNoteApp/WebCanvas/vendor/
+Packages/*/.build/
+Packages/*/.swiftpm/
+__pycache__/
+*.pyc
