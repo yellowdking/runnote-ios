@@ -478,6 +478,7 @@ int validate_inputs(const argon2_context *context) {
     if (ARGON2_MIN_TIME > context->t_cost) {
         return ARGON2_TIME_TOO_SMALL;
     }
+
     if (ARGON2_MAX_TIME < context->t_cost) {
         return ARGON2_TIME_TOO_LARGE;
     }
