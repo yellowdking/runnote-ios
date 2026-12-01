@@ -1,0 +1,266 @@
+import RunNoteCore
+import SwiftUI
+
+private struct IdentifiableNoteId: Identifiable {
+    let id: String
+}
+
+public struct MainShellView: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    public init() {}
+
+    private var historyBinding: Binding<IdentifiableNoteId?> {
+        Binding(
+            get: { viewModel.historyTargetNoteId.map { IdentifiableNoteId(id: $0) } },
+            set: { viewModel.historyTargetNoteId = $0?.id }
+        )
+    }
+
+    public var body: some View {
+        ZStack(alignment: .top) {
+            palette.bgApp.ignoresSafeArea()
+
+            if viewModel.isInitializing {
+                Color.clear
+            } else if let initErr = viewModel.initErrorMessage {
+                InitRetryView(errorMessage: initErr) {
+                    Task { await viewModel.bootstrap() }
+                }
+            } else if !viewModel.vaultStatus.unlocked {
+                UnlockVaultView()
+            } else {
+                workspaceContent
+            }
+
+            if let toast = viewModel.toastMessage {
+                Text(toast)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(
+                        Capsule()
+                            .fill(palette.bgSurface)
+                            .shadow(color: Color.black.opacity(0.12), radius: 8, y: 3)
+                    )
+                    .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(100)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
+        .sheet(isPresented: $viewModel.showSearchSheet) {
+            SearchSheet()
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
+        .sheet(isPresented: $viewModel.showSettingsSheet) {
+            SettingsSheet()
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
+        .sheet(isPresented: $viewModel.showSyncSheet) {
+            SyncCenterSheet(initialNote: viewModel.syncShareNote)
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
+        .sheet(item: historyBinding) { item in
+            HistorySheet(noteId: item.id)
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
+        .sheet(item: $viewModel.shareSheetPayload) { item in
+            ActivityShareSheet(items: item.items)
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceContent: some View {
+        if horizontalSizeClass == .regular {
+            NavigationSplitView {
+                NoteListView(isSplitSidebar: true)
+            } detail: {
+                if let note = viewModel.activeNote {
+                    ActiveEditorContainer(note: note, showBackButton: false)
+                        .id(note.id)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 32))
+                            .foregroundStyle(palette.textMuted)
+                        Text("选择或新建笔记")
+                            .font(.system(size: 15))
+                            .foregroundStyle(palette.textMuted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.bgApp)
+                }
+            }
+        } else {
+            if let note = viewModel.activeNote {
+                NavigationStack {
+                    ActiveEditorContainer(note: note, showBackButton: true)
+                        .id(note.id)
+                }
+            } else {
+                NavigationStack {
+                    NoteListView(isSplitSidebar: false)
+                }
+            }
+        }
+    }
+}
+
+private struct ActiveEditorContainer: View {
+    let note: Note
+    let showBackButton: Bool
+    @EnvironmentObject private var viewModel: AppViewModel
+
+    var body: some View {
+        Group {
+            if note.type == "text" {
+                TextNoteEditorView(note: note, showBackButton: showBackButton)
+            } else {
+                WebCanvasEditorScreen(note: note, showBackButton: showBackButton)
+            }
+        }
+    }
+}
+
+private struct InitRetryView: View {
+    let errorMessage: String
+    let onRetry: () -> Void
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("润记")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+            Text(errorMessage)
+                .font(.system(size: 14))
+                .foregroundStyle(palette.danger)
+                .multilineTextAlignment(.center)
+            Button("重试", action: onRetry)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(palette.onAccent)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 10)
+                .background(palette.accent, in: Capsule())
+        }
+        .padding(28)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.modal))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.modal)
+                .strokeBorder(palette.border, lineWidth: 1)
+        )
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct UnlockVaultView: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.runPalette) private var palette
+    @State private var password: String = ""
+    @State private var errorText: String = ""
+    @State private var busy: Bool = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                    .fill(palette.accentSoft)
+                    .frame(width: 54, height: 54)
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+            }
+
+            Text("解锁润记")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+
+            SecureField("输入密码", text: $password)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
+                .overlay(
+                    RoundedRectangle(cornerRadius: RunNoteRadii.sm)
+                        .strokeBorder(palette.border, lineWidth: 1)
+                )
+                .submitLabel(.go)
+                .onSubmit { submitUnlock() }
+                .onChange(of: password) { _ in errorText = "" }
+
+            if !errorText.isEmpty {
+                Text(errorText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.danger)
+            }
+
+            Button {
+                submitUnlock()
+            } label: {
+                Text("解锁")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(palette.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(palette.accent, in: Capsule())
+            }
+            .disabled(busy)
+
+            if viewModel.canUseBiometricUnlock {
+                Button {
+                    Task { await viewModel.unlockWithBiometrics() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "faceid")
+                        Text("面容解锁")
+                    }
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(palette.accent)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(26)
+        .frame(maxWidth: 380)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.modal))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.modal)
+                .strokeBorder(palette.border, lineWidth: 1)
+        )
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            if viewModel.canUseBiometricUnlock {
+                await viewModel.unlockWithBiometrics()
+            }
+        }
+    }
+
+    private func submitUnlock() {
+        guard !busy else { return }
+        if password.isEmpty {
+            errorText = "请输入密码"
+            return
+        }
+        busy = true
+        Task {
+            do {
+                try await viewModel.unlockWithPassword(password)
+                password = ""
+            } catch {
+                errorText = "密码错误"
+            }
+            busy = false
+        }
+    }
+}
