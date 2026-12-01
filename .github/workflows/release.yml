@@ -1,0 +1,383 @@
+name: iOS CI & Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+    paths-ignore:
+      - "README.md"
+      - "*.md"
+      - "docs/**"
+  pull_request:
+    branches: ["main"]
+    paths-ignore:
+      - "README.md"
+      - "*.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runnote-ios-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read & Verify Version
+        id: ver
+        shell: bash
+        run: |
+          VER=$(tr -d '\r\n ' < VERSION)
+          if [ -z "$VER" ]; then
+            echo "::error::VERSION file is empty."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$VER" ]]; then
+            echo "::error::Tag ${GITHUB_REF} does not match VERSION ${VER}."
+            exit 1
+          fi
+          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+          BUILD_NUM=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "build_num=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+          echo "Verified VERSION=${VER} (CURRENT_PROJECT_VERSION=${BUILD_NUM})"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run SyncToolSDK & RunNoteCore SwiftPM Unit Tests
+        shell: bash
+        run: |
+          emit_diag() {
+            python3 - "$1" "$2" <<'PY'
+          import pathlib, sys
+          label, p = sys.argv[1], pathlib.Path(sys.argv[2])
+          if p.is_file():
+              lines = [l.strip() for l in p.read_text(errors="replace").splitlines() if l.strip()]
+              errs = [l for l in lines if any(k in l for k in ("error:", "XCTAssert", "failed", "Fatal error"))]
+              chosen = (errs[-40:] + lines[-20:]) if errs else lines[-45:]
+              for i in range(0, len(chosen), 7):
+                  print(f"::error title={label}_{i}::{' || '.join(chosen[i:i+7])[:3500]}")
+          PY
+          }
+          set -o pipefail
+          if ! (cd Packages/SyncToolSDK && swift test --parallel) 2>&1 | tee "$RUNNER_TEMP/synctool-test.log"; then
+            emit_diag "SYNCTOOL_TEST" "$RUNNER_TEMP/synctool-test.log"
+            exit 1
+          fi
+          if ! (cd Packages/RunNoteCore && swift test) 2>&1 | tee "$RUNNER_TEMP/core-test.log"; then
+            emit_diag "CORE_TEST" "$RUNNER_TEMP/core-test.log"
+            exit 1
+          fi
+
+      - name: Unpack WebCanvas Assets & Verify Icons
+        shell: bash
+        run: |
+          python3 scripts/unpack_web_canvas.py
+          python3 scripts/generate_ios_icons.py
+
+      - name: Generate Xcode Project via XcodeGen
+        shell: bash
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Verify iOS Simulator Build
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          BUILD_NUM: ${{ steps.ver.outputs.build_num }}
+        run: |
+          set -o pipefail
+          if ! xcodebuild build \
+            -project RunNote.xcodeproj \
+            -scheme RunNote \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            MARKETING_VERSION="$VER" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" 2>&1 | tee "$RUNNER_TEMP/sim-build.log"; then
+            python3 - "$RUNNER_TEMP/sim-build.log" <<'PY'
+          import pathlib, sys
+          lines = [l.strip() for l in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines() if l.strip()]
+          errs = [l for l in lines if any(k in l for k in ("error:", "ld:", "Undefined symbols", "failed"))]
+          chosen = (errs[-40:] + lines[-15:]) if errs else lines[-45:]
+          for i in range(0, len(chosen), 7):
+              print(f"::error title=SIM_BUILD_{i}::{' || '.join(chosen[i:i+7])[:3500]}")
+          PY
+            exit 1
+          fi
+
+      - name: Build & Package Ad-Hoc Sideload IPA
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          BUILD_NUM: ${{ steps.ver.outputs.build_num }}
+        run: |
+          set -o pipefail
+          if ! xcodebuild build \
+            -project RunNote.xcodeproj \
+            -scheme RunNote \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            MARKETING_VERSION="$VER" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee "$RUNNER_TEMP/ios-release.log"; then
+            python3 - "$RUNNER_TEMP/ios-release.log" <<'PY'
+          import pathlib, sys
+          lines = [l.strip() for l in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines() if l.strip()]
+          errs = [l for l in lines if any(k in l for k in ("error:", "ld:", "Undefined symbols", "failed"))]
+          chosen = (errs[-40:] + lines[-15:]) if errs else lines[-45:]
+          for i in range(0, len(chosen), 7):
+              print(f"::error title=IOS_BUILD_{i}::{' || '.join(chosen[i:i+7])[:3500]}")
+          PY
+            exit 1
+          fi
+
+          APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/RunNote.app"
+          if [ ! -d "$APP_DIR" ]; then
+            echo "::error::Built RunNote.app not found at ${APP_DIR}"
+            exit 1
+          fi
+
+          rm -rf "$RUNNER_TEMP/stage"
+          mkdir -p "$RUNNER_TEMP/stage/Payload" dist
+          cp -R "$APP_DIR" "$RUNNER_TEMP/stage/Payload/"
+          xattr -cr "$RUNNER_TEMP/stage/Payload/RunNote.app"
+          codesign --force --deep --sign "-" --timestamp=none "$RUNNER_TEMP/stage/Payload/RunNote.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/stage/Payload/RunNote.app"
+
+          OUT_IPA="$GITHUB_WORKSPACE/dist/RunNote-iOS-v${VER}.ipa"
+          (cd "$RUNNER_TEMP/stage" && ditto -c -k --sequesterRsrc --keepParent Payload "$OUT_IPA")
+
+          python3 - "$OUT_IPA" <<'PY'
+          import os, sys, zipfile
+          ipa = sys.argv[1]
+          if not os.path.isfile(ipa):
+              sys.exit(f"::error::Missing IPA: {ipa}")
+          with zipfile.ZipFile(ipa, "r") as zf:
+              names = set(zf.namelist())
+              required = [
+                  "Payload/RunNote.app/RunNote",
+                  "Payload/RunNote.app/Info.plist",
+                  "Payload/RunNote.app/WebCanvas/canvas-host.html",
+                  "Payload/RunNote.app/WebCanvas/ios-canvas-bridge.js",
+                  "Payload/RunNote.app/WebCanvas/vendor/js/editors/sketch-editor.js",
+                  "Payload/RunNote.app/WebCanvas/vendor/js/editors/mindmap-editor.js",
+                  "Payload/RunNote.app/WebCanvas/vendor/js/editors/topology-editor.js",
+              ]
+              for req in required:
+                  if req not in names:
+                      sys.exit(f"::error::IPA missing required bundle resource: {req}")
+          print(f"Verified RunNote IPA bundle structure: {ipa} ({os.path.getsize(ipa)} bytes)")
+          PY
+
+      - name: Build Signed Release IPA (Optional Secrets)
+        id: signed_ipa
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          BUILD_NUM: ${{ steps.ver.outputs.build_num }}
+          IOS_CERT_P12_BASE64: ${{ secrets.IOS_CERT_P12_BASE64 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$IOS_CERT_P12_BASE64" ] || [ -z "$IOS_CERT_PASSWORD" ] || [ -z "$IOS_PROVISION_PROFILE_BASE64" ] || [ -z "$IOS_TEAM_ID" ]; then
+            echo "::notice::Apple signing secrets not configured; publishing ad-hoc sideload IPA."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          umask 077
+          KEYCHAIN_PW="$(openssl rand -hex 24)"
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          PP_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          PP_PLIST="$RUNNER_TEMP/profile.plist"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+
+          printf '%s' "$IOS_CERT_P12_BASE64" | tr -d '\r\n ' | base64 -D -o "$CERT_PATH"
+          printf '%s' "$IOS_PROVISION_PROFILE_BASE64" | tr -d '\r\n ' | base64 -D -o "$PP_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$IOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          security cms -D -i "$PP_PATH" > "$PP_PLIST"
+          PP_META=$(python3 - "$PP_PLIST" "$IOS_TEAM_ID" "$EXPORT_PLIST" <<'PY'
+          import plistlib, sys
+          plist_path, team_id, export_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(plist_path, "rb") as f:
+              prof = plistlib.load(f)
+          uuid = prof["UUID"]
+          ent = prof.get("Entitlements", {})
+          app_id = ent.get("application-identifier", f"{team_id}.com.yellowdking.runnote")
+          bundle_id = app_id.split(".", 1)[1] if "." in app_id else "com.yellowdking.runnote"
+          if bundle_id == "*":
+              bundle_id = "com.yellowdking.runnote"
+          provisions_all = bool(prof.get("ProvisionsAllDevices", False))
+          has_devices = bool(prof.get("ProvisionedDevices"))
+          get_task_allow = bool(ent.get("get-task-allow", False))
+          if provisions_all:
+              method = "enterprise"
+          elif get_task_allow:
+              method = "debugging"
+          elif has_devices:
+              method = "release-testing"
+          else:
+              method = "app-store-connect"
+          export_opts = {
+              "method": method,
+              "signingStyle": "manual",
+              "teamID": team_id,
+              "stripSwiftSymbols": True,
+              "compileBitcode": False,
+              "provisioningProfiles": {bundle_id: uuid},
+          }
+          with open(export_path, "wb") as out:
+              plistlib.dump(export_opts, out)
+          print(f"{uuid}|{bundle_id}|{method}")
+          PY
+          )
+          IFS='|' read -r PP_UUID BUNDLE_ID EXPORT_METHOD <<< "$PP_META"
+          echo "pp_uuid=$PP_UUID" >> "$GITHUB_OUTPUT"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PP_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PP_UUID}.mobileprovision"
+
+          set -o pipefail
+          xcodebuild archive \
+            -project RunNote.xcodeproj \
+            -scheme RunNote \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/RunNote.xcarchive" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            MARKETING_VERSION="$VER" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PP_UUID"
+
+          rm -rf "$RUNNER_TEMP/export"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/RunNote.xcarchive" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -exportPath "$RUNNER_TEMP/export"
+
+          EXPORTED_IPA=$(ls "$RUNNER_TEMP/export/"*.ipa | head -n 1)
+          cp "$EXPORTED_IPA" "dist/RunNote-iOS-v${VER}-signed.ipa"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Clean Up Signing Keychain & Certificates
+        if: always()
+        shell: bash
+        env:
+          PP_UUID: ${{ steps.signed_ipa.outputs.pp_uuid }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" >/dev/null 2>&1 || true
+          security list-keychains -d user -s login.keychain-db >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision" "$RUNNER_TEMP/profile.plist" "$RUNNER_TEMP/ExportOptions.plist"
+          if [ -n "$PP_UUID" ]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${PP_UUID}.mobileprovision"
+          fi
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          (cd dist && shasum -a 256 *.ipa > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: runnote-ios-v${{ steps.ver.outputs.version }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: runnote-ios-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Check Existing Release Tag
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$VER" ]]; then
+            echo "::error::Tag ${GITHUB_REF} does not match VERSION ${VER}."
+            exit 1
+          fi
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; skipping automatic release on main."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download Build Artifacts
+        if: steps.check.outputs.publish == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: runnote-ios-v${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: 润记 iOS ${{ needs.build.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            ### 安装方式
+            1. 下载 `RunNote-iOS-${{ needs.build.outputs.tag }}.ipa`。
+            2. 使用 **Sideloadly**、**SideStore** 或 **AltStore** 导入 `.ipa` 并登录 Apple ID 签名安装（免费账号每 7 天续签一次；付费开发者证书或巨魔环境可直接安装）。
+            3. 支持与 Windows、macOS、Android 端扫码同步及 `.rnbak` 备份包互导。
+          files: |
+            dist/*.ipa
+            dist/SHA256SUMS.txt
