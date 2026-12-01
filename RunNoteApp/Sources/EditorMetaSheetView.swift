@@ -1,0 +1,162 @@
+import RunNoteCore
+import SwiftUI
+
+public struct EditorMetaSheetView: View {
+    @Binding public var note: Note
+    public let notebooks: [Notebook]
+    public let onChanged: (Note) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.runPalette) private var palette
+    @State private var newTagInput: String = ""
+
+    public init(
+        note: Binding<Note>,
+        notebooks: [Notebook],
+        onChanged: @escaping (Note) -> Void
+    ) {
+        self._note = note
+        self.notebooks = notebooks
+        self.onChanged = onChanged
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Notebook Picker
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("所属笔记本")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                notebookChip(id: nil, label: "未分类")
+                                ForEach(notebooks) { nb in
+                                    notebookChip(id: nb.id, label: nb.name)
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                    )
+
+                    // Tags Editor
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("标签")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+
+                        if !note.tags.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(note.tags, id: \.self) { tag in
+                                        HStack(spacing: 4) {
+                                            Text("#\(tag)")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(palette.textPrimary)
+                                            Button {
+                                                var updated = note
+                                                updated.tags.removeAll { $0 == tag }
+                                                note = updated
+                                                onChanged(updated)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.system(size: 13))
+                                                    .foregroundStyle(palette.textMuted)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(palette.bgInset, in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("输入标签名", text: $newTagInput)
+                                .textFieldStyle(.plain)
+                                .submitLabel(.done)
+                                .onSubmit { appendDraftTag() }
+                                .modifier(RunInputBoxModifier())
+
+                            Button("添加") {
+                                appendDraftTag()
+                            }
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(palette.onAccent)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(palette.accent, in: Capsule())
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                    )
+                }
+                .padding(16)
+            }
+            .background(palette.bgApp.ignoresSafeArea())
+            .navigationTitle("笔记本与标签")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        appendDraftTag()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func notebookChip(id: String?, label: String) -> some View {
+        let selected = note.notebookId == id
+        Button {
+            var updated = note
+            updated.notebookId = id
+            note = updated
+            onChanged(updated)
+        } label: {
+            Text(label)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? palette.accent : palette.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(selected ? palette.accentSoft : palette.bgInset, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        selected ? palette.accent.opacity(0.4) : palette.borderSubtle,
+                        lineWidth: 1
+                    )
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func appendDraftTag() {
+        var clean = newTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("#") {
+            clean.removeFirst()
+        }
+        clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        newTagInput = ""
+        guard !clean.isEmpty, !note.tags.contains(clean) else { return }
+        var updated = note
+        updated.tags.append(clean)
+        note = updated
+        onChanged(updated)
+    }
+}
