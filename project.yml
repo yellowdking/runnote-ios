@@ -27,10 +27,10 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: RunNoteApp/Sources
-    resources:
       - path: RunNoteApp/Resources/Assets.xcassets
       - path: RunNoteApp/WebCanvas
         type: folder
+        buildPhase: resources
     dependencies:
       - package: RunNoteCore
         product: RunNoteCore
