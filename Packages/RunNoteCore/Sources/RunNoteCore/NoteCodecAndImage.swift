@@ -275,12 +275,12 @@ public enum NoteCodec {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping }
                 .filter { !$0.isEmpty }
         )
-        let sortedTags = dedupTags.sorted { $0.utf8.lexicographicalCompare($1.utf8) }
+        let sortedTags = dedupTags.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
         let cleanTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
         let nfcContent = normalizeNFC(.object(note.content))
         let payload: JSONValue = .object([
             "content": nfcContent,
-            "tags": .array(sortedTags.map { .string($0) }),
+            "tags": .array(sortedTags.map { JSONValue.string($0) }),
             "title": .string(cleanTitle),
             "type": .string(note.type.isEmpty ? "text" : note.type),
         ])
