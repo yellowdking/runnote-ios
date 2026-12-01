@@ -1,0 +1,710 @@
+import CryptoKit
+import Foundation
+import Security
+
+/// Stateless `OHP-v1` OCR client with RAM-only sealed default endpoint, clock-skew recovery,
+/// 10-minute session ticket cache, and body-bound HMAC-SHA256 request signing.
+public enum OcrClient {
+    public static let defaultPort: Int = 18620
+    public static let deployCommand: String =
+        "# 1. 启动文字识别服务（放行 TCP 18620）\n" +
+        "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n" +
+        "# 2. 验证服务状态\n" +
+        "curl http://127.0.0.1:18620/health"
+
+    internal static let ohpVersion = "OHP-v1"
+    internal static let ohpProtocolKey = Data("ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56".utf8)
+    internal static let clientId = "runnote/1.2"
+    private static let userAgent = "RunNote/1.4"
+    private static let ticketRefreshMarginSec: TimeInterval = 60.0
+
+    private static let builtinAppId = Data("com.yellowdking.runnote".utf8)
+    private static let builtinDomain = Data("runnote:builtin-ocr:v1".utf8)
+    private static let builtinSealedHex = "3ad98c232d070dc6f1166478614fb609d2ddd4"
+
+    public struct PingResult: Sendable, Equatable {
+        public let ok: Bool
+        public let latencyMs: Int
+        public let statusText: String
+        public let error: String
+        public let code: String
+
+        public init(ok: Bool, latencyMs: Int = 0, statusText: String = "", error: String = "", code: String = "") {
+            self.ok = ok
+            self.latencyMs = latencyMs
+            self.statusText = statusText
+            self.error = error
+            self.code = code
+        }
+    }
+
+    public struct RecognizeResult: Sendable, Equatable {
+        public let ok: Bool
+        public let text: String
+        public let elapsedMs: Int
+        public let error: String
+        public let code: String
+
+        public init(ok: Bool, text: String = "", elapsedMs: Int = 0, error: String = "", code: String = "") {
+            self.ok = ok
+            self.text = text
+            self.elapsedMs = elapsedMs
+            self.error = error
+            self.code = code
+        }
+    }
+
+    public struct ParsedEndpoint: Sendable, Equatable {
+        public let host: String
+        public let port: Int
+        public let scheme: String
+        public let baseUrl: String
+    }
+
+    private struct CachedSession: Sendable {
+        let ticket: String
+        let sessionKey: String
+        let expiresAtUptime: TimeInterval
+        let clockOffsetSec: TimeInterval
+    }
+
+    private final class SessionStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [String: CachedSession] = [:]
+
+        func getValid(baseUrl: String) -> CachedSession? {
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            defer { lock.unlock() }
+            guard let s = map[baseUrl], (s.expiresAtUptime - now) > OcrClient.ticketRefreshMarginSec else {
+                return nil
+            }
+            return s
+        }
+
+        func put(baseUrl: String, session: CachedSession) {
+            lock.lock()
+            map[baseUrl] = session
+            lock.unlock()
+        }
+
+        func remove(baseUrl: String) {
+            lock.lock()
+            map.removeValue(forKey: baseUrl)
+            lock.unlock()
+        }
+
+        func clear() {
+            lock.lock()
+            map.removeAll()
+            lock.unlock()
+        }
+    }
+
+    private static let sessionStore = SessionStore()
+
+    // MARK: - Sealed Built-in Endpoint Helpers
+
+    internal static func unsealBuiltinEndpoint() -> (host: String, port: Int) {
+        let hex = builtinSealedHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw = hexDecode(hex), !raw.isEmpty else {
+            return ("", defaultPort)
+        }
+        var stream = Data()
+        var ctr: UInt32 = 0
+        let symKey = SymmetricKey(data: builtinAppId)
+        while stream.count < raw.count {
+            var ctrBE = ctr.bigEndian
+            var msg = Data(builtinDomain)
+            Swift.withUnsafeBytes(of: &ctrBE) { msg.append(contentsOf: $0) }
+            let mac = HMAC<SHA256>.authenticationCode(for: msg, using: symKey)
+            stream.append(contentsOf: mac)
+            ctr &+= 1
+        }
+        var unsealedBytes = [UInt8](repeating: 0, count: raw.count)
+        for i in 0..<raw.count {
+            unsealedBytes[i] = raw[i] ^ stream[i]
+        }
+        guard let text = String(bytes: unsealedBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let colon = text.lastIndex(of: ":") else {
+            return ("", defaultPort)
+        }
+        let host = String(text[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let portStr = String(text[text.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, let p = Int(portStr), (1...65535).contains(p) else {
+            return ("", defaultPort)
+        }
+        return (host, p)
+    }
+
+    public static var hasBuiltinOcr: Bool {
+        !unsealBuiltinEndpoint().host.isEmpty
+    }
+
+    public static func isBuiltinOcrHost(_ host: String) -> Bool {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let candidate = (try? parseEndpoint(hostOrUrl: trimmed, port: defaultPort).host.lowercased()) ?? trimmed.lowercased()
+        let builtin = unsealBuiltinEndpoint().host.lowercased()
+        return !builtin.isEmpty && candidate == builtin
+    }
+
+    public static func redactBuiltinOcr(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let (bHost, bPort) = unsealBuiltinEndpoint()
+        guard !bHost.isEmpty else { return text }
+        var out = text
+        for token in [
+            "https://\(bHost):\(bPort)",
+            "http://\(bHost):\(bPort)",
+            "https://\(bHost)",
+            "http://\(bHost)",
+            "\(bHost):\(bPort)",
+            bHost
+        ] {
+            out = out.replacingOccurrences(of: token, with: "[已隐藏]")
+        }
+        return out
+    }
+
+    public static func clearSessionCache() {
+        sessionStore.clear()
+    }
+
+    // MARK: - Endpoint Normalization
+
+    private static let knownEndpointSuffixes: [String] = [
+        "/v1/ocr/batch",
+        "/v1/ocr",
+        "/v1/chat/completions",
+        "/v1/handshake",
+        "/v1/models",
+        "/v1/health",
+        "/healthz",
+        "/health",
+        "/v1"
+    ]
+
+    private static let safeHostRegex = try! NSRegularExpression(pattern: #"^[A-Za-z0-9._-]+$"#)
+
+    public static func parseEndpoint(_ hostOrUrl: String, port: Int = defaultPort) throws -> ParsedEndpoint {
+        try parseEndpoint(hostOrUrl: hostOrUrl, port: port)
+    }
+
+    public static func parseEndpoint(hostOrUrl: String, port: Int = defaultPort) throws -> ParsedEndpoint {
+        let fallbackPort: Int
+        if port == 0 {
+            fallbackPort = defaultPort
+        } else if (1...65535).contains(port) {
+            fallbackPort = port
+        } else {
+            throw VaultError.invalidArgument("服务地址无效")
+        }
+
+        var raw = hostOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            return ParsedEndpoint(host: "", port: fallbackPort, scheme: "http", baseUrl: "")
+        }
+
+        var hasExplicitScheme = raw.contains("://")
+        let lower = raw.lowercased()
+        if lower.hasPrefix("ocrhub://") {
+            raw = "http://" + String(raw.dropFirst("ocrhub://".count))
+            hasExplicitScheme = true
+        } else if lower.hasPrefix("ocrhubs://") {
+            raw = "https://" + String(raw.dropFirst("ocrhubs://".count))
+            hasExplicitScheme = true
+        } else if !hasExplicitScheme {
+            if raw.contains(":") && !raw.hasPrefix("[") && raw.filter({ $0 == ":" }).count >= 2 {
+                raw = "http://[\(raw)]"
+            } else {
+                raw = "http://\(raw)"
+            }
+        }
+
+        guard let comps = URLComponents(string: raw),
+              let rawScheme = comps.scheme?.lowercased(),
+              (rawScheme == "http" || rawScheme == "https"),
+              let rawHost = comps.host, !rawHost.isEmpty else {
+            throw VaultError.invalidArgument("服务地址无效")
+        }
+
+        let cleanHost = try validateHostname(rawHost)
+        let effPort: Int
+        if let uPort = comps.port {
+            guard (1...65535).contains(uPort) else { throw VaultError.invalidArgument("服务地址无效") }
+            effPort = uPort
+        } else if hasExplicitScheme && rawScheme == "https" && port == 0 {
+            effPort = 443
+        } else {
+            effPort = fallbackPort
+        }
+
+        var path = comps.path.replacingOccurrences(of: "/+", with: "/", options: .regularExpression)
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path == "/" { path = "" }
+        let pathLower = path.lowercased()
+        for suffix in knownEndpointSuffixes {
+            if pathLower.hasSuffix(suffix) {
+                path = String(path.dropLast(suffix.count))
+                while path.hasSuffix("/") { path.removeLast() }
+                break
+            }
+        }
+
+        let netlocHost = cleanHost.contains(":") ? "[\(cleanHost)]" : cleanHost
+        let omitPort = (rawScheme == "http" && effPort == 80 && hasExplicitScheme && comps.port == nil)
+            || (rawScheme == "https" && effPort == 443 && comps.port == nil)
+        let netloc = omitPort ? netlocHost : "\(netlocHost):\(effPort)"
+        let baseUrl = "\(rawScheme)://\(netloc)\(path)"
+        return ParsedEndpoint(host: cleanHost, port: effPort, scheme: rawScheme, baseUrl: baseUrl)
+    }
+
+    private static func validateHostname(_ host: String) throws -> String {
+        var clean = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        guard !clean.isEmpty, !clean.contains(where: { $0.isWhitespace }) else {
+            throw VaultError.invalidArgument("服务地址无效")
+        }
+        var in4 = in_addr()
+        if clean.withCString({ inet_pton(AF_INET, $0, &in4) }) == 1 {
+            return clean
+        }
+        var in6 = in6_addr()
+        if clean.withCString({ inet_pton(AF_INET6, $0, &in6) }) == 1 {
+            return clean.lowercased()
+        }
+        let range = NSRange(clean.startIndex..<clean.endIndex, in: clean)
+        guard clean.count <= 253,
+              safeHostRegex.firstMatch(in: clean, options: [], range: range) != nil,
+              !clean.hasPrefix("."),
+              !clean.contains("..") else {
+            throw VaultError.invalidArgument("服务地址无效")
+        }
+        return clean.lowercased()
+    }
+
+    // MARK: - OHP-v1 Cryptographic Primitives
+
+    public static func computeHandshakeProof(timestamp: Int64, clientNonce: String, clientName: String = clientId) -> String {
+        let msg = "\(ohpVersion)|handshake|\(timestamp)|\(clientNonce)|\(clientName)"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: SymmetricKey(data: ohpProtocolKey))
+        return hexEncode(Data(mac))
+    }
+
+    public static func deriveSessionKey(clientNonce: String, serverNonce: String) -> String {
+        let msg = "\(ohpVersion)|session|\(clientNonce)|\(serverNonce)"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: SymmetricKey(data: ohpProtocolKey))
+        return hexEncode(Data(mac))
+    }
+
+    public static func buildHmacHeaders(
+        sessionKey: String,
+        method: String,
+        pathWithQuery: String,
+        body: Data,
+        ticket: String = "",
+        timestamp: String? = nil,
+        nonce: String? = nil
+    ) -> [String: String] {
+        let cleanKey = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { return [:] }
+
+        let ts = timestamp?.trimmingCharacters(in: .whitespacesAndNewlines) ?? String(Int64(Date().timeIntervalSince1970))
+        let nc = nonce?.trimmingCharacters(in: .whitespacesAndNewlines) ?? randomHex(byteCount: 12)
+        let normPath = pathWithQuery.hasPrefix("/") ? pathWithQuery : "/\(pathWithQuery)"
+        let bodySha = hexEncode(Data(SHA256.hash(data: body)))
+        let canonical = "\(ts)\n\(nc)\n\(method.uppercased())\n\(normPath)\n\(bodySha)"
+        let sigMac = HMAC<SHA256>.authenticationCode(
+            for: Data(canonical.utf8),
+            using: SymmetricKey(data: Data(cleanKey.utf8))
+        )
+        var headers: [String: String] = [
+            "X-OCR-Timestamp": ts,
+            "X-OCR-Nonce": nc,
+            "X-OCR-Signature": hexEncode(Data(sigMac))
+        ]
+        if !ticket.isEmpty {
+            headers["X-OCR-Ticket"] = ticket
+        }
+        return headers
+    }
+
+    // MARK: - Public Ping & Recognize Entrypoints
+
+    public static func ping(config: OcrConfig) async -> PingResult {
+        await ping(host: config.host, port: config.port, mode: config.mode)
+    }
+
+    public static func ping(host: String = "", port: Int = 18620, mode: String = "builtin") async -> PingResult {
+        let (effHost, effPort): (String, Int)
+        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "builtin" {
+            (effHost, effPort) = unsealBuiltinEndpoint()
+        } else {
+            (effHost, effPort) = (host, port)
+        }
+
+        let ep: ParsedEndpoint
+        do {
+            ep = try parseEndpoint(hostOrUrl: effHost, port: effPort)
+        } catch {
+            return PingResult(ok: false, error: "服务地址无效", code: "INVALID_ENDPOINT")
+        }
+        guard !ep.baseUrl.isEmpty else {
+            return PingResult(ok: false, error: "未配置识别服务", code: "NOT_CONFIGURED")
+        }
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await executeOhpRequest(
+                endpoint: ep,
+                pathWithQuery: "/v1/models",
+                method: "GET",
+                body: Data(),
+                extraHeaders: ["Accept": "application/json"],
+                timeout: 8.0,
+                forceHandshake: true
+            )
+            let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
+        } catch let httpErr as OhpHttpError {
+            if httpErr.statusCode == 404 {
+                if await probeLegacyHealth(endpoint: ep, timeout: 6.0) {
+                    let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                    return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
+                }
+            }
+            let mapped = mapHttpError(httpErr.statusCode)
+            return PingResult(ok: false, error: mapped.error, code: mapped.code)
+        } catch {
+            let mapped = mapNetworkError(error)
+            return PingResult(ok: false, error: mapped.error, code: mapped.code)
+        }
+    }
+
+    public static func recognize(
+        imageBytes: Data,
+        mime: String = "image/jpeg",
+        config: OcrConfig,
+        format: String = "text"
+    ) async -> RecognizeResult {
+        let (effHost, effPort): (String, Int)
+        if config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "builtin" {
+            (effHost, effPort) = unsealBuiltinEndpoint()
+        } else {
+            (effHost, effPort) = (config.host, config.port)
+        }
+
+        let ep: ParsedEndpoint
+        do {
+            ep = try parseEndpoint(hostOrUrl: effHost, port: effPort)
+        } catch {
+            return RecognizeResult(ok: false, error: "服务地址无效", code: "INVALID_ENDPOINT")
+        }
+        guard !ep.baseUrl.isEmpty else {
+            return RecognizeResult(ok: false, error: "未配置识别服务", code: "NOT_CONFIGURED")
+        }
+        guard !imageBytes.isEmpty else {
+            return RecognizeResult(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
+        }
+
+        // Normalize HEIC / Display P3 / oversized camera photos before OCR upload (preserve PDFs untouched).
+        let cleanMimeInput = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let (uploadBytes, uploadMime): (Data, String)
+        if cleanMimeInput == "application/pdf" {
+            (uploadBytes, uploadMime) = (imageBytes, "application/pdf")
+        } else if let normalized = try? ImageTranscoder.normalizeForVault(imageBytes, preferredMime: cleanMimeInput.isEmpty ? "image/jpeg" : cleanMimeInput) {
+            (uploadBytes, uploadMime) = normalized
+        } else {
+            (uploadBytes, uploadMime) = (imageBytes, cleanMimeInput.isEmpty ? "application/octet-stream" : cleanMimeInput)
+        }
+
+        let fmtClean: String = {
+            let f = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["text", "json", "markdown"].contains(f) ? f : "text"
+        }()
+        let pathWithQuery = "/v1/ocr?format=\(fmtClean)"
+        let acceptHeader = (fmtClean == "json") ? "application/json" : "text/plain"
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let respBytes: Data
+        let respContentType: String
+        do {
+            (respBytes, respContentType) = try await executeOhpRequest(
+                endpoint: ep,
+                pathWithQuery: pathWithQuery,
+                method: "POST",
+                body: uploadBytes,
+                extraHeaders: ["Content-Type": uploadMime, "Accept": acceptHeader],
+                timeout: 30.0,
+                forceHandshake: false
+            )
+        } catch let httpErr as OhpHttpError {
+            let mapped = mapHttpError(httpErr.statusCode)
+            return RecognizeResult(ok: false, error: mapped.error, code: mapped.code)
+        } catch {
+            let mapped = mapNetworkError(error)
+            return RecognizeResult(ok: false, error: mapped.error, code: mapped.code)
+        }
+
+        let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+        let decodedText = String(decoding: respBytes, as: UTF8.self)
+
+        if respContentType.contains("application/json") || fmtClean == "json" {
+            if let jv = try? JSONValue.parseJSONString(decodedText),
+               let obj = jv.objectValue,
+               let textVal = obj["text"]?.stringValue {
+                let normalizedText = textVal.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                return RecognizeResult(ok: true, text: normalizedText, elapsedMs: elapsedMs)
+            }
+        }
+        let plainText = decodedText.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return RecognizeResult(ok: true, text: plainText, elapsedMs: elapsedMs)
+    }
+
+    // MARK: - Internal Transport & Handshake
+
+    private struct OhpHttpError: Error {
+        let statusCode: Int
+        let body: Data
+    }
+
+    private static func makeSession(for host: String, timeout: TimeInterval) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout + 4.0
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        if isLocalOrPrivateHost(host) {
+            cfg.connectionProxyDictionary = [:]
+        }
+        return URLSession(configuration: cfg)
+    }
+
+    private static func isLocalOrPrivateHost(_ host: String) -> Bool {
+        let low = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low == "localhost" || low == "localhost.localdomain" || low == "::1" { return true }
+        var addr = in_addr()
+        guard low.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+        let ip = UInt32(bigEndian: addr.s_addr)
+        return (ip >> 24) == 127
+            || (ip >> 24) == 10
+            || (ip >> 20) == ((172 << 4) | 1)
+            || (ip >> 16) == ((192 << 8) | 168)
+            || (ip >> 16) == ((169 << 8) | 254)
+    }
+
+    private static func performHandshake(
+        endpoint: ParsedEndpoint,
+        timeout: TimeInterval,
+        clockOffset: TimeInterval = 0.0,
+        allowClockRetry: Bool = true
+    ) async throws -> CachedSession {
+        guard let url = URL(string: "\(endpoint.baseUrl)/v1/handshake") else {
+            throw OhpHttpError(statusCode: 400, body: Data())
+        }
+        let clientNonce = randomHex(byteCount: 16)
+        let ts = Int64(Date().timeIntervalSince1970 + clockOffset)
+        let proof = computeHandshakeProof(timestamp: ts, clientNonce: clientNonce, clientName: clientId)
+        let reqObj: JSONValue = .object([
+            "client": .string(clientId),
+            "client_nonce": .string(clientNonce),
+            "ts": .int(ts)
+        ])
+        let bodyBytes = Data(reqObj.toCanonicalJSONString().utf8)
+
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.httpBody = bodyBytes
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(proof, forHTTPHeaderField: "X-OCR-Proof")
+
+        let urlSession = makeSession(for: endpoint.host, timeout: timeout)
+        defer { urlSession.finishTasksAndInvalidate() }
+
+        let (respData, urlResp) = try await urlSession.data(for: req)
+        guard let http = urlResp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if http.statusCode == 409 && allowClockRetry {
+            if let errText = String(data: respData, encoding: .utf8),
+               let jv = try? JSONValue.parseJSONString(errText),
+               let srvTime = jv["server_time"]?.doubleValue {
+                let adjusted = srvTime - Date().timeIntervalSince1970
+                return try await performHandshake(endpoint: endpoint, timeout: timeout, clockOffset: adjusted, allowClockRetry: false)
+            }
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw OhpHttpError(statusCode: http.statusCode, body: respData)
+        }
+        guard let respText = String(data: respData, encoding: .utf8),
+              let jv = try? JSONValue.parseJSONString(respText),
+              let obj = jv.objectValue else {
+            throw OhpHttpError(statusCode: 502, body: Data())
+        }
+        let ticket = (obj["ticket"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverNonce = (obj["server_nonce"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expiresIn = obj["expires_in"]?.doubleValue ?? 600.0
+        guard !ticket.isEmpty && !serverNonce.isEmpty else {
+            throw OhpHttpError(statusCode: 401, body: Data())
+        }
+        let effOffset: TimeInterval
+        if let srvTime = obj["server_time"]?.doubleValue {
+            effOffset = srvTime - Date().timeIntervalSince1970
+        } else {
+            effOffset = clockOffset
+        }
+        let sessionKey = deriveSessionKey(clientNonce: clientNonce, serverNonce: serverNonce)
+        let cached = CachedSession(
+            ticket: ticket,
+            sessionKey: sessionKey,
+            expiresAtUptime: ProcessInfo.processInfo.systemUptime + max(30.0, expiresIn),
+            clockOffsetSec: effOffset
+        )
+        sessionStore.put(baseUrl: endpoint.baseUrl, session: cached)
+        return cached
+    }
+
+    private static func executeOhpRequest(
+        endpoint: ParsedEndpoint,
+        pathWithQuery: String,
+        method: String,
+        body: Data,
+        extraHeaders: [String: String],
+        timeout: TimeInterval,
+        forceHandshake: Bool
+    ) async throws -> (Data, String) {
+        guard let url = URL(string: "\(endpoint.baseUrl)\(pathWithQuery)") else {
+            throw OhpHttpError(statusCode: 400, body: Data())
+        }
+
+        for attempt in 0..<2 {
+            let needFresh = (attempt == 0) ? forceHandshake : true
+            let session: CachedSession
+            if !needFresh, let existing = sessionStore.getValid(baseUrl: endpoint.baseUrl) {
+                session = existing
+            } else {
+                session = try await performHandshake(endpoint: endpoint, timeout: min(timeout, 8.0))
+            }
+
+            let ts = String(Int64(Date().timeIntervalSince1970 + session.clockOffsetSec))
+            let hmacHeaders = buildHmacHeaders(
+                sessionKey: session.sessionKey,
+                method: method,
+                pathWithQuery: pathWithQuery,
+                body: body,
+                ticket: session.ticket,
+                timestamp: ts
+            )
+
+            var req = URLRequest(url: url, timeoutInterval: timeout)
+            req.httpMethod = method.uppercased()
+            if req.httpMethod != "GET" && req.httpMethod != "HEAD" {
+                req.httpBody = body
+            }
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            for (k, v) in hmacHeaders { req.setValue(v, forHTTPHeaderField: k) }
+
+            let urlSession = makeSession(for: endpoint.host, timeout: timeout)
+            defer { urlSession.finishTasksAndInvalidate() }
+
+            let (respData, urlResp) = try await urlSession.data(for: req)
+            guard let http = urlResp as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 401 && attempt == 0 {
+                sessionStore.remove(baseUrl: endpoint.baseUrl)
+                continue
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw OhpHttpError(statusCode: http.statusCode, body: respData)
+            }
+            let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            return (respData, ct)
+        }
+        throw OhpHttpError(statusCode: 401, body: Data())
+    }
+
+    private static func probeLegacyHealth(endpoint: ParsedEndpoint, timeout: TimeInterval) async -> Bool {
+        guard let url = URL(string: "\(endpoint.baseUrl)/health") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let urlSession = makeSession(for: endpoint.host, timeout: timeout)
+        defer { urlSession.finishTasksAndInvalidate() }
+        guard let (_, resp) = try? await urlSession.data(for: req),
+              let http = resp as? HTTPURLResponse else { return false }
+        return (200..<300).contains(http.statusCode)
+    }
+
+    private static func mapHttpError(_ code: Int) -> (error: String, code: String) {
+        switch code {
+        case 401: return ("服务校验失败", "AUTH_FAILED")
+        case 403: return ("访问被拒绝", "FORBIDDEN")
+        case 404: return ("识别接口不存在", "NOT_FOUND")
+        case 413: return ("图片体积过大", "PAYLOAD_TOO_LARGE")
+        case 429: return ("请求过于频繁", "RATE_LIMITED")
+        case 400, 415, 422: return ("图片格式不支持", "BAD_REQUEST")
+        case 500...599: return ("识别服务异常", "SERVER_ERROR")
+        default: return ("识别请求失败", "HTTP_ERROR")
+        }
+    }
+
+    private static func mapNetworkError(_ error: Error) -> (error: String, code: String) {
+        if let urlErr = error as? URLError, urlErr.code == .timedOut {
+            return ("连接超时", "TIMEOUT")
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
+            return ("连接超时", "TIMEOUT")
+        }
+        return ("无法连接识别服务", "CONNECTION_ERROR")
+    }
+
+    // MARK: - Byte & Hex Helpers
+
+    private static func randomHex(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        return hexEncode(Data(bytes))
+    }
+
+    private static func hexEncode(_ data: Data) -> String {
+        let chars = Array("0123456789abcdef".utf8)
+        var out = [UInt8](repeating: 0, count: data.count * 2)
+        for (i, b) in data.enumerated() {
+            out[i * 2] = chars[Int(b >> 4)]
+            out[i * 2 + 1] = chars[Int(b & 0x0F)]
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func hexDecode(_ hex: String) -> Data? {
+        let utf8 = Array(hex.utf8)
+        guard utf8.count % 2 == 0 else { return nil }
+        var out = Data(capacity: utf8.count / 2)
+        var i = 0
+        while i < utf8.count {
+            guard let hi = hexNibble(utf8[i]), let lo = hexNibble(utf8[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    private static func hexNibble(_ b: UInt8) -> UInt8? {
+        switch b {
+        case 0x30...0x39: return b - 0x30
+        case 0x41...0x46: return b - 0x41 + 10
+        case 0x61...0x66: return b - 0x61 + 10
+        default: return nil
+        }
+    }
+}
