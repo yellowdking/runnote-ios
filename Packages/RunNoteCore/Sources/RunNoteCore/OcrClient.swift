@@ -14,7 +14,7 @@ public enum OcrClient {
 
     internal static let ohpVersion = "OHP-v1"
     internal static let ohpProtocolKey = Data("ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56".utf8)
-    internal static let clientId = "runnote/1.2"
+    public static let clientId = "runnote/1.2"
     private static let userAgent = "RunNote/1.4"
     private static let ticketRefreshMarginSec: TimeInterval = 60.0
 
