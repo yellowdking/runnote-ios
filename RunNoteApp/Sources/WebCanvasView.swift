@@ -1,0 +1,715 @@
+import Foundation
+import RunNoteCore
+import SwiftUI
+import UIKit
+import WebKit
+
+// MARK: - Single-Origin Custom Scheme Handler (`runnote-app://local/...`)
+
+public final class RunNoteURLSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let vault: VaultManager
+    private let lock = NSLock()
+    private var stoppedTasks = Set<ObjectIdentifier>()
+
+    public init(vault: VaultManager) {
+        self.vault = vault
+        super.init()
+    }
+
+    public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let taskId = ObjectIdentifier(urlSchemeTask)
+        guard let url = urlSchemeTask.request.url else {
+            failIfActive(urlSchemeTask, id: taskId, code: 400)
+            return
+        }
+
+        let rawPath = url.path
+        if rawPath.hasPrefix("/assets/") {
+            let assetId = String(rawPath.dropFirst("/assets/".count)).removingPercentEncoding ?? ""
+            do {
+                let (data, mime) = try vault.getAssetBytes(assetId: assetId)
+                respondIfActive(urlSchemeTask, id: taskId, url: url, data: data, mime: mime)
+            } catch {
+                failIfActive(urlSchemeTask, id: taskId, code: 404)
+            }
+            return
+        }
+
+        guard let baseDir = Bundle.main.resourceURL?.appendingPathComponent("WebCanvas", isDirectory: true) else {
+            failIfActive(urlSchemeTask, id: taskId, code: 500)
+            return
+        }
+
+        let relPath = (rawPath.isEmpty || rawPath == "/")
+            ? "canvas-host.html"
+            : String(rawPath.drop(while: { $0 == "/" }))
+        let targetURL = baseDir.appendingPathComponent(relPath).standardizedFileURL
+        let baseStandard = baseDir.standardizedFileURL.path
+
+        guard targetURL.path.hasPrefix(baseStandard),
+              let data = try? Data(contentsOf: targetURL) else {
+            failIfActive(urlSchemeTask, id: taskId, code: 404)
+            return
+        }
+
+        let mime = Self.mimeType(forExtension: targetURL.pathExtension)
+        respondIfActive(urlSchemeTask, id: taskId, url: url, data: data, mime: mime)
+    }
+
+    public func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let taskId = ObjectIdentifier(urlSchemeTask)
+        lock.lock()
+        stoppedTasks.insert(taskId)
+        lock.unlock()
+    }
+
+    private func isStopped(_ id: ObjectIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stoppedTasks.contains(id)
+    }
+
+    private func clearStopped(_ id: ObjectIdentifier) {
+        lock.lock()
+        stoppedTasks.remove(id)
+        lock.unlock()
+    }
+
+    private func respondIfActive(_ task: WKURLSchemeTask, id: ObjectIdentifier, url: URL, data: Data, mime: String) {
+        guard !isStopped(id) else {
+            clearStopped(id)
+            return
+        }
+        let headers: [String: String] = [
+            "Content-Type": mime,
+            "Content-Length": "\(data.count)",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+        ]
+        if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
+            task.didReceive(response)
+            task.didReceive(data)
+            task.didFinish()
+        } else {
+            task.didFailWithError(URLError(.cannotParseResponse))
+        }
+        clearStopped(id)
+    }
+
+    private func failIfActive(_ task: WKURLSchemeTask, id: ObjectIdentifier, code: Int) {
+        guard !isStopped(id) else {
+            clearStopped(id)
+            return
+        }
+        if let url = task.request.url,
+           let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Access-Control-Allow-Origin": "*"]) {
+            task.didReceive(resp)
+            task.didFinish()
+        } else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+        }
+        clearStopped(id)
+    }
+
+    private static func mimeType(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "js", "mjs": return "text/javascript; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "json": return "application/json; charset=utf-8"
+        case "svg": return "image/svg+xml"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        default: return "application/octet-stream"
+        }
+    }
+}
+
+// MARK: - Weak Script Message Proxy (Prevents WKUserContentController Retain Cycle)
+
+private final class WeakScriptReplyProxy: NSObject, WKScriptMessageHandlerWithReply {
+    weak var target: WKScriptMessageHandlerWithReply?
+
+    init(target: WKScriptMessageHandlerWithReply) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard let target else {
+            replyHandler(["ok": false], nil)
+            return
+        }
+        target.userContentController(userContentController, didReceive: message, replyHandler: replyHandler)
+    }
+}
+
+// MARK: - WebCanvas Bridge Controller
+
+@MainActor
+public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScriptMessageHandlerWithReply, UIScrollViewDelegate {
+    @Published public var saveStatus: String = "已保存"
+    @Published public var currentNote: Note
+    public var titleDraft: String
+    public var titleDirty: Bool = false
+
+    public weak var webView: WKWebView?
+    public weak var viewModel: AppViewModel?
+    private var currentTheme: String = "light"
+    private var bridgeReady: Bool = false
+    private var kbHideObserver: NSObjectProtocol?
+
+    public init(note: Note) {
+        self.currentNote = note
+        self.titleDraft = note.title
+        super.init()
+        kbHideObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.webView?.scrollView.contentOffset = .zero
+            }
+        }
+    }
+
+    deinit {
+        if let obs = kbHideObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    // Lock UIScrollView contentOffset to zero even when <input>/<textarea> focuses
+    nonisolated public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        MainActor.assumeIsolated {
+            if scrollView.contentOffset != .zero {
+                scrollView.contentOffset = .zero
+            }
+        }
+    }
+
+    nonisolated public func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        nil
+    }
+
+    public func updateTheme(_ theme: String) {
+        let next = theme == "dark" ? "dark" : "light"
+        guard next != currentTheme else { return }
+        currentTheme = next
+        guard bridgeReady else { return }
+        webView?.evaluateJavaScript("window.__runnoteSetTheme && window.__runnoteSetTheme('\(next)')", completionHandler: nil)
+    }
+
+    public func mountNoteIfReady() {
+        guard bridgeReady, let webView else { return }
+        guard let encoded = try? JSONEncoder().encode(currentNote),
+              let jsonStr = String(data: encoded, encoding: .utf8) else {
+            return
+        }
+        let safeTheme = currentTheme == "dark" ? "dark" : "light"
+        webView.evaluateJavaScript("window.__runnoteMountNote(\(jsonStr), '\(safeTheme)')", completionHandler: nil)
+    }
+
+    public func undo() {
+        webView?.evaluateJavaScript("window.__runnoteUndo && window.__runnoteUndo()", completionHandler: nil)
+    }
+
+    public func redo() {
+        webView?.evaluateJavaScript("window.__runnoteRedo && window.__runnoteRedo()", completionHandler: nil)
+    }
+
+    public func exportCanvas(format: String) {
+        let safeFmt = format.replacingOccurrences(of: "'", with: "")
+        webView?.evaluateJavaScript("window.__runnoteExport && window.__runnoteExport('\(safeFmt)')", completionHandler: nil)
+    }
+
+    public func flushNow() async {
+        guard let vm = viewModel else { return }
+        var noteToSave = currentNote
+        var shouldSave = false
+
+        if titleDirty && titleDraft != noteToSave.title {
+            noteToSave.title = titleDraft
+            titleDirty = false
+            shouldSave = true
+        }
+
+        if bridgeReady, let webView {
+            if let raw = try? await webView.evaluateJavaScript("window.__runnoteFlushNow && window.__runnoteFlushNow()") as? String,
+               let parsed = try? JSONValue.parseJSONString(raw),
+               let contentObj = parsed["content"]?.objectValue {
+                if contentObj != noteToSave.content {
+                    noteToSave.content = contentObj
+                    shouldSave = true
+                }
+            }
+        }
+
+        if shouldSave {
+            currentNote = noteToSave
+            if vm.saveNote(noteToSave) != nil {
+                if let latest = try? vm.vault.getNote(noteId: noteToSave.id) {
+                    currentNote = latest
+                }
+                saveStatus = "已保存"
+            }
+        }
+    }
+
+    // MARK: - WKScriptMessageHandlerWithReply
+
+    nonisolated public func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        Task { @MainActor in
+            let response = await self.handleBridgeMessage(message.body)
+            replyHandler(response, nil)
+        }
+    }
+
+    private func handleBridgeMessage(_ body: Any) async -> [String: Any] {
+        guard let dict = body as? [String: Any],
+              let action = dict["action"] as? String else {
+            return ["ok": false, "error": "无效请求"]
+        }
+
+        switch action {
+        case "bridgeReady":
+            bridgeReady = true
+            if let vm = viewModel {
+                currentTheme = vm.config.theme
+            }
+            mountNoteIfReady()
+            return ["ok": true]
+
+        case "onChange":
+            guard let vm = viewModel,
+                  let contentAny = dict["content"],
+                  let contentVal = try? JSONValue.fromFoundationObject(contentAny),
+                  let contentObj = contentVal.objectValue else {
+                return ["ok": false]
+            }
+            currentNote.title = titleDraft
+            currentNote.content = contentObj
+            titleDirty = false
+            if vm.saveNote(currentNote) != nil {
+                if let latest = try? vm.vault.getNote(noteId: currentNote.id) {
+                    currentNote = latest
+                }
+                saveStatus = "已保存"
+            }
+            return ["ok": true]
+
+        case "onNotify":
+            if let msg = dict["message"] as? String {
+                viewModel?.showToast(msg)
+            }
+            return ["ok": true]
+
+        case "copyText":
+            if let txt = dict["text"] as? String {
+                UIPasteboard.general.string = txt
+                viewModel?.showToast("已复制")
+            }
+            return ["ok": true]
+
+        case "saveAsset":
+            guard let vm = viewModel,
+                  let dataUrl = dict["dataUrl"] as? String else {
+                return ["ok": false, "error": "无效资源"]
+            }
+            let mime = (dict["mime"] as? String) ?? "image/png"
+            do {
+                let saved = try vm.vault.saveAssetDataURL(dataUrl, defaultMime: mime)
+                return ["ok": true, "assetId": saved.assetId, "mime": saved.mime]
+            } catch {
+                return ["ok": false, "error": "保存图片失败"]
+            }
+
+        case "ocrDataUrl":
+            guard let vm = viewModel,
+                  let dataUrl = dict["dataUrl"] as? String else {
+                return ["ok": false, "error": "无效图片"]
+            }
+            guard vm.config.ocr.configured else {
+                return ["ok": false, "error": "请先配置识别服务"]
+            }
+            guard let commaIdx = dataUrl.firstIndex(of: ","),
+                  let imgData = Data(base64Encoded: String(dataUrl[dataUrl.index(after: commaIdx)...])) else {
+                return ["ok": false, "error": "图片解码失败"]
+            }
+            let res = await OcrClient.recognize(imageBytes: imgData, mime: "image/png", config: vm.config.ocr)
+            if res.ok {
+                let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let updateIdx = (dict["updateIndex"] as? Bool) ?? true
+                if updateIdx && !clean.isEmpty {
+                    _ = try? vm.vault.updateNoteOcrText(noteId: currentNote.id, ocrText: clean, append: true)
+                }
+                return ["ok": true, "text": clean]
+            } else {
+                return ["ok": false, "error": res.error.isEmpty ? "识别失败" : res.error]
+            }
+
+        case "createTextFromOcr":
+            guard let vm = viewModel else { return ["ok": false] }
+            let newTitle = (dict["title"] as? String) ?? "识字笔记"
+            let rawText = (dict["text"] as? String) ?? ""
+            await flushNow()
+            let content: [String: JSONValue] = [
+                "markdown": .string(rawText),
+                "html": .string(NoteCodec.markdownToHtml(rawText)),
+                "embeds": .array([]),
+            ]
+            if let created = try? vm.vault.createNote(
+                type: "text",
+                title: newTitle,
+                notebookId: currentNote.notebookId,
+                content: content
+            ) {
+                vm.refreshNotes()
+                vm.activeNote = created
+                vm.selectedNoteId = created.id
+                vm.showToast("已新建图文")
+                return ["ok": true, "noteId": created.id]
+            }
+            return ["ok": false, "error": "创建失败"]
+
+        case "scanLanTopology":
+            let rawCidr = (dict["cidr"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let manual = (rawCidr?.isEmpty == false) ? rawCidr : nil
+            let outcome = await LanScanner.scanSubnet(manualCidr: manual)
+            let topoObj = JSONValue.object(outcome.topologyContent).toFoundationObject()
+            return [
+                "ok": outcome.ok,
+                "topology": topoObj,
+                "deviceCount": outcome.devices.count,
+                "cidr": outcome.subnet?.cidr ?? "",
+                "warning": outcome.warning,
+                "error": outcome.error,
+            ]
+
+        case "shareExport":
+            guard let vm = viewModel,
+                  let fmt = dict["format"] as? String,
+                  let payload = dict["data"] as? String else {
+                return ["ok": false]
+            }
+            presentExportShare(format: fmt, dataString: payload, viewModel: vm)
+            return ["ok": true]
+
+        default:
+            return ["ok": false, "error": "不支持的操作"]
+        }
+    }
+
+    private func presentExportShare(format: String, dataString: String, viewModel: AppViewModel) {
+        let safeBase = currentNote.title
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = safeBase.isEmpty ? "润记图示" : safeBase
+        let tmpDir = FileManager.default.temporaryDirectory
+
+        if format == "png" {
+            guard let comma = dataString.firstIndex(of: ","),
+                  let pngData = Data(base64Encoded: String(dataString[dataString.index(after: comma)...])) else {
+                viewModel.showToast("导出失败")
+                return
+            }
+            let url = tmpDir.appendingPathComponent("\(prefix).png")
+            try? pngData.write(to: url, options: .atomic)
+            viewModel.shareSheetPayload = ActivityShareItem(items: [url])
+        } else if format == "svg" {
+            let url = tmpDir.appendingPathComponent("\(prefix).svg")
+            try? dataString.data(using: .utf8)?.write(to: url, options: .atomic)
+            viewModel.shareSheetPayload = ActivityShareItem(items: [url])
+        } else if format == "md" {
+            let url = tmpDir.appendingPathComponent("\(prefix).md")
+            try? dataString.data(using: .utf8)?.write(to: url, options: .atomic)
+            viewModel.shareSheetPayload = ActivityShareItem(items: [url])
+        }
+    }
+}
+
+// MARK: - UIViewRepresentable WKWebView Stage
+
+public struct WebCanvasView: UIViewRepresentable {
+    @ObservedObject public var controller: WebCanvasBridgeController
+    public let vault: VaultManager
+    public let theme: String
+
+    public init(controller: WebCanvasBridgeController, vault: VaultManager, theme: String) {
+        self.controller = controller
+        self.vault = vault
+        self.theme = theme
+    }
+
+    public func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        let schemeHandler = RunNoteURLSchemeHandler(vault: vault)
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: "runnote-app")
+        config.userContentController.addScriptMessageHandler(
+            WeakScriptReplyProxy(target: controller),
+            contentWorld: .page,
+            name: "runnoteBridge"
+        )
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.allowsLinkPreview = false
+        webView.allowsBackForwardNavigationGestures = false
+
+        // Hard-lock UIScrollView so soft keyboard never displaces the canvas viewport
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.bouncesZoom = false
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 1.0
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.delegate = controller
+
+        controller.webView = webView
+        if let hostURL = URL(string: "runnote-app://local/canvas-host.html") {
+            webView.load(URLRequest(url: hostURL))
+        }
+        return webView
+    }
+
+    public func updateUIView(_ uiView: WKWebView, context: Context) {
+        controller.updateTheme(theme)
+    }
+
+    public static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "runnoteBridge", contentWorld: .page)
+    }
+}
+
+// MARK: - Full Canvas Editor Screen (Sketch / MindMap / Topology)
+
+public struct WebCanvasEditorScreen: View {
+    public let showBackButton: Bool
+    @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.runPalette) private var palette
+
+    @StateObject private var controller: WebCanvasBridgeController
+    @State private var title: String
+    @State private var showMetaSheet: Bool = false
+    @State private var titleDebounceTask: Task<Void, Never>?
+
+    public init(note: Note, showBackButton: Bool = true) {
+        self.showBackButton = showBackButton
+        self._controller = StateObject(wrappedValue: WebCanvasBridgeController(note: note))
+        self._title = State(initialValue: note.title)
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            topHeaderBar
+            Divider().overlay(palette.borderSubtle)
+
+            WebCanvasView(
+                controller: controller,
+                vault: viewModel.vault,
+                theme: viewModel.config.theme
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.bgSurface)
+        }
+        .background(palette.bgApp)
+        .background(InteractivePopDisabler())
+        .navigationBarHidden(true)
+        .onAppear {
+            controller.viewModel = viewModel
+            viewModel.activeEditorFlushHandler = { [weak controller] in
+                await controller?.flushNow()
+            }
+        }
+        .onDisappear {
+            let ctrl = controller
+            Task { @MainActor in
+                await ctrl.flushNow()
+            }
+            viewModel.activeEditorFlushHandler = nil
+        }
+        .onChange(of: viewModel.activeNote) { nextNote in
+            guard let nextNote, nextNote.id == controller.currentNote.id else { return }
+            // When restored from HistorySheet, remount updated content in WebCanvas
+            if nextNote.syncMeta.rev != controller.currentNote.syncMeta.rev ||
+                nextNote.content != controller.currentNote.content {
+                controller.currentNote = nextNote
+                title = nextNote.title
+                controller.titleDraft = nextNote.title
+                controller.mountNoteIfReady()
+            }
+        }
+        .sheet(isPresented: $showMetaSheet) {
+            EditorMetaSheetView(
+                note: $controller.currentNote,
+                notebooks: viewModel.config.notebooks
+            ) { updated in
+                controller.currentNote = updated
+                _ = viewModel.saveNote(updated, skipAutoHistory: true)
+            }
+            .environment(\.runPalette, palette)
+        }
+    }
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 8) {
+            if showBackButton {
+                Button {
+                    Task {
+                        await controller.flushNow()
+                        await viewModel.closeActiveNote()
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 32, height: 32)
+                }
+            }
+
+            NoteTypeBadgeView(type: controller.currentNote.type)
+
+            TextField("无标题", text: $title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+                .textFieldStyle(.plain)
+                .lineLimit(1)
+                .onChange(of: title) { next in
+                    controller.titleDraft = next
+                    controller.titleDirty = true
+                    controller.saveStatus = "未保存"
+                    titleDebounceTask?.cancel()
+                    titleDebounceTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        guard !Task.isCancelled else { return }
+                        await controller.flushNow()
+                    }
+                }
+
+            Spacer(minLength: 4)
+
+            Button {
+                controller.undo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+
+            Button {
+                controller.redo()
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+
+            Button {
+                Task {
+                    await controller.flushNow()
+                    if let summary = viewModel.saveNote(controller.currentNote, skipAutoHistory: true) {
+                        await viewModel.openSyncSheet(forNote: summary)
+                    }
+                }
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 15))
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(width: 30, height: 30)
+            }
+
+            Menu {
+                Button {
+                    controller.currentNote.pinned.toggle()
+                    _ = viewModel.saveNote(controller.currentNote, skipAutoHistory: true)
+                } label: {
+                    Label(controller.currentNote.pinned ? "取消置顶" : "置顶", systemImage: "pin")
+                }
+
+                Button {
+                    controller.currentNote.favorite.toggle()
+                    _ = viewModel.saveNote(controller.currentNote, skipAutoHistory: true)
+                } label: {
+                    Label(controller.currentNote.favorite ? "取消星标" : "加星标", systemImage: "star")
+                }
+
+                Button {
+                    showMetaSheet = true
+                } label: {
+                    Label("笔记本与标签", systemImage: "tag")
+                }
+
+                Button {
+                    Task {
+                        await controller.flushNow()
+                        await viewModel.openHistorySheet(forNoteId: controller.currentNote.id)
+                    }
+                } label: {
+                    Label("历史版本", systemImage: "clock.arrow.circlepath")
+                }
+
+                Divider()
+
+                Button {
+                    controller.exportCanvas(format: "png")
+                } label: {
+                    Label("导出 PNG 图片", systemImage: "photo")
+                }
+
+                Button {
+                    controller.exportCanvas(format: "svg")
+                } label: {
+                    Label("导出 SVG 矢量图", systemImage: "square.on.circle")
+                }
+
+                Button {
+                    controller.exportCanvas(format: "md")
+                } label: {
+                    Label("导出 Markdown", systemImage: "doc.plaintext")
+                }
+
+                Divider()
+
+                if controller.currentNote.trashed {
+                    Button {
+                        _ = try? viewModel.vault.restoreNote(noteId: controller.currentNote.id)
+                        controller.currentNote.trashed = false
+                        viewModel.refreshNotes()
+                        viewModel.showToast("已恢复笔记")
+                    } label: {
+                        Label("恢复笔记", systemImage: "arrow.uturn.backward")
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        try? viewModel.vault.deleteNote(noteId: controller.currentNote.id, permanent: false)
+                        Task { await viewModel.closeActiveNote() }
+                    } label: {
+                        Label("移入废纸篓", systemImage: "trash")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 17))
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(width: 32, height: 32)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(palette.bgApp)
+    }
+}
