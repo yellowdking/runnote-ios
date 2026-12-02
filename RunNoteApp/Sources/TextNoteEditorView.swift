@@ -3,12 +3,7 @@ import PhotosUI
 import RunNoteCore
 import SwiftUI
 import UIKit
-
-private struct TextOcrDraft: Identifiable {
-    let id = UUID()
-    let assetIds: [String]
-    var text: String
-}
+import UniformTypeIdentifiers
 
 public struct TextNoteEditorView: View {
     public let showBackButton: Bool
@@ -27,8 +22,9 @@ public struct TextNoteEditorView: View {
     @State private var showCameraSheet: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showOcrPicker: Bool = false
+    @State private var showOcrFileImporter: Bool = false
     @State private var ocrBusy: Bool = false
-    @State private var ocrDraft: TextOcrDraft?
+    @State private var ocrDraft: OcrDraftPayload?
     @State private var previewAssetId: String?
     @State private var debounceTask: Task<Void, Never>?
 
@@ -142,6 +138,20 @@ public struct TextNoteEditorView: View {
                 selectedPhotoItem = nil
             }
         }
+        .fileImporter(
+            isPresented: $showOcrFileImporter,
+            allowedContentTypes: [.pdf, .image],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let first = urls.first {
+                    runDirectFileOcr(url: first)
+                }
+            case .failure:
+                viewModel.showToast("读取文件失败")
+            }
+        }
         .sheet(isPresented: $showMetaSheet) {
             EditorMetaSheetView(
                 note: $currentNote,
@@ -165,7 +175,9 @@ public struct TextNoteEditorView: View {
         }
         .sheet(item: $ocrDraft) { draft in
             OcrResultEditorSheet(
-                initialText: draft.text,
+                draft: draft,
+                ocrConfig: viewModel.config.ocr,
+                primaryActionTitle: "插入正文",
                 onCopy: { txt in
                     UIPasteboard.general.string = txt
                     viewModel.showToast("已复制")
@@ -174,7 +186,7 @@ public struct TextNoteEditorView: View {
                     saveOcrToIndex(text: txt, assetIds: draft.assetIds)
                     viewModel.showToast("已存入检索索引")
                 },
-                onInsertToBody: { txt in
+                onPrimaryAction: { txt in
                     saveOcrToIndex(text: txt, assetIds: draft.assetIds)
                     markdownBody = markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? txt
@@ -322,24 +334,29 @@ public struct TextNoteEditorView: View {
                 .foregroundStyle(palette.textPrimary)
             }
 
-            if !embeds.isEmpty {
+            if embeds.count > 1 {
                 Button {
+                    showOcrPicker = true
+                } label: {
+                    ocrButtonLabel
+                }
+                .disabled(ocrBusy)
+            } else {
+                Menu {
                     if embeds.count == 1 {
-                        runOcr(assetIds: [embeds[0].assetId])
-                    } else {
-                        showOcrPicker = true
+                        Button {
+                            runOcr(assetIds: [embeds[0].assetId])
+                        } label: {
+                            Label("识图", systemImage: "photo")
+                        }
+                    }
+                    Button {
+                        showOcrFileImporter = true
+                    } label: {
+                        Label("选择文件", systemImage: "doc")
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        if ocrBusy {
-                            ProgressView().scaleEffect(0.75)
-                        } else {
-                            Image(systemName: "text.viewfinder")
-                        }
-                        Text("识图")
-                    }
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.accent)
+                    ocrButtonLabel
                 }
                 .disabled(ocrBusy)
             }
@@ -355,19 +372,53 @@ public struct TextNoteEditorView: View {
         .background(palette.bgSurface)
     }
 
+    private var ocrButtonLabel: some View {
+        HStack(spacing: 4) {
+            if ocrBusy {
+                ProgressView().scaleEffect(0.75)
+            } else {
+                Image(systemName: "text.viewfinder")
+            }
+            Text("识图")
+        }
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(palette.accent)
+    }
+
     private var ocrMultiImagePickerSheet: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
-                Button {
-                    showOcrPicker = false
-                    runOcr(assetIds: embeds.map(\.assetId))
-                } label: {
-                    Text("全部识图 (\(embeds.count))")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(palette.onAccent)
+                HStack(spacing: 10) {
+                    Button {
+                        showOcrPicker = false
+                        runOcr(assetIds: embeds.map(\.assetId))
+                    } label: {
+                        Text("全部识图 (\(embeds.count))")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(palette.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(palette.accent, in: Capsule())
+                    }
+
+                    Button {
+                        Task { @MainActor in
+                            showOcrPicker = false
+                            try? await Task.sleep(nanoseconds: 320_000_000)
+                            showOcrFileImporter = true
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc")
+                            Text("选择文件")
+                        }
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
-                        .background(palette.accent, in: Capsule())
+                        .background(palette.bgSurface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
+                    }
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -395,14 +446,14 @@ public struct TextNoteEditorView: View {
             }
             .padding(20)
             .background(palette.bgApp.ignoresSafeArea())
-            .navigationTitle("选择图片识图")
+            .navigationTitle("识图")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { showOcrPicker = false }
                 }
             }
-            .presentationDetents([.height(260)])
+            .presentationDetents([.height(270)])
         }
     }
 
@@ -468,9 +519,10 @@ public struct TextNoteEditorView: View {
                 let vault = viewModel.vault
                 Task.detached(priority: .utility) {
                     if let (transcoded, effMime) = try? vault.getAssetBytes(assetId: saved.assetId) {
-                        let res = await OcrClient.recognize(imageBytes: transcoded, mime: effMime, config: ocrCfg)
-                        if res.ok && !res.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            _ = try? vault.updateNoteOcrText(noteId: noteId, ocrText: res.text.trimmingCharacters(in: .whitespacesAndNewlines), append: true)
+                        let res = await OcrClient.enqueueAutoIndex(imageBytes: transcoded, mime: effMime, config: ocrCfg)
+                        let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if res.ok && !clean.isEmpty {
+                            _ = try? vault.updateNoteOcrText(noteId: noteId, ocrText: clean, append: true)
                             try? vault.recordNoteOcrAsset(noteId: noteId, assetId: saved.assetId)
                         }
                     }
@@ -525,24 +577,126 @@ public struct TextNoteEditorView: View {
         let vault = viewModel.vault
         Task {
             var collected: [String] = []
+            var perItemTexts: [String] = []
+            var sources: [OcrSourceItem] = []
             var lastErr = ""
+
             for aid in assetIds {
-                if let (bytes, mime) = try? vault.getAssetBytes(assetId: aid) {
-                    let res = await OcrClient.recognize(imageBytes: bytes, mime: mime, config: ocrCfg)
-                    if res.ok && !res.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        collected.append(res.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                    } else if !res.error.isEmpty {
-                        lastErr = res.error
-                    }
+                guard let (bytes, mime) = try? vault.getAssetBytes(assetId: aid) else { continue }
+                if bytes.count > 15 * 1024 * 1024 {
+                    lastErr = "文件体积过大"
+                    continue
+                }
+                let isLong = (mime.lowercased() != "application/pdf") && OcrClient.isLongScreenshot(bytes)
+                sources.append(OcrSourceItem(data: bytes, mime: mime, isLongScreenshot: isLong))
+                let res = await OcrClient.recognize(
+                    imageBytes: bytes,
+                    mime: mime,
+                    config: ocrCfg,
+                    format: "text"
+                )
+                let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                perItemTexts.append(clean)
+                if res.ok && !clean.isEmpty {
+                    collected.append(clean)
+                } else if !res.error.isEmpty {
+                    lastErr = res.error
                 }
             }
             ocrBusy = false
             if !collected.isEmpty {
-                ocrDraft = TextOcrDraft(assetIds: assetIds, text: collected.joined(separator: "\n\n"))
+                ocrDraft = OcrDraftPayload(
+                    assetIds: assetIds,
+                    initialFormat: "text",
+                    initialText: collected.joined(separator: "\n\n"),
+                    perItemInitialTexts: perItemTexts,
+                    sources: sources
+                )
             } else {
                 viewModel.showToast(lastErr.isEmpty ? "未识别到文字" : lastErr)
             }
         }
+    }
+
+    private func runDirectFileOcr(url: URL) {
+        let ocrCfg = viewModel.config.ocr
+        guard ocrCfg.configured else {
+            viewModel.showToast("请先在设置中填写识别服务地址")
+            return
+        }
+        guard !ocrBusy else { return }
+
+        let hasScope = url.startAccessingSecurityScopedResource()
+        defer {
+            if hasScope {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = vals.fileSize,
+           fileSize > 15 * 1024 * 1024 {
+            viewModel.showToast("文件体积过大")
+            return
+        }
+        guard let rawData = try? Data(contentsOf: url), !rawData.isEmpty else {
+            viewModel.showToast("读取文件失败")
+            return
+        }
+        if rawData.count > 15 * 1024 * 1024 {
+            viewModel.showToast("文件体积过大")
+            return
+        }
+
+        let mime = Self.detectFileOcrMime(url: url, data: rawData)
+        let isPdf = (mime == "application/pdf")
+        let isLong = !isPdf && OcrClient.isLongScreenshot(rawData)
+        // PDFs default to `表格` (`markdown`); images (including long screenshots) default to `文本` (`text`)
+        let initialFormat = isPdf ? "markdown" : "text"
+        let sourceItem = OcrSourceItem(data: rawData, mime: mime, isLongScreenshot: isLong)
+
+        ocrBusy = true
+        Task {
+            let res = await OcrClient.recognize(
+                imageBytes: rawData,
+                mime: mime,
+                config: ocrCfg,
+                format: initialFormat
+            )
+            let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            ocrBusy = false
+            if res.ok && !clean.isEmpty {
+                ocrDraft = OcrDraftPayload(
+                    assetIds: [],
+                    initialFormat: initialFormat,
+                    initialText: clean,
+                    perItemInitialTexts: [clean],
+                    sources: [sourceItem]
+                )
+            } else {
+                viewModel.showToast(res.error.isEmpty ? "未识别到文字" : res.error)
+            }
+        }
+    }
+
+    private static func detectFileOcrMime(url: URL, data: Data) -> String {
+        if data.starts(with: [0x25, 0x50, 0x44, 0x46, 0x2D]) {
+            return "application/pdf"
+        }
+        let ext = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let utType = UTType(filenameExtension: ext), utType.conforms(to: .pdf) {
+            return "application/pdf"
+        }
+        if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) || ext == "png" {
+            return "image/png"
+        }
+        if ext == "webp" {
+            return "image/webp"
+        }
+        if ext == "heic" || ext == "heif" {
+            return "image/heic"
+        }
+        return "image/jpeg"
     }
 
     private func saveOcrToIndex(text: String, assetIds: [String]) {
@@ -574,7 +728,7 @@ public struct TextNoteEditorView: View {
     }
 }
 
-// MARK: - Supporting Subviews & UITextView Wrapper
+// MARK: - UITextView Wrapper & Camera Picker
 
 private struct IdentifiableAsset: Identifiable {
     let id: String
@@ -773,441 +927,6 @@ private final class UIActionButton: UIButton {
 
     @objc private func handleTap() {
         onTap()
-    }
-}
-
-private struct TextEmbedThumbCard: View {
-    let assetId: String
-    let vault: VaultManager
-    let ocrBusy: Bool
-    var badgeLabel: String = "识图"
-    let onTapPreview: () -> Void
-    let onTapOcr: () -> Void
-    let onTapDelete: (() -> Void)?
-
-    @Environment(\.runPalette) private var palette
-    @State private var uiImage: UIImage?
-
-    var body: some View {
-        ZStack {
-            if let uiImage {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 138, height: 106)
-                    .clipped()
-            } else {
-                Rectangle()
-                    .fill(palette.bgInset)
-                    .frame(width: 138, height: 106)
-            }
-
-            VStack {
-                HStack {
-                    Spacer()
-                    if let onTapDelete {
-                        Button(action: onTapDelete) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(palette.textPrimary)
-                                .frame(width: 22, height: 22)
-                                .background(palette.bgSurface.opacity(0.88), in: Circle())
-                        }
-                        .padding(5)
-                    }
-                }
-                Spacer()
-                HStack {
-                    Button(action: onTapOcr) {
-                        Text(ocrBusy ? "识别中" : badgeLabel)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.textPrimary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(palette.bgSurface.opacity(0.9), in: Capsule())
-                    }
-                    .disabled(ocrBusy)
-                    .padding(6)
-                    Spacer()
-                }
-            }
-        }
-        .frame(width: 138, height: 106)
-        .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                .strokeBorder(palette.border, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTapPreview)
-        .task(id: assetId) {
-            let v = vault
-            let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return UIImage(data: data)
-            }.value
-            uiImage = loaded
-        }
-    }
-}
-
-private struct TextMarkdownPreviewPane: View {
-    let markdown: String
-    let embeds: [TextEmbedItem]
-    let vault: VaultManager
-    let onPreviewAsset: (String) -> Void
-    let onToggleTodoLine: (Int) -> Void
-
-    @Environment(\.runPalette) private var palette
-
-    private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
-
-    var body: some View {
-        let lines = markdown.components(separatedBy: "\n")
-        let inlineIds = collectInlineIds()
-        let extraEmbeds = embeds.filter { !inlineIds.contains($0.assetId) }
-
-        VStack(alignment: .leading, spacing: 10) {
-            if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && extraEmbeds.isEmpty {
-                Text("暂无正文")
-                    .font(.system(size: 15))
-                    .foregroundStyle(palette.textMuted)
-            } else {
-                ForEach(Array(lines.enumerated()), id: \.offset) { idx, rawLine in
-                    renderLine(rawLine, index: idx)
-                }
-
-                ForEach(extraEmbeds) { item in
-                    InlineVaultImageView(assetId: item.assetId, vault: vault) {
-                        onPreviewAsset(item.assetId)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func collectInlineIds() -> Set<String> {
-        guard let regex = Self.inlineAssetRegex else { return [] }
-        let ns = markdown as NSString
-        let matches = regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length))
-        var set = Set<String>()
-        for m in matches where m.numberOfRanges >= 3 {
-            set.insert(ns.substring(with: m.range(at: 2)))
-        }
-        return set
-    }
-
-    @ViewBuilder
-    private func renderLine(_ rawLine: String, index: Int) -> some View {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-        let assetIds = extractAssetIds(in: trimmed)
-        let stripped = stripInlineImages(from: trimmed)
-
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            Divider().overlay(palette.border).padding(.vertical, 4)
-        } else {
-            if !stripped.isEmpty {
-                if stripped.hasPrefix("- [ ] ") || stripped.lowercased().hasPrefix("- [x] ") {
-                    let checked = stripped.lowercased().hasPrefix("- [x] ")
-                    let label = String(stripped.dropFirst(6))
-                    Button {
-                        onToggleTodoLine(index)
-                    } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: checked ? "checkmark.square.fill" : "square")
-                                .foregroundStyle(checked ? palette.accent : palette.textMuted)
-                                .font(.system(size: 17))
-                            Text(label)
-                                .font(.system(size: 16))
-                                .strikethrough(checked)
-                                .foregroundStyle(checked ? palette.textMuted : palette.textPrimary)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                } else if stripped.hasPrefix("# ") {
-                    Text(String(stripped.dropFirst(2)))
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                } else if stripped.hasPrefix("## ") {
-                    Text(String(stripped.dropFirst(3)))
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                } else if stripped.hasPrefix("### ") {
-                    Text(String(stripped.dropFirst(4)))
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                } else if stripped.hasPrefix("> ") {
-                    HStack(spacing: 10) {
-                        Capsule()
-                            .fill(palette.accent)
-                            .frame(width: 3)
-                        Text(String(stripped.dropFirst(2)))
-                            .font(.system(size: 15))
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.xs))
-                } else if stripped.hasPrefix("- ") || stripped.hasPrefix("* ") {
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("•")
-                            .foregroundStyle(palette.accent)
-                        Text(String(stripped.dropFirst(2)))
-                            .font(.system(size: 16))
-                            .foregroundStyle(palette.textPrimary)
-                    }
-                } else {
-                    Text((try? AttributedString(markdown: stripped)) ?? AttributedString(stripped))
-                        .font(.system(size: 16))
-                        .foregroundStyle(palette.textPrimary)
-                }
-            }
-
-            ForEach(assetIds, id: \.self) { aid in
-                InlineVaultImageView(assetId: aid, vault: vault) {
-                    onPreviewAsset(aid)
-                }
-            }
-        }
-    }
-
-    private func extractAssetIds(in line: String) -> [String] {
-        guard let regex = Self.inlineAssetRegex else { return [] }
-        let ns = line as NSString
-        return regex.matches(in: line, range: NSRange(location: 0, length: ns.length)).compactMap { m in
-            m.numberOfRanges >= 3 ? ns.substring(with: m.range(at: 2)) : nil
-        }
-    }
-
-    private func stripInlineImages(from line: String) -> String {
-        guard let regex = Self.inlineAssetRegex else { return line }
-        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-        return regex.stringByReplacingMatches(in: line, range: range, withTemplate: "").trimmingCharacters(in: .whitespaces)
-    }
-}
-
-private struct InlineVaultImageView: View {
-    let assetId: String
-    let vault: VaultManager
-    let onTap: () -> Void
-    @Environment(\.runPalette) private var palette
-    @State private var uiImage: UIImage?
-
-    var body: some View {
-        Group {
-            if let uiImage {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 340)
-                    .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                    )
-                    .onTapGesture(perform: onTap)
-            } else {
-                RoundedRectangle(cornerRadius: RunNoteRadii.card)
-                    .fill(palette.bgInset)
-                    .frame(height: 110)
-            }
-        }
-        .task(id: assetId) {
-            let v = vault
-            uiImage = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return UIImage(data: data)
-            }.value
-        }
-    }
-}
-
-private struct OcrResultEditorSheet: View {
-    @State var text: String
-    let onCopy: (String) -> Void
-    let onIndexOnly: (String) -> Void
-    let onInsertToBody: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.runPalette) private var palette
-
-    init(
-        initialText: String,
-        onCopy: @escaping (String) -> Void,
-        onIndexOnly: @escaping (String) -> Void,
-        onInsertToBody: @escaping (String) -> Void
-    ) {
-        self._text = State(initialValue: initialText)
-        self.onCopy = onCopy
-        self.onIndexOnly = onIndexOnly
-        self.onInsertToBody = onInsertToBody
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 14) {
-                TextEditor(text: $text)
-                    .font(.system(size: 15))
-                    .padding(10)
-                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: RunNoteRadii.card)
-                            .strokeBorder(palette.border, lineWidth: 1)
-                    )
-
-                HStack(spacing: 8) {
-                    Button {
-                        onCopy(text)
-                        dismiss()
-                    } label: {
-                        Text("复制")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(palette.textPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(palette.bgSurface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
-                    }
-
-                    Button {
-                        onIndexOnly(text)
-                        dismiss()
-                    } label: {
-                        Text("仅存索引")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(palette.textPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(palette.bgSurface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
-                    }
-
-                    Button {
-                        onInsertToBody(text)
-                        dismiss()
-                    } label: {
-                        Text("插入正文")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(palette.accent, in: Capsule())
-                    }
-                }
-            }
-            .padding(16)
-            .background(palette.bgApp.ignoresSafeArea())
-            .navigationTitle("识图结果")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-        }
-    }
-}
-
-private struct FullscreenAssetImageViewer: View {
-    let assetId: String
-    let vault: VaultManager
-    let onToast: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var uiImage: UIImage?
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var sharePayload: ActivityShareItem?
-
-    var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
-
-            if let uiImage {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .offset(offset)
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { val in
-                                scale = min(max(1.0, lastScale * val), 4.5)
-                            }
-                            .onEnded { _ in
-                                lastScale = scale
-                                if scale <= 1.02 { offset = .zero }
-                            }
-                    )
-                    .simultaneousGesture(
-                        DragGesture()
-                            .onChanged { value in
-                                guard scale > 1.02 else { return }
-                                offset = value.translation
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            if scale > 1.1 {
-                                scale = 1.0; lastScale = 1.0; offset = .zero
-                            } else {
-                                scale = 2.4; lastScale = 2.4
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            HStack {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(.white.opacity(0.18), in: Circle())
-                }
-                Spacer()
-                if let uiImage {
-                    Button {
-                        UIImageWriteToSavedPhotosAlbum(uiImage, nil, nil, nil)
-                        onToast("已保存到相册")
-                    } label: {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.white.opacity(0.18), in: Circle())
-                    }
-                    Button {
-                        sharePayload = ActivityShareItem(items: [uiImage])
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.white.opacity(0.18), in: Circle())
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-        }
-        .sheet(item: $sharePayload) { payload in
-            ActivityShareSheet(items: payload.items)
-        }
-        .task(id: assetId) {
-            let v = vault
-            uiImage = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return UIImage(data: data)
-            }.value
-        }
     }
 }
 
