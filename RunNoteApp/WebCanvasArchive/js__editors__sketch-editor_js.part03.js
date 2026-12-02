@@ -1,3 +1,58 @@
+  }
+
+  function computeContentBounds() {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of state.strokes) {
+      const b = getStrokeBBox(s);
+      if (!b) continue;
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.w);
+      maxY = Math.max(maxY, b.y + b.h);
+    }
+    for (const sh of state.shapes) {
+      const b = getShapeBBox(sh);
+      if (!b) continue;
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.w);
+      maxY = Math.max(maxY, b.y + b.h);
+    }
+    if (!Number.isFinite(minX)) return null;
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }
+
+  function fitToContent() {
+    const bounds = computeContentBounds();
+    if (!bounds) {
+      state.viewport.x = 0;
+      state.viewport.y = 0;
+      state.viewport.zoom = 1;
+      updateToolbarUI();
+      scheduleRender();
+      return;
+    }
+    const pad = 72;
+    const availW = Math.max(120, viewWidth - pad * 2);
+    const availH = Math.max(120, viewHeight - pad * 2 - 48);
+    const zoom = clamp(Math.min(availW / Math.max(1, bounds.w), availH / Math.max(1, bounds.h), 1.5), MIN_ZOOM, MAX_ZOOM);
+    state.viewport.zoom = round2(zoom);
+    state.viewport.x = round1(viewWidth / 2 - (bounds.x + bounds.w / 2) * state.viewport.zoom);
+    state.viewport.y = round1((viewHeight - 36) / 2 - (bounds.y + bounds.h / 2) * state.viewport.zoom);
+    updateToolbarUI();
+    scheduleRender();
+  }
+
+  /* ---------- Selection & Resize Helpers ---------- */
+
+  function getSelectionBBox() {
+    if (selectedIds.size === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
     let maxY = -Infinity;
     for (const s of state.strokes) {
       if (!selectedIds.has(s.id)) continue;
@@ -513,58 +568,3 @@
     } else if (mode === 'shape' && activeDraftShape) {
       const sh = activeDraftShape;
       activeDraftShape = null;
-      const valid =
-        sh.kind === 'line' || sh.kind === 'arrow'
-          ? Math.hypot(sh.x2 - sh.x1, sh.y2 - sh.y1) >= 6
-          : Math.abs(sh.w) >= 6 || Math.abs(sh.h) >= 6;
-      if (valid) {
-        if (sh.kind === 'rect' || sh.kind === 'ellipse') {
-          const x = Math.min(sh.x, sh.x + sh.w);
-          const y = Math.min(sh.y, sh.y + sh.h);
-          sh.x = round1(x);
-          sh.y = round1(y);
-          sh.w = round1(Math.abs(sh.w));
-          sh.h = round1(Math.abs(sh.h));
-        }
-        state.shapes.push(sh);
-        pushHistory(true);
-      }
-    } else if (mode === 'marquee' && marqueeRect) {
-      const mBox = {
-        x: Math.min(marqueeRect.x1, marqueeRect.x2),
-        y: Math.min(marqueeRect.y1, marqueeRect.y2),
-        w: Math.abs(marqueeRect.x2 - marqueeRect.x1),
-        h: Math.abs(marqueeRect.y2 - marqueeRect.y1),
-      };
-      marqueeRect = null;
-      if (mBox.w > 4 || mBox.h > 4) {
-        for (const s of state.strokes) {
-          const b = getStrokeBBox(s);
-          if (b && bboxIntersects(b, mBox)) selectedIds.add(s.id);
-        }
-        for (const sh of state.shapes) {
-          const b = getShapeBBox(sh);
-          if (b && bboxIntersects(b, mBox)) selectedIds.add(sh.id);
-        }
-      }
-    } else if (mode === 'move') {
-      const moved =
-        dragStartWorld &&
-        e &&
-        Math.hypot(screenToWorld(getPointerLocal(e).sx, getPointerLocal(e).sy).x - dragStartWorld.x,
-          screenToWorld(getPointerLocal(e).sx, getPointerLocal(e).sy).y - dragStartWorld.y) > 0.5;
-      moveSnapshots = null;
-      if (moved) pushHistory(true);
-    } else if (mode === 'resize') {
-      resizeInfo = null;
-      pushHistory(true);
-    }
-
-    dragStartWorld = null;
-    lastWorldPt = null;
-    scheduleRender();
-  }
-
-  canvas.addEventListener('pointerup', finishPointerInteraction);
-  canvas.addEventListener('pointercancel', finishPointerInteraction);
-
