@@ -14,8 +14,8 @@
     },
     {
       "target": "vendor/styles/editors.css",
-      "rawBytes": 17474,
-      "sha256": "e8181e200dcf63d2259bfc7e8810c618a582a015445b8afe10c3db1658eb4d03",
+      "rawBytes": 19355,
+      "sha256": "ae71b2833f86a430da8708bec9d89104ac58d8112b2578600dea29c8202f7593",
       "encoding": "utf8-concat",
       "chunks": [
         "styles__editors_css.part00.css",
@@ -33,8 +33,8 @@
     },
     {
       "target": "vendor/js/editors/sketch-editor.js",
-      "rawBytes": 95662,
-      "sha256": "cf2d09e627b814a6f1e136062d4e787f9ffd78b4e5657aff4c3ccd96163fb398",
+      "rawBytes": 97655,
+      "sha256": "6481c40ab1bea4b5169fd90bef70f83862e9846a9b2a796c91b837b7c0769a8d",
       "encoding": "utf8-concat",
       "chunks": [
         "js__editors__sketch-editor_js.part00.js",
