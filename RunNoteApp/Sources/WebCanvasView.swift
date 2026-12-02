@@ -162,6 +162,7 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     private var currentTheme: String = "light"
     private var bridgeReady: Bool = false
     private var kbHideObserver: NSObjectProtocol?
+    private var pendingOcrExportContinuation: CheckedContinuation<Data?, Never>?
 
     public init(note: Note) {
         self.currentNote = note
@@ -226,6 +227,53 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     public func exportCanvas(format: String) {
         let safeFmt = format.replacingOccurrences(of: "'", with: "")
         webView?.evaluateJavaScript("window.__runnoteExport && window.__runnoteExport('\(safeFmt)')", completionHandler: nil)
+    }
+
+    public func captureCanvasPngData() async -> Data? {
+        guard bridgeReady, let webView else { return nil }
+        if let prev = pendingOcrExportContinuation {
+            pendingOcrExportContinuation = nil
+            prev.resume(returning: nil)
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            self.pendingOcrExportContinuation = cont
+            Task { @MainActor in
+                _ = try? await webView.callAsyncJavaScript(
+                    "return await (window.__runnoteExport ? window.__runnoteExport('png') : { ok: false });",
+                    arguments: [:],
+                    in: nil,
+                    in: .page
+                )
+                if let leftover = self.pendingOcrExportContinuation {
+                    self.pendingOcrExportContinuation = nil
+                    leftover.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func createTextNoteFromOcr(title: String, text: String) async -> String? {
+        guard let vm = viewModel else { return nil }
+        await flushNow()
+        let content: [String: JSONValue] = [
+            "markdown": .string(text),
+            "html": .string(NoteCodec.markdownToHtml(text)),
+            "embeds": .array([]),
+        ]
+        if let created = try? vm.vault.createNote(
+            type: "text",
+            title: title,
+            notebookId: currentNote.notebookId,
+            content: content
+        ) {
+            vm.refreshNotes()
+            vm.activeNote = created
+            vm.selectedNoteId = created.id
+            vm.showToast("已新建图文")
+            return created.id
+        }
+        return nil
     }
 
     public func flushNow() async {
@@ -345,7 +393,24 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
                   let imgData = Data(base64Encoded: String(dataUrl[dataUrl.index(after: commaIdx)...])) else {
                 return ["ok": false, "error": "图片解码失败"]
             }
-            let res = await OcrClient.recognize(imageBytes: imgData, mime: "image/png", config: vm.config.ocr)
+            if imgData.count > 15 * 1024 * 1024 {
+                return ["ok": false, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"]
+            }
+            let rawFmt = ((dict["format"] as? String) ?? (dict["fmt"] as? String) ?? "text")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let effFmt: String
+            if (rawFmt == "markdown" || rawFmt == "md") && !OcrClient.isLongScreenshot(imgData) {
+                effFmt = "markdown"
+            } else {
+                effFmt = "text"
+            }
+            let res = await OcrClient.recognize(
+                imageBytes: imgData,
+                mime: "image/png",
+                config: vm.config.ocr,
+                format: effFmt
+            )
             if res.ok {
                 let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let updateIdx = (dict["updateIndex"] as? Bool) ?? true
@@ -358,26 +423,10 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             }
 
         case "createTextFromOcr":
-            guard let vm = viewModel else { return ["ok": false] }
             let newTitle = (dict["title"] as? String) ?? "识字笔记"
             let rawText = (dict["text"] as? String) ?? ""
-            await flushNow()
-            let content: [String: JSONValue] = [
-                "markdown": .string(rawText),
-                "html": .string(NoteCodec.markdownToHtml(rawText)),
-                "embeds": .array([]),
-            ]
-            if let created = try? vm.vault.createNote(
-                type: "text",
-                title: newTitle,
-                notebookId: currentNote.notebookId,
-                content: content
-            ) {
-                vm.refreshNotes()
-                vm.activeNote = created
-                vm.selectedNoteId = created.id
-                vm.showToast("已新建图文")
-                return ["ok": true, "noteId": created.id]
+            if let noteId = await createTextNoteFromOcr(title: newTitle, text: rawText) {
+                return ["ok": true, "noteId": noteId]
             }
             return ["ok": false, "error": "创建失败"]
 
@@ -396,6 +445,18 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             ]
 
         case "shareExport":
+            if let cont = pendingOcrExportContinuation {
+                pendingOcrExportContinuation = nil
+                if let fmt = dict["format"] as? String, fmt == "png",
+                   let payload = dict["data"] as? String,
+                   let comma = payload.firstIndex(of: ","),
+                   let pngData = Data(base64Encoded: String(payload[payload.index(after: comma)...])) {
+                    cont.resume(returning: pngData)
+                } else {
+                    cont.resume(returning: nil)
+                }
+                return ["ok": true]
+            }
             guard let vm = viewModel,
                   let fmt = dict["format"] as? String,
                   let payload = dict["data"] as? String else {
@@ -503,6 +564,8 @@ public struct WebCanvasEditorScreen: View {
     @StateObject private var controller: WebCanvasBridgeController
     @State private var title: String
     @State private var showMetaSheet: Bool = false
+    @State private var canvasOcrBusy: Bool = false
+    @State private var canvasOcrDraft: OcrDraftPayload?
     @State private var titleDebounceTask: Task<Void, Never>?
 
     public init(note: Note, showBackButton: Bool = true) {
@@ -561,6 +624,34 @@ public struct WebCanvasEditorScreen: View {
             }
             .environment(\.runPalette, palette)
         }
+        .sheet(item: $canvasOcrDraft) { draft in
+            OcrResultEditorSheet(
+                draft: draft,
+                ocrConfig: viewModel.config.ocr,
+                primaryActionTitle: "新建图文",
+                onCopy: { txt in
+                    UIPasteboard.general.string = txt
+                    viewModel.showToast("已复制")
+                },
+                onIndexOnly: { txt in
+                    let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        _ = try? viewModel.vault.updateNoteOcrText(noteId: controller.currentNote.id, ocrText: clean, append: true)
+                    }
+                    viewModel.showToast("已存入检索索引")
+                },
+                onPrimaryAction: { txt in
+                    let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { return }
+                    _ = try? viewModel.vault.updateNoteOcrText(noteId: controller.currentNote.id, ocrText: clean, append: true)
+                    let baseTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手写" : title
+                    Task {
+                        _ = await controller.createTextNoteFromOcr(title: "\(baseTitle) · 识字", text: clean)
+                    }
+                }
+            )
+            .environment(\.runPalette, palette)
+        }
     }
 
     private var topHeaderBar: some View {
@@ -600,6 +691,24 @@ public struct WebCanvasEditorScreen: View {
 
             Spacer(minLength: 4)
 
+            if controller.currentNote.type == "sketch" {
+                Button {
+                    runCanvasOcr()
+                } label: {
+                    if canvasOcrBusy {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Image(systemName: "text.viewfinder")
+                            .font(.system(size: 14))
+                            .foregroundStyle(palette.accent)
+                            .frame(width: 28, height: 28)
+                    }
+                }
+                .disabled(canvasOcrBusy)
+            }
+
             Button {
                 controller.undo()
             } label: {
@@ -633,6 +742,13 @@ public struct WebCanvasEditorScreen: View {
             }
 
             Menu {
+                Button {
+                    runCanvasOcr()
+                } label: {
+                    Label("识图", systemImage: "text.viewfinder")
+                }
+                .disabled(canvasOcrBusy)
+
                 Button {
                     controller.currentNote.pinned.toggle()
                     _ = viewModel.saveNote(controller.currentNote, skipAutoHistory: true)
@@ -711,5 +827,48 @@ public struct WebCanvasEditorScreen: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(palette.bgApp)
+    }
+
+    private func runCanvasOcr() {
+        let ocrCfg = viewModel.config.ocr
+        guard ocrCfg.configured else {
+            viewModel.showToast("请先在设置中填写识别服务地址")
+            return
+        }
+        guard !canvasOcrBusy else { return }
+        canvasOcrBusy = true
+        Task {
+            guard let pngData = await controller.captureCanvasPngData(), !pngData.isEmpty else {
+                canvasOcrBusy = false
+                viewModel.showToast("画布为空")
+                return
+            }
+            if pngData.count > 15 * 1024 * 1024 {
+                canvasOcrBusy = false
+                viewModel.showToast("文件体积过大")
+                return
+            }
+            let isLong = OcrClient.isLongScreenshot(pngData)
+            let src = OcrSourceItem(data: pngData, mime: "image/png", isLongScreenshot: isLong)
+            let res = await OcrClient.recognize(
+                imageBytes: pngData,
+                mime: "image/png",
+                config: ocrCfg,
+                format: "text"
+            )
+            let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            canvasOcrBusy = false
+            if res.ok && !clean.isEmpty {
+                canvasOcrDraft = OcrDraftPayload(
+                    assetIds: [],
+                    initialFormat: "text",
+                    initialText: clean,
+                    perItemInitialTexts: [clean],
+                    sources: [src]
+                )
+            } else {
+                viewModel.showToast(res.error.isEmpty ? "未识别到文字" : res.error)
+            }
+        }
     }
 }
