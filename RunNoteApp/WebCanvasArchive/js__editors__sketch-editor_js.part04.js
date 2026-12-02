@@ -1,3 +1,58 @@
+      const valid =
+        sh.kind === 'line' || sh.kind === 'arrow'
+          ? Math.hypot(sh.x2 - sh.x1, sh.y2 - sh.y1) >= 6
+          : Math.abs(sh.w) >= 6 || Math.abs(sh.h) >= 6;
+      if (valid) {
+        if (sh.kind === 'rect' || sh.kind === 'ellipse') {
+          const x = Math.min(sh.x, sh.x + sh.w);
+          const y = Math.min(sh.y, sh.y + sh.h);
+          sh.x = round1(x);
+          sh.y = round1(y);
+          sh.w = round1(Math.abs(sh.w));
+          sh.h = round1(Math.abs(sh.h));
+        }
+        state.shapes.push(sh);
+        pushHistory(true);
+      }
+    } else if (mode === 'marquee' && marqueeRect) {
+      const mBox = {
+        x: Math.min(marqueeRect.x1, marqueeRect.x2),
+        y: Math.min(marqueeRect.y1, marqueeRect.y2),
+        w: Math.abs(marqueeRect.x2 - marqueeRect.x1),
+        h: Math.abs(marqueeRect.y2 - marqueeRect.y1),
+      };
+      marqueeRect = null;
+      if (mBox.w > 4 || mBox.h > 4) {
+        for (const s of state.strokes) {
+          const b = getStrokeBBox(s);
+          if (b && bboxIntersects(b, mBox)) selectedIds.add(s.id);
+        }
+        for (const sh of state.shapes) {
+          const b = getShapeBBox(sh);
+          if (b && bboxIntersects(b, mBox)) selectedIds.add(sh.id);
+        }
+      }
+    } else if (mode === 'move') {
+      const moved =
+        dragStartWorld &&
+        e &&
+        Math.hypot(screenToWorld(getPointerLocal(e).sx, getPointerLocal(e).sy).x - dragStartWorld.x,
+          screenToWorld(getPointerLocal(e).sx, getPointerLocal(e).sy).y - dragStartWorld.y) > 0.5;
+      moveSnapshots = null;
+      if (moved) pushHistory(true);
+    } else if (mode === 'resize') {
+      resizeInfo = null;
+      pushHistory(true);
+    }
+
+    dragStartWorld = null;
+    lastWorldPt = null;
+    scheduleRender();
+  }
+
+  canvas.addEventListener('pointerup', finishPointerInteraction);
+  canvas.addEventListener('pointercancel', finishPointerInteraction);
+
   // Double-click text shape to re-edit inline
   canvas.addEventListener('dblclick', (e) => {
     const { sx, sy } = getPointerLocal(e);
