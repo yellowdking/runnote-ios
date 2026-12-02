@@ -141,9 +141,15 @@ export function createEditor(container, note, ctx = {}) {
   ocrPopover.style.width = '340px';
   ocrPopover.style.maxWidth = 'calc(100% - 32px)';
   ocrPopover.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;">
       <span style="font-size:13px;font-weight:600;" data-ocr-title>识字结果</span>
-      <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-cancel" style="padding:2px 8px;" data-ocr-act="close">×</button>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <div class="ocr-fmt-tabs">
+          <button type="button" class="ocr-fmt-btn active" data-ocr-fmt="text">文本</button>
+          <button type="button" class="ocr-fmt-btn" data-ocr-fmt="markdown">表格</button>
+        </div>
+        <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-cancel" style="padding:2px 8px;" data-ocr-act="close">×</button>
+      </div>
     </div>
     <textarea data-ocr-text style="width:100%;min-height:96px;max-height:200px;padding:8px 10px;border-radius:12px;border:1px solid var(--border-soft,rgba(45,58,52,0.12));background:var(--bg-surface,#FCFBF8);color:var(--text-primary,#232B27);font-family:inherit;font-size:13px;line-height:1.6;resize:vertical;outline:none;box-sizing:border-box;user-select:text;-webkit-user-select:text;"></textarea>
     <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;width:100%;">
@@ -386,6 +392,63 @@ export function createEditor(container, note, ctx = {}) {
   });
   toolButtons.undo.addEventListener('click', () => { setPopover(null); undo(); });
   toolButtons.redo.addEventListener('click', () => { setPopover(null); redo(); });
+
+  let sketchOcrPng = '';
+  let sketchOcrFmt = 'text';
+  let sketchOcrCache = {};
+  let sketchOcrBusy = false;
+
+  const syncSketchOcrTabs = () => {
+    ocrPopover.querySelectorAll('[data-ocr-fmt]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.ocrFmt === sketchOcrFmt);
+      b.disabled = sketchOcrBusy;
+    });
+  };
+
+  const runSketchOcrFmt = async (fmt) => {
+    sketchOcrFmt = fmt === 'markdown' ? 'markdown' : 'text';
+    const titleEl = ocrPopover.querySelector('[data-ocr-title]');
+    const textEl = ocrPopover.querySelector('[data-ocr-text]');
+    syncSketchOcrTabs();
+    if (Object.prototype.hasOwnProperty.call(sketchOcrCache, sketchOcrFmt)) {
+      titleEl.textContent = '识字结果';
+      textEl.value = sketchOcrCache[sketchOcrFmt];
+      return;
+    }
+    sketchOcrBusy = true;
+    toolButtons.ocr.disabled = true;
+    syncSketchOcrTabs();
+    titleEl.textContent = '识别中…';
+    textEl.value = '';
+    try {
+      if (!sketchOcrPng) {
+        sketchOcrPng = await renderToPng(3840, false, true);
+      }
+      const res = await ctx.api.ocr_recognize_data_url(sketchOcrPng, note.id, sketchOcrFmt === 'text', sketchOcrFmt);
+      if (!res?.ok) {
+        titleEl.textContent = '识别失败';
+        textEl.value = res?.error || '识别失败';
+        ctx.onNotify?.(res?.error || '识别失败', 'error');
+      } else {
+        const txt = res.text || '';
+        sketchOcrCache[sketchOcrFmt] = txt;
+        if (sketchOcrFmt === 'markdown' && res.format === 'text' && !Object.prototype.hasOwnProperty.call(sketchOcrCache, 'text')) {
+          sketchOcrCache.text = txt;
+        }
+        titleEl.textContent = '识字结果';
+        textEl.value = txt;
+        if (!txt) ctx.onNotify?.('未识别到文字', 'warn');
+      }
+    } catch {
+      titleEl.textContent = '识别失败';
+      ctx.onNotify?.('识别失败', 'error');
+    } finally {
+      sketchOcrBusy = false;
+      toolButtons.ocr.disabled = false;
+      syncSketchOcrTabs();
+    }
+  };
+
   toolButtons.ocr.addEventListener('click', async (e) => {
     e.stopPropagation();
     if (!ctx.api?.ocr_recognize_data_url) {
@@ -396,34 +459,26 @@ export function createEditor(container, note, ctx = {}) {
       ctx.onNotify?.('画布为空', 'warn');
       return;
     }
-    const titleEl = ocrPopover.querySelector('[data-ocr-title]');
-    const textEl = ocrPopover.querySelector('[data-ocr-text]');
-    titleEl.textContent = '识别中…';
-    textEl.value = '';
+    sketchOcrPng = '';
+    sketchOcrCache = {};
     openPopover = null;
     setPopover('ocr');
-    toolButtons.ocr.disabled = true;
-    try {
-      const png = await renderToPng(1800, false, true);
-      const res = await ctx.api.ocr_recognize_data_url(png, note.id, true);
-      if (!res?.ok) {
-        titleEl.textContent = '识别失败';
-        textEl.value = res?.error || '识别失败';
-        ctx.onNotify?.(res?.error || '识别失败', 'error');
-      } else {
-        titleEl.textContent = '识字结果';
-        textEl.value = res.text || '';
-        if (!res.text) ctx.onNotify?.('未识别到文字', 'warn');
-      }
-    } catch {
-      titleEl.textContent = '识别失败';
-      ctx.onNotify?.('识别失败', 'error');
-    } finally {
-      toolButtons.ocr.disabled = false;
-    }
+    await runSketchOcrFmt('text');
   });
   ocrPopover.addEventListener('click', async (e) => {
     e.stopPropagation();
+    const fmtBtn = e.target.closest?.('[data-ocr-fmt]');
+    if (fmtBtn) {
+      const nextFmt = fmtBtn.dataset.ocrFmt;
+      if (!sketchOcrBusy && nextFmt && nextFmt !== sketchOcrFmt) {
+        const textEl = ocrPopover.querySelector('[data-ocr-text]');
+        if (Object.prototype.hasOwnProperty.call(sketchOcrCache, sketchOcrFmt) && textEl) {
+          sketchOcrCache[sketchOcrFmt] = textEl.value;
+        }
+        await runSketchOcrFmt(nextFmt);
+      }
+      return;
+    }
     const act = e.target?.dataset?.ocrAct;
     if (!act) return;
     const textVal = (ocrPopover.querySelector('[data-ocr-text]')?.value || '').trim();
@@ -440,7 +495,7 @@ export function createEditor(container, note, ctx = {}) {
     } else if (act === 'new-note') {
       if (!textVal) return;
       setPopover(null);
-      ctx.onCreateTextFromOcr?.(`${note.title || '手写'} · 识字`, textVal);
+      ctx.onCreateTextFromOcr?.(`${note.title || '手写'} · 识字`, textVal, sketchOcrFmt);
     }
   });
   toolButtons.clear.addEventListener('click', (e) => {
@@ -513,58 +568,3 @@ export function createEditor(container, note, ctx = {}) {
 
   function zoomBy(factor) {
     zoomAround(state.viewport.zoom * factor, viewWidth / 2, viewHeight / 2);
-  }
-
-  function computeContentBounds() {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const s of state.strokes) {
-      const b = getStrokeBBox(s);
-      if (!b) continue;
-      minX = Math.min(minX, b.x);
-      minY = Math.min(minY, b.y);
-      maxX = Math.max(maxX, b.x + b.w);
-      maxY = Math.max(maxY, b.y + b.h);
-    }
-    for (const sh of state.shapes) {
-      const b = getShapeBBox(sh);
-      if (!b) continue;
-      minX = Math.min(minX, b.x);
-      minY = Math.min(minY, b.y);
-      maxX = Math.max(maxX, b.x + b.w);
-      maxY = Math.max(maxY, b.y + b.h);
-    }
-    if (!Number.isFinite(minX)) return null;
-    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-  }
-
-  function fitToContent() {
-    const bounds = computeContentBounds();
-    if (!bounds) {
-      state.viewport.x = 0;
-      state.viewport.y = 0;
-      state.viewport.zoom = 1;
-      updateToolbarUI();
-      scheduleRender();
-      return;
-    }
-    const pad = 72;
-    const availW = Math.max(120, viewWidth - pad * 2);
-    const availH = Math.max(120, viewHeight - pad * 2 - 48);
-    const zoom = clamp(Math.min(availW / Math.max(1, bounds.w), availH / Math.max(1, bounds.h), 1.5), MIN_ZOOM, MAX_ZOOM);
-    state.viewport.zoom = round2(zoom);
-    state.viewport.x = round1(viewWidth / 2 - (bounds.x + bounds.w / 2) * state.viewport.zoom);
-    state.viewport.y = round1((viewHeight - 36) / 2 - (bounds.y + bounds.h / 2) * state.viewport.zoom);
-    updateToolbarUI();
-    scheduleRender();
-  }
-
-  /* ---------- Selection & Resize Helpers ---------- */
-
-  function getSelectionBBox() {
-    if (selectedIds.size === 0) return null;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
