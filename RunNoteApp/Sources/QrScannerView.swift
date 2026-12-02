@@ -110,7 +110,7 @@ public struct QrScannerView: View {
     private func decodePhotoBarcode(_ item: PhotosPickerItem) async {
         errorHint = ""
         guard let data = try? await item.loadTransferable(type: Data.self),
-              let cgImage = UIImage(data: data)?.cgImage else {
+              let cgImage = downsampledUIImage(from: data, maxPixelSize: 2400)?.cgImage else {
             errorHint = "无法读取图片"
             return
         }
