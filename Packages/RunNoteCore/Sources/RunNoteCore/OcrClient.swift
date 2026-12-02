@@ -6,6 +6,7 @@ import Security
 /// 10-minute session ticket cache, and body-bound HMAC-SHA256 request signing.
 public enum OcrClient {
     public static let defaultPort: Int = 18620
+    public static let maxUploadBytes: Int = 15 * 1024 * 1024
     public static let deployCommand: String =
         "# 1. 启动文字识别服务（放行 TCP 18620）\n" +
         "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n" +
@@ -102,6 +103,26 @@ public enum OcrClient {
     }
 
     private static let sessionStore = SessionStore()
+
+    private actor AutoIndexSerialQueue {
+        private var tail: Task<Void, Never>?
+
+        func enqueue(_ operation: @escaping @Sendable () async -> RecognizeResult) async -> RecognizeResult {
+            let previous = tail
+            let current = Task<RecognizeResult, Never> {
+                if let previous {
+                    await previous.value
+                }
+                return await operation()
+            }
+            tail = Task<Void, Never> {
+                _ = await current.value
+            }
+            return await current.value
+        }
+    }
+
+    private static let autoIndexQueue = AutoIndexSerialQueue()
 
     // MARK: - Sealed Built-in Endpoint Helpers
 
@@ -384,11 +405,33 @@ public enum OcrClient {
         }
     }
 
+    public static func isLongScreenshot(_ imageBytes: Data) -> Bool {
+        guard let dims = ImageTranscoder.orientedDimensions(of: imageBytes) else { return false }
+        return ImageTranscoder.isUltraLongDimensions(width: dims.width, height: dims.height)
+    }
+
+    public static func enqueueAutoIndex(
+        imageBytes: Data,
+        mime: String,
+        config: OcrConfig
+    ) async -> RecognizeResult {
+        await autoIndexQueue.enqueue {
+            await recognize(
+                imageBytes: imageBytes,
+                mime: mime,
+                config: config,
+                format: "text",
+                timeout: 90.0
+            )
+        }
+    }
+
     public static func recognize(
         imageBytes: Data,
         mime: String = "image/jpeg",
         config: OcrConfig,
-        format: String = "text"
+        format: String = "text",
+        timeout: TimeInterval = 90.0
     ) async -> RecognizeResult {
         let (effHost, effPort): (String, Int)
         if config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "builtin" {
@@ -410,15 +453,22 @@ public enum OcrClient {
             return RecognizeResult(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
         }
 
-        // Normalize HEIC / Display P3 / oversized camera photos before OCR upload (preserve PDFs untouched).
+        // Normalize HEIC / Display P3 / long screenshots before OCR upload (preserve PDFs untouched), enforcing <= 15 MiB.
         let cleanMimeInput = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let (uploadBytes, uploadMime): (Data, String)
-        if cleanMimeInput == "application/pdf" {
+        if ImageTranscoder.isPdfBytes(imageBytes, mimeHint: cleanMimeInput) {
+            guard imageBytes.count <= maxUploadBytes else {
+                return RecognizeResult(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
+            }
             (uploadBytes, uploadMime) = (imageBytes, "application/pdf")
-        } else if let normalized = try? ImageTranscoder.normalizeForVault(imageBytes, preferredMime: cleanMimeInput.isEmpty ? "image/jpeg" : cleanMimeInput) {
+        } else if let normalized = try? ImageTranscoder.normalizeForOcr(imageBytes, preferredMime: cleanMimeInput.isEmpty ? "image/jpeg" : cleanMimeInput) {
             (uploadBytes, uploadMime) = normalized
         } else {
             (uploadBytes, uploadMime) = (imageBytes, cleanMimeInput.isEmpty ? "application/octet-stream" : cleanMimeInput)
+        }
+
+        guard uploadBytes.count <= maxUploadBytes else {
+            return RecognizeResult(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
         }
 
         let fmtClean: String = {
@@ -427,6 +477,7 @@ public enum OcrClient {
         }()
         let pathWithQuery = "/v1/ocr?format=\(fmtClean)"
         let acceptHeader = (fmtClean == "json") ? "application/json" : "text/plain"
+        let effTimeout = max(1.0, timeout)
 
         let startNs = DispatchTime.now().uptimeNanoseconds
         let respBytes: Data
@@ -438,7 +489,7 @@ public enum OcrClient {
                 method: "POST",
                 body: uploadBytes,
                 extraHeaders: ["Content-Type": uploadMime, "Accept": acceptHeader],
-                timeout: 30.0,
+                timeout: effTimeout,
                 forceHandshake: false
             )
         } catch let httpErr as OhpHttpError {
@@ -472,9 +523,10 @@ public enum OcrClient {
     }
 
     private static func makeSession(for host: String, timeout: TimeInterval) -> URLSession {
+        let effTimeout = max(1.0, timeout)
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = timeout + 4.0
+        cfg.timeoutIntervalForRequest = effTimeout
+        cfg.timeoutIntervalForResource = effTimeout + 15.0
         cfg.httpShouldSetCookies = false
         cfg.urlCache = nil
         if isLocalOrPrivateHost(host) {
@@ -583,13 +635,17 @@ public enum OcrClient {
             throw OhpHttpError(statusCode: 400, body: Data())
         }
 
-        for attempt in 0..<2 {
-            let needFresh = (attempt == 0) ? forceHandshake : true
+        var didRefresh401 = false
+        var didRetry429 = false
+        var needFreshSession = forceHandshake
+
+        while true {
             let session: CachedSession
-            if !needFresh, let existing = sessionStore.getValid(baseUrl: endpoint.baseUrl) {
+            if !needFreshSession, let existing = sessionStore.getValid(baseUrl: endpoint.baseUrl) {
                 session = existing
             } else {
                 session = try await performHandshake(endpoint: endpoint, timeout: min(timeout, 8.0))
+                needFreshSession = false
             }
 
             let ts = String(Int64(Date().timeIntervalSince1970 + session.clockOffsetSec))
@@ -618,8 +674,20 @@ public enum OcrClient {
             guard let http = urlResp as? HTTPURLResponse else {
                 throw URLError(.badServerResponse)
             }
-            if http.statusCode == 401 && attempt == 0 {
+            if http.statusCode == 401 && !didRefresh401 {
+                didRefresh401 = true
+                needFreshSession = true
                 sessionStore.remove(baseUrl: endpoint.baseUrl)
+                continue
+            }
+            if http.statusCode == 429 && !didRetry429 {
+                didRetry429 = true
+                var backoffSec = 1.5
+                if let ra = http.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let parsed = Double(ra), parsed > 0 {
+                    backoffSec = min(parsed, 5.0)
+                }
+                try await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                 continue
             }
             guard (200..<300).contains(http.statusCode) else {
@@ -628,7 +696,6 @@ public enum OcrClient {
             let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             return (respData, ct)
         }
-        throw OhpHttpError(statusCode: 401, body: Data())
     }
 
     private static func probeLegacyHealth(endpoint: ParsedEndpoint, timeout: TimeInterval) async -> Bool {
@@ -649,7 +716,7 @@ public enum OcrClient {
         case 401: return ("服务校验失败", "AUTH_FAILED")
         case 403: return ("访问被拒绝", "FORBIDDEN")
         case 404: return ("识别接口不存在", "NOT_FOUND")
-        case 413: return ("图片体积过大", "PAYLOAD_TOO_LARGE")
+        case 413: return ("文件体积过大", "PAYLOAD_TOO_LARGE")
         case 429: return ("请求过于频繁", "RATE_LIMITED")
         case 400, 415, 422: return ("图片格式不支持", "BAD_REQUEST")
         case 500...599: return ("识别服务异常", "SERVER_ERROR")
