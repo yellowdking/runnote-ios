@@ -2,6 +2,11 @@ import Foundation
 import XCTest
 import SyncToolSDK
 @testable import RunNoteCore
+#if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+#endif
 
 private typealias JSONValue = RunNoteCore.JSONValue
 
@@ -410,5 +415,122 @@ final class RunNoteCoreTests: XCTestCase {
         )
         XCTAssertEqual(r4.action, "conflict")
         XCTAssertNotNil(r4.conflictCopy)
+    }
+
+    // MARK: - 6. v1.0.1 GFM Pipe-Tables, Long Screenshots (`1179x8000`), PDF Passthrough & 15 MiB Guard
+
+    #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+    private func makeSyntheticPng(width: Int, height: Int) throws -> Data {
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(red: 0.18, green: 0.42, blue: 0.68, alpha: 1.0)
+        ctx.fill(CGRect(x: 16, y: 16, width: max(1, width - 32), height: min(96, max(1, height - 32))))
+        let cgImg = try XCTUnwrap(ctx.makeImage())
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+    #endif
+
+    func testV101GfmTablesLongScreenshotsPdfAndSizeGuard() async throws {
+        // 6a. GFM Pipe-Table lossless Markdown <-> HTML round-trip
+        let simpleTableMd = "| 项目 | 数值 |\n| --- | --- |\n| CPU | 98% |\n| 内存 | 16 GB |"
+        let simpleHtml = NoteCodec.markdownToHtml(simpleTableMd)
+        XCTAssertEqual(
+            simpleHtml,
+            "<table><thead><tr><th>项目</th><th>数值</th></tr></thead><tbody><tr><td>CPU</td><td>98%</td></tr><tr><td>内存</td><td>16 GB</td></tr></tbody></table>"
+        )
+        XCTAssertEqual(NoteCodec.htmlToMarkdown(simpleHtml), simpleTableMd)
+
+        // Escaped literal pipe, alignments, inline formatting & Windows backslash preservation
+        let richTableMd = "| 命令 | 路径 | 占比 |\n| :--- | :---: | ---: |\n| **过滤** | C:\\work\\log.txt | `a \\| b` |\n| A \\| B | 正常 | 100% |"
+        let richHtml = NoteCodec.markdownToHtml(richTableMd)
+        XCTAssertTrue(richHtml.contains(#"<th align="left">命令</th>"#))
+        XCTAssertTrue(richHtml.contains(#"<th align="center">路径</th>"#))
+        XCTAssertTrue(richHtml.contains(#"<th align="right">占比</th>"#))
+        XCTAssertTrue(richHtml.contains("<td><code>a | b</code></td>") || richHtml.contains(#"<td align="right"><code>a | b</code></td>"#))
+        XCTAssertEqual(NoteCodec.htmlToMarkdown(richHtml), richTableMd)
+
+        // Multi-line HTML cell (<br>) collapses to spaces cleanly, and compact |-| delimiter from OCR parses
+        let brHtml = "<table><thead><tr><th>列A</th><th>列B</th></tr></thead><tbody><tr><td>第一行<br/>第二行</td><td>X | Y</td></tr></tbody></table>"
+        let brMd = NoteCodec.htmlToMarkdown(brHtml)
+        XCTAssertEqual(brMd, "| 列A | 列B |\n| --- | --- |\n| 第一行 第二行 | X \\| Y |")
+        let compactOcrMd = "| 字段 | 结果 |\n| - | - |\n| 发票号 | 123456 |"
+        let compactHtml = NoteCodec.markdownToHtml(compactOcrMd)
+        XCTAssertEqual(compactHtml, "<table><thead><tr><th>字段</th><th>结果</th></tr></thead><tbody><tr><td>发票号</td><td>123456</td></tr></tbody></table>")
+
+        // 6b. Long screenshot (`1179x8000`) preservation & aspect-ratio-aware bounds
+        #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+        let normalImg = try makeSyntheticPng(width: 1200, height: 1600)
+        XCTAssertFalse(OcrClient.isLongScreenshot(normalImg))
+
+        let longPng = try makeSyntheticPng(width: 1179, height: 8000)
+        XCTAssertTrue(OcrClient.isLongScreenshot(longPng))
+
+        // Fast-path PNG preservation
+        let vaultOut = try ImageTranscoder.normalizeForVault(longPng, preferredMime: "image/png")
+        XCTAssertLessThanOrEqual(vaultOut.data.count, 6 * 1024 * 1024)
+        let vaultDims = try XCTUnwrap(ImageTranscoder.orientedDimensions(of: vaultOut.data))
+        XCTAssertEqual(vaultDims.width, 1179)
+        XCTAssertEqual(vaultDims.height, 8000)
+
+        // Forced full re-render (simulating HEIC long screenshot) must also preserve 1179x8000!
+        let ocrReencoded = try ImageTranscoder.normalizeForOcr(longPng, preferredMime: "image/heic")
+        XCTAssertEqual(ocrReencoded.mime, "image/jpeg")
+        XCTAssertLessThanOrEqual(ocrReencoded.data.count, 8 * 1024 * 1024)
+        let ocrDims = try XCTUnwrap(ImageTranscoder.orientedDimensions(of: ocrReencoded.data))
+        XCTAssertEqual(ocrDims.width, 1179)
+        XCTAssertEqual(ocrDims.height, 8000)
+
+        // Wide ultra-long screenshot (`1800x9000`) caps shortEdge at 1440 (`1440x7200`) without crushing longEdge to 3840
+        let wideLongPng = try makeSyntheticPng(width: 1800, height: 9000)
+        let wideOut = try ImageTranscoder.normalizeForOcr(wideLongPng, preferredMime: "image/png")
+        let wideDims = try XCTUnwrap(ImageTranscoder.orientedDimensions(of: wideOut.data))
+        XCTAssertEqual(wideDims.width, 1440)
+        XCTAssertEqual(wideDims.height, 7200)
+        #endif
+
+        // 6c. `application/pdf` untouched passthrough
+        let samplePdf = Data("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n".utf8)
+        XCTAssertFalse(OcrClient.isLongScreenshot(samplePdf))
+        let vaultPdf = try ImageTranscoder.normalizeForVault(samplePdf, preferredMime: "application/pdf")
+        XCTAssertEqual(vaultPdf.mime, "application/pdf")
+        XCTAssertEqual(vaultPdf.data, samplePdf)
+        let ocrPdf = try ImageTranscoder.normalizeForOcr(samplePdf, preferredMime: "image/png")
+        XCTAssertEqual(ocrPdf.mime, "application/pdf")
+        XCTAssertEqual(ocrPdf.data, samplePdf)
+
+        // 6d. 15 MiB OCR payload guard & serialized autoIndex queue
+        let oversizedPdf = Data("%PDF-1.7\n".utf8) + Data(repeating: 0x30, count: OcrClient.maxUploadBytes)
+        XCTAssertGreaterThan(oversizedPdf.count, OcrClient.maxUploadBytes)
+        let testCfg = OcrConfig(mode: "custom", host: "127.0.0.1", port: 18620)
+        let tooLargeRes = await OcrClient.recognize(
+            imageBytes: oversizedPdf,
+            mime: "application/pdf",
+            config: testCfg,
+            format: "markdown",
+            timeout: 15.0
+        )
+        XCTAssertFalse(tooLargeRes.ok)
+        XCTAssertEqual(tooLargeRes.code, "PAYLOAD_TOO_LARGE")
+        XCTAssertEqual(tooLargeRes.error, "文件体积过大")
+
+        async let q1 = OcrClient.enqueueAutoIndex(imageBytes: oversizedPdf, mime: "application/pdf", config: testCfg)
+        async let q2 = OcrClient.enqueueAutoIndex(imageBytes: Data(), mime: "image/png", config: testCfg)
+        let (r1, r2) = await (q1, q2)
+        XCTAssertEqual(r1.code, "PAYLOAD_TOO_LARGE")
+        XCTAssertEqual(r2.code, "INVALID_IMAGE")
     }
 }
