@@ -112,11 +112,12 @@ const bridgeApi = {
   async scan_lan_topology(cidr = null) {
     return await postNative('scanLanTopology', { cidr: cidr || '' });
   },
-  async ocr_recognize_data_url(dataUrl, noteId = null, updateIndex = true) {
+  async ocr_recognize_data_url(dataUrl, noteId = null, updateIndex = true, fmt = 'text') {
     return await postNative('ocrDataUrl', {
       dataUrl: String(dataUrl || ''),
       noteId: noteId || currentNote?.id || '',
       updateIndex: Boolean(updateIndex),
+      format: String(fmt || 'text'),
     });
   },
   async save_asset(dataUrl, mime = 'image/png') {
