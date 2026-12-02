@@ -1,7 +1,4 @@
-import CoreGraphics
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 
 public enum NoteCodec {
     internal static let safeIdRegex = try! NSRegularExpression(pattern: "^[A-Za-z0-9_-]{1,96}$")
@@ -417,7 +414,9 @@ public enum NoteCodec {
             return esc
         }
 
-        for rawLine in lines {
+        var lineIdx = 0
+        while lineIdx < lines.count {
+            let rawLine = lines[lineIdx]
             let stripped = rawLine.trimmingCharacters(in: .whitespaces)
             if stripped.hasPrefix("```") {
                 closeList()
@@ -428,14 +427,17 @@ public enum NoteCodec {
                 } else {
                     inCode = true
                 }
+                lineIdx += 1
                 continue
             }
             if inCode {
                 codeLines.append(rawLine)
+                lineIdx += 1
                 continue
             }
             if stripped.isEmpty {
                 closeList()
+                lineIdx += 1
                 continue
             }
 
@@ -443,6 +445,7 @@ public enum NoteCodec {
                 closeList()
                 let lvl = groups[1].count
                 out.append("<h\(lvl)>\(formatInline(groups[2].trimmingCharacters(in: .whitespaces)))</h\(lvl)>")
+                lineIdx += 1
                 continue
             }
 
@@ -454,6 +457,7 @@ public enum NoteCodec {
                 }
                 let checked = groups[1].lowercased() == "x" ? "true" : "false"
                 out.append("<li data-checked=\"\(checked)\">\(formatInline(groups[2].trimmingCharacters(in: .whitespaces)))</li>")
+                lineIdx += 1
                 continue
             }
 
@@ -464,6 +468,7 @@ public enum NoteCodec {
                     listMode = "ul"
                 }
                 out.append("<li>\(formatInline(groups[1].trimmingCharacters(in: .whitespaces)))</li>")
+                lineIdx += 1
                 continue
             }
 
@@ -474,6 +479,7 @@ public enum NoteCodec {
                     listMode = "ol"
                 }
                 out.append("<li>\(formatInline(groups[1].trimmingCharacters(in: .whitespaces)))</li>")
+                lineIdx += 1
                 continue
             }
 
@@ -482,6 +488,7 @@ public enum NoteCodec {
                 let altEsc = escapeHtml(groups[1])
                 let aid = groups[2].lowercased()
                 out.append("<figure class=\"rn-image-block\" contenteditable=\"false\" data-asset-id=\"\(aid)\" data-width=\"100\"><img data-asset-id=\"\(aid)\" alt=\"\(altEsc)\" /></figure>")
+                lineIdx += 1
                 continue
             }
 
@@ -489,11 +496,50 @@ public enum NoteCodec {
                 closeList()
                 let quoteBody = String(stripped.drop(while: { $0 == ">" })).trimmingCharacters(in: .whitespaces)
                 out.append("<blockquote>\(formatInline(quoteBody))</blockquote>")
+                lineIdx += 1
                 continue
+            }
+
+            if stripped.contains("|"),
+               lineIdx + 1 < lines.count,
+               let aligns = parseGfmTableAlignments(lines[lineIdx + 1]) {
+                let headerCells = splitGfmTableRow(stripped)
+                if !headerCells.isEmpty && headerCells.count == aligns.count {
+                    closeList()
+                    lineIdx += 2
+                    let colCount = headerCells.count
+                    var thead = "<thead><tr>"
+                    for col in 0..<colCount {
+                        let attr = aligns[col].map { " align=\"\($0)\"" } ?? ""
+                        thead.append("<th\(attr)>\(formatInline(headerCells[col]))</th>")
+                    }
+                    thead.append("</tr></thead>")
+
+                    var tbody = "<tbody>"
+                    while lineIdx < lines.count {
+                        let rowStripped = lines[lineIdx].trimmingCharacters(in: .whitespaces)
+                        if rowStripped.isEmpty || rowStripped.hasPrefix("```") || !rowStripped.contains("|") {
+                            break
+                        }
+                        let rowCells = splitGfmTableRow(rowStripped)
+                        tbody.append("<tr>")
+                        for col in 0..<colCount {
+                            let val = col < rowCells.count ? rowCells[col] : ""
+                            let attr = aligns[col].map { " align=\"\($0)\"" } ?? ""
+                            tbody.append("<td\(attr)>\(formatInline(val))</td>")
+                        }
+                        tbody.append("</tr>")
+                        lineIdx += 1
+                    }
+                    tbody.append("</tbody>")
+                    out.append("<table>\(thead)\(tbody)</table>")
+                    continue
+                }
             }
 
             closeList()
             out.append("<p>\(formatInline(stripped))</p>")
+            lineIdx += 1
         }
 
         if inCode {
@@ -520,6 +566,9 @@ public enum NoteCodec {
         s = replaceDotAll("<pre[^>]*><code[^>]*>(.*?)</code></pre>", in: s) { g in
             let inner = unescapeHtml(regexReplace(htmlTagRegex, in: g[1], with: ""))
             return "\n```\n\(inner)\n```\n"
+        }
+        s = replaceDotAll("<table[^>]*>(.*?)</table>", in: s) { g in
+            convertHtmlTableToMarkdown(g[1])
         }
         for lvl in 1...3 {
             let prefix = String(repeating: "#", count: lvl)
@@ -817,165 +866,141 @@ public enum NoteCodec {
         }
         return result
     }
-}
 
-// MARK: - Cross-Platform Image Transcoder (HEIC / Display P3 / EXIF -> sRGB JPEG or PNG)
+    // MARK: - GFM Pipe-Table Helpers
 
-public enum ImageTranscoder {
-    private static let passthroughMimes: Set<String> = ["image/svg+xml", "image/gif", "application/pdf"]
-
-    /// Normalizes camera/photo library images (`HEIC/HEIF/TIFF/WebP/PNG/JPEG`) before vault encryption or OCR:
-    /// - Bakes EXIF orientation so rotated iPhone photos display upright everywhere;
-    /// - Converts Display P3 / HEIC into universally compatible sRGB `image/jpeg` (or `image/png` when alpha is present);
-    /// - Downscales long edge to `<= maxLongEdge` and compresses to `<= maxBytes`.
-    public static func normalizeForVault(
-        _ rawData: Data,
-        preferredMime: String? = nil,
-        maxLongEdge: Int = 2048,
-        maxBytes: Int = 2 * 1024 * 1024
-    ) throws -> (data: Data, mime: String) {
-        guard !rawData.isEmpty else {
-            throw VaultError.invalidArgument("图片数据为空")
+    internal static func splitGfmTableRow(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("|") {
+            s.removeFirst()
         }
-        let hintMime = (preferredMime ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if passthroughMimes.contains(hintMime) {
-            return (rawData, hintMime)
-        }
-
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            // If undecodable by ImageIO (e.g. raw SVG bytes without mime), preserve original if small
-            let fallback = hintMime.isEmpty ? "image/png" : hintMime
-            return (rawData, fallback)
-        }
-
-        let uti = (CGImageSourceGetType(source) as String?)?.lowercased() ?? ""
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
-
-        let srcW = cgImage.width
-        let srcH = cgImage.height
-        let isStandardJpegOrPng = (uti == UTType.jpeg.identifier.lowercased() || uti == UTType.png.identifier.lowercased())
-            && !hintMime.contains("heic") && !hintMime.contains("heif")
-        let longEdge = max(srcW, srcH)
-
-        if isStandardJpegOrPng && orientation == 1 && longEdge <= maxLongEdge && rawData.count <= maxBytes {
-            let cleanMime = uti == UTType.png.identifier.lowercased() ? "image/png" : "image/jpeg"
-            return (rawData, cleanMime)
-        }
-
-        let orientedSwap = (5...8).contains(orientation)
-        let orientedW = orientedSwap ? srcH : srcW
-        let orientedH = orientedSwap ? srcW : srcH
-        let curLong = max(orientedW, orientedH)
-        let scale = curLong > maxLongEdge ? Double(maxLongEdge) / Double(curLong) : 1.0
-        let dstW = max(1, Int((Double(orientedW) * scale).rounded()))
-        let dstH = max(1, Int((Double(orientedH) * scale).rounded()))
-
-        let hasAlpha: Bool = {
-            switch cgImage.alphaInfo {
-            case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
-                return true
-            default:
-                return false
-            }
-        }()
-
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
-        }
-        let bitmapInfo: UInt32 = hasAlpha
-            ? CGImageAlphaInfo.premultipliedLast.rawValue
-            : CGImageAlphaInfo.noneSkipLast.rawValue
-
-        guard let ctx = CGContext(
-            data: nil,
-            width: dstW,
-            height: dstH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
-        }
-
-        if !hasAlpha {
-            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
-        }
-        ctx.interpolationQuality = .high
-        applyExifTransform(ctx: ctx, orientation: orientation, dstW: CGFloat(dstW), dstH: CGFloat(dstH))
-
-        let drawRect = orientedSwap
-            ? CGRect(x: 0, y: 0, width: CGFloat(dstH), height: CGFloat(dstW))
-            : CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH))
-        ctx.draw(cgImage, in: drawRect)
-
-        guard let rendered = ctx.makeImage() else {
-            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
-        }
-
-        if hasAlpha && (hintMime.contains("png") || uti == UTType.png.identifier.lowercased()) {
-            if let pngData = encodeCGImage(rendered, type: UTType.png.identifier as CFString, quality: nil),
-               pngData.count <= maxBytes {
-                return (pngData, "image/png")
-            }
-        }
-
-        var quality: Double = 0.88
-        while quality >= 0.48 {
-            if let jpgData = encodeCGImage(rendered, type: UTType.jpeg.identifier as CFString, quality: quality) {
-                if jpgData.count <= maxBytes || quality <= 0.50 {
-                    return (jpgData, "image/jpeg")
+        if s.hasSuffix("|") {
+            var trailingSlashes = 0
+            var idx = s.index(before: s.endIndex)
+            while idx > s.startIndex {
+                let prev = s.index(before: idx)
+                if s[prev] == "\\" {
+                    trailingSlashes += 1
+                    idx = prev
+                } else {
+                    break
                 }
             }
-            quality -= 0.12
+            if trailingSlashes % 2 == 0 {
+                s.removeLast()
+            }
         }
-        return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
+
+        var cells: [String] = []
+        var cur = ""
+        let chars = Array(s)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" && i + 1 < chars.count && chars[i + 1] == "|" {
+                cur.append("|")
+                i += 2
+                continue
+            }
+            if ch == "|" {
+                let cleaned = regexReplace(wsRegex, in: cur, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                cells.append(cleaned)
+                cur = ""
+                i += 1
+                continue
+            }
+            cur.append(ch)
+            i += 1
+        }
+        let cleanedLast = regexReplace(wsRegex, in: cur, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        cells.append(cleanedLast)
+        return cells
     }
 
-    private static func encodeCGImage(_ image: CGImage, type: CFString, quality: Double?) -> Data? {
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out, type, 1, nil) else { return nil }
-        var opts: [CFString: Any] = [:]
-        if let q = quality {
-            opts[kCGImageDestinationLossyCompressionQuality] = q
+    internal static func parseGfmTableAlignments(_ delimLine: String) -> [String?]? {
+        let trimmed = delimLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("|") else { return nil }
+        let cells = splitGfmTableRow(trimmed)
+        guard !cells.isEmpty else { return nil }
+
+        var aligns: [String?] = []
+        aligns.reserveCapacity(cells.count)
+        for raw in cells {
+            let c = raw.trimmingCharacters(in: .whitespaces)
+            guard !c.isEmpty else { return nil }
+            let left = c.hasPrefix(":")
+            let right = c.hasSuffix(":")
+            var core = c
+            if left { core.removeFirst() }
+            if right && !core.isEmpty { core.removeLast() }
+            guard core.count >= 1 && core.allSatisfy({ $0 == "-" }) else { return nil }
+            if left && right {
+                aligns.append("center")
+            } else if right {
+                aligns.append("right")
+            } else if left {
+                aligns.append("left")
+            } else {
+                aligns.append(nil)
+            }
         }
-        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return out as Data
+        return aligns
     }
 
-    private static func applyExifTransform(ctx: CGContext, orientation: Int, dstW: CGFloat, dstH: CGFloat) {
-        switch orientation {
-        case 2: // Flip horizontal
-            ctx.translateBy(x: dstW, y: 0)
-            ctx.scaleBy(x: -1, y: 1)
-        case 3: // Rotate 180
-            ctx.translateBy(x: dstW, y: dstH)
-            ctx.rotate(by: .pi)
-        case 4: // Flip vertical
-            ctx.translateBy(x: 0, y: dstH)
-            ctx.scaleBy(x: 1, y: -1)
-        case 5: // Transpose
-            ctx.translateBy(x: 0, y: dstH)
-            ctx.rotate(by: -.pi / 2)
-            ctx.translateBy(x: dstH, y: 0)
-            ctx.scaleBy(x: -1, y: 1)
-        case 6: // Rotate 90 CW
-            ctx.translateBy(x: 0, y: dstH)
-            ctx.rotate(by: -.pi / 2)
-        case 7: // Transverse
-            ctx.translateBy(x: dstW, y: 0)
-            ctx.rotate(by: .pi / 2)
-            ctx.translateBy(x: dstH, y: 0)
-            ctx.scaleBy(x: -1, y: 1)
-        case 8: // Rotate 90 CCW
-            ctx.translateBy(x: dstW, y: 0)
-            ctx.rotate(by: .pi / 2)
-        default:
-            break
+    private static let htmlTrRegex = try! NSRegularExpression(pattern: "<tr[^>]*>(.*?)</tr>", options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let htmlCellRegex = try! NSRegularExpression(pattern: "<(th|td)([^>]*)>(.*?)</(?:th|td)>", options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let htmlAlignAttrRegex = try! NSRegularExpression(pattern: #"(?:align=["']|text-align\s*:\s*)(left|center|right)"#, options: [.caseInsensitive])
+
+    private static func convertHtmlTableToMarkdown(_ tableInner: String) -> String {
+        let trMatches = htmlTrRegex.matches(in: tableInner, range: NSRange(tableInner.startIndex..<tableInner.endIndex, in: tableInner))
+        guard !trMatches.isEmpty else { return "" }
+
+        var parsedRows: [[(text: String, align: String?)]] = []
+        for trm in trMatches {
+            guard let trRange = Range(trm.range(at: 1), in: tableInner) else { continue }
+            let rowHtml = String(tableInner[trRange])
+            let cellMatches = htmlCellRegex.matches(in: rowHtml, range: NSRange(rowHtml.startIndex..<rowHtml.endIndex, in: rowHtml))
+            guard !cellMatches.isEmpty else { continue }
+
+            var rowCells: [(text: String, align: String?)] = []
+            for cm in cellMatches {
+                let attrs = Range(cm.range(at: 2), in: rowHtml).map { String(rowHtml[$0]) } ?? ""
+                let rawBody = Range(cm.range(at: 3), in: rowHtml).map { String(rowHtml[$0]) } ?? ""
+                let brNormalized = replaceDotAll("<br\\s*/?>", in: rawBody) { _ in " " }
+                let inlineMd = inlineHtmlToMd(brNormalized)
+                let collapsed = regexReplace(wsRegex, in: inlineMd, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pipeEscaped = collapsed.replacingOccurrences(of: "|", with: "\\|")
+
+                var cellAlign: String?
+                if let am = htmlAlignAttrRegex.firstMatch(in: attrs, range: NSRange(attrs.startIndex..<attrs.endIndex, in: attrs)),
+                   let ar = Range(am.range(at: 1), in: attrs) {
+                    cellAlign = attrs[ar].lowercased()
+                }
+                rowCells.append((pipeEscaped, cellAlign))
+            }
+            parsedRows.append(rowCells)
         }
+
+        guard let headerRow = parsedRows.first, !headerRow.isEmpty else { return "" }
+        let colCount = headerRow.count
+        let headerLine = "| " + headerRow.map(\.text).joined(separator: " | ") + " |"
+        let delimCells: [String] = (0..<colCount).map { col in
+            switch headerRow[col].align {
+            case "center": return ":---:"
+            case "right": return "---:"
+            case "left": return ":---"
+            default: return "---"
+            }
+        }
+        let delimLine = "| " + delimCells.joined(separator: " | ") + " |"
+
+        var outLines: [String] = [headerLine, delimLine]
+        for bodyRow in parsedRows.dropFirst() {
+            let cells: [String] = (0..<colCount).map { col in
+                col < bodyRow.count ? bodyRow[col].text : ""
+            }
+            outLines.append("| " + cells.joined(separator: " | ") + " |")
+        }
+        return "\n" + outLines.joined(separator: "\n") + "\n"
     }
 }
