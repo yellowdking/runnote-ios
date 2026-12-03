@@ -14,11 +14,28 @@ public enum NoteCodec {
     private static let mdUlRegex = try! NSRegularExpression(pattern: "^[-*+]\\s+(.*)$")
     private static let mdOlRegex = try! NSRegularExpression(pattern: "^\\d+\\.\\s+(.*)$")
 
-    public static func utcNowIso() -> String {
+    public static func utcNowIso(from date: Date = Date()) -> String {
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime]
         fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        return fmt.string(from: Date())
+        return fmt.string(from: date)
+    }
+
+    public static func parseIsoEpoch(_ raw: String?) -> Int64? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let fracFmt = ISO8601DateFormatter()
+        fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = fracFmt.date(from: trimmed) {
+            return Int64(d.timeIntervalSince1970)
+        }
+        let stdFmt = ISO8601DateFormatter()
+        stdFmt.formatOptions = [.withInternetDateTime]
+        if let d = stdFmt.date(from: trimmed) {
+            return Int64(d.timeIntervalSince1970)
+        }
+        return nil
     }
 
     public static func isValidSafeId(_ id: String) -> Bool {
@@ -732,6 +749,7 @@ public enum NoteCodec {
             pinned: note.pinned,
             favorite: note.favorite,
             trashed: note.trashed,
+            trashedAt: note.trashed ? note.trashedAt : nil,
             createdAt: note.createdAt.isEmpty ? utcNowIso() : note.createdAt,
             updatedAt: note.updatedAt.isEmpty ? utcNowIso() : note.updatedAt,
             sortOrder: effSort,
