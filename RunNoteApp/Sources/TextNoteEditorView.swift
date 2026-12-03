@@ -134,6 +134,30 @@ public struct TextNoteEditorView: View {
             flushSaveImmediately()
             viewModel.activeEditorFlushHandler = nil
         }
+        .onChange(of: viewModel.activeNote) { nextNote in
+            guard let nextNote, nextNote.id == currentNote.id else { return }
+            if nextNote.syncMeta.rev != currentNote.syncMeta.rev ||
+                nextNote.content != currentNote.content ||
+                nextNote.title != currentNote.title {
+                debounceTask?.cancel()
+                debounceTask = nil
+                isDirty = false
+                let mdRaw = nextNote.content["markdown"]?.stringValue
+                let htmlRaw = nextNote.content["html"]?.stringValue ?? ""
+                let resolvedMd = (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+                currentNote = nextNote
+                if title != nextNote.title {
+                    suppressNextAutoSave = true
+                    title = nextNote.title
+                }
+                if markdownBody != resolvedMd {
+                    suppressNextAutoSave = true
+                    markdownBody = resolvedMd
+                }
+                embeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
+                saveStatus = "已保存"
+            }
+        }
         .onChange(of: selectedPhotoItem) { newItem in
             guard let newItem else { return }
             Task {
