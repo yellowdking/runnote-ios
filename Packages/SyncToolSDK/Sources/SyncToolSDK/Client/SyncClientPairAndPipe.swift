@@ -27,7 +27,7 @@ extension SyncClient {
         registeredTokenId = localBind.inboundTokenId
         let ctA = try SyncHandshake.sealPairBind(sessionKey32: sess.hs.sessionKey, prk32: sess.hs.prk, th32: sess.hs.th, isInitiator: true, plaintext: try JSONEncoder().encode(localBind.payload))
         sess.lastSeq = try await postRoomMessage(roomId: sess.roomId, roomToken: sess.token, kind: "handshake", payload: try JSONEncoder().encode(PairBindWire(ct: SyncCrypto.b64uEncode(ctA))))
-        let (peerMsg, _) = try await waitForPeerRoomMessage(roomId: sess.roomId, roomToken: sess.token, expectedFrom: "receiver", sinceSeq: sess.lastSeq)
+        let (peerMsg, _) = try await waitOrCancelRoom(roomId: sess.roomId, token: sess.token, expectedFrom: "receiver", sinceSeq: sess.lastSeq)
         let peerBind = try await decodeAndOpenPeerPairBind(sess: sess, peerMsg: peerMsg, fromInitiator: false)
         let card = try await verifyAndSavePeerBind(st: st, peerBind: peerBind, inboundTokenId: localBind.inboundTokenId, inboundTokenHash: localBind.inboundTokenHash)
         bindSucceeded = true
@@ -47,7 +47,7 @@ extension SyncClient {
         var sess = try await runResponderHandshake(joined: joined, m1: m1, oobSecret: oob, onSASDisplay: options.onSASDisplay, onSASConfirm: options.onSASConfirm)
         var registeredTokenId = "", bindSucceeded = false
         defer { if !bindSucceeded && !registeredTokenId.isEmpty { let tokId = registeredTokenId; Task { await self.deleteRelayDepositTokenBestEffort(st: st, tokenId: tokId) } } }
-        let (peerMsg, nextSeq) = try await waitForPeerRoomMessage(roomId: sess.roomId, roomToken: sess.token, expectedFrom: "sender", sinceSeq: sess.lastSeq)
+        let (peerMsg, nextSeq) = try await waitOrCancelRoom(roomId: sess.roomId, token: sess.token, expectedFrom: "sender", sinceSeq: sess.lastSeq)
         sess.lastSeq = nextSeq
         let peerBind = try await decodeAndOpenPeerPairBind(sess: sess, peerMsg: peerMsg, fromInitiator: true)
         try await verifyPeerBindCardOnly(peerBind: peerBind, roomId: sess.roomId, token: sess.token)
@@ -97,7 +97,7 @@ extension SyncClient {
         sess.lastSeq = try await postRoomMessage(roomId: sess.roomId, roomToken: sess.token, kind: "control", payload: try JSONEncoder().encode(PipeCtrlWire(ctrlSeq: 0, ct: SyncCrypto.b64uEncode(startCt))))
         do { try await uploadAllPipeParts(pipeId: sess.pipeId, senderToken: sess.token, prep: prep, p0Key: p0Key, p0Np: p0Np, blocksPerChunk: bpc, onProgress: options.onProgress) }
         catch { await closeRoomBestEffort(roomId: sess.roomId, roomToken: sess.token, reason: "cancelled"); throw error }
-        let (ackWire, _) = try await waitForPeerRoomMessage(roomId: sess.roomId, roomToken: sess.token, expectedFrom: "receiver", sinceSeq: sess.lastSeq)
+        let (ackWire, _) = try await waitOrCancelRoom(roomId: sess.roomId, token: sess.token, expectedFrom: "receiver", sinceSeq: sess.lastSeq)
         try await verifyOneshotPipeAck(sess: sess, ctrlKey32: ctrlKey, ctrlNp7: ctrlNp, ackWire: ackWire, expectedMsgId: prep.msgId)
         await closeRoomBestEffort(roomId: sess.roomId, roomToken: sess.token, reason: "completed")
         return SendResult(mode: DeliveryMode.pipe, msgId: prep.msgId, roomId: sess.roomId, totalBytes: prep.totalEnc)
@@ -144,7 +144,21 @@ extension SyncClient {
         let tr = self.transport
         await Task.detached {
             guard let body = try? JSONEncoder().encode(RoomCloseReq(reason: reason)) else { return }
-            _ = try? await tr.doControl(method: "POST", pathAndQuery: "/v1/rooms/\(roomId)/close", jsonBodyBytes: body, opts: RequestAuthOptions(roomToken: roomToken))
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    _ = try? await tr.doControl(
+                        method: "POST",
+                        pathAndQuery: "/v1/rooms/\(roomId)/close",
+                        jsonBodyBytes: body,
+                        opts: RequestAuthOptions(roomToken: roomToken)
+                    )
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
         }.value
     }
 
@@ -212,7 +226,7 @@ extension SyncClient {
     internal func joinAndReadRawM1(roomId: String) async throws -> (RoomJoinResp, Data) {
         var joined = try await joinRoom(roomId: roomId)
         if joined.messages.isEmpty {
-            let (m1Wire, nextSeq) = try await waitForPeerRoomMessage(roomId: roomId, roomToken: joined.receiverToken, expectedFrom: "sender", sinceSeq: joined.seq)
+            let (m1Wire, nextSeq) = try await waitOrCancelRoom(roomId: roomId, token: joined.receiverToken, expectedFrom: "sender", sinceSeq: joined.seq)
             joined.seq = nextSeq; joined.messages = [m1Wire]
         }
         guard let rawM1 = try? SyncCrypto.b64uDecode(joined.messages[0].msgB64) else { throw await burnError(roomId, joined.receiverToken, .errCryptoHandshakeFailed, "decode M1 base64url failed") }
@@ -411,7 +425,7 @@ extension SyncClient {
     private func receiveOneShotJoined(st: InitializedState, joined: RoomJoinResp, m1: HsM1Wire, oob: Data, options: ReceiveOptions, handler: (@Sendable (ReceivedParcel) async throws -> Void)?) async throws -> ReceivedParcel {
         var sess = try await runResponderHandshake(joined: joined, m1: m1, oobSecret: oob, onSASDisplay: options.onSASDisplay, onSASConfirm: options.onSASConfirm)
         let (ctrlKey, ctrlNp) = try SyncHandshake.derivePipeCtrlKeys(th32: sess.hs.th, sessionKey32: sess.hs.sessionKey)
-        let (startWire, nextSeq) = try await waitForPeerRoomMessage(roomId: sess.roomId, roomToken: sess.token, expectedFrom: "sender", sinceSeq: sess.lastSeq); sess.lastSeq = nextSeq
+        let (startWire, nextSeq) = try await waitOrCancelRoom(roomId: sess.roomId, token: sess.token, expectedFrom: "sender", sinceSeq: sess.lastSeq); sess.lastSeq = nextSeq
         guard let raw = try? SyncCrypto.b64uDecode(startWire.msgB64), let cw = try? JSONDecoder().decode(PipeCtrlWire.self, from: raw),
               let ct = try? SyncCrypto.b64uDecode(cw.ct),
               let ptStart = try? SyncHandshake.openPipeCtrlVerified(ctrlKey32: ctrlKey, ctrlNp7: ctrlNp, th32: sess.hs.th, ctrlSeq: cw.ctrlSeq, fromInitiator: true, lastSeenSeq: -1, ciphertext: ct),
@@ -456,7 +470,7 @@ extension SyncClient {
             try await options.onOfferReady?(OfferReadyInfo(roomId: roomId, displayCode: try Crockford.formatRoomId(roomId), mode: SyncHandshake.modeDirect, purpose: SyncHandshake.purposeDirect, pairUri: try SyncUri.formatPairUri(offer), expiresAt: created.expiresAt))
             try await uploadAllPipeParts(pipeId: created.pipeId, senderToken: created.senderToken, prep: prep, p0Key: p0Key, p0Np: p0Np, blocksPerChunk: blocksPerChunk, onProgress: options.onProgress)
         } catch { await closeRoomBestEffort(roomId: roomId, roomToken: created.senderToken, reason: "cancelled"); throw error }
-        let (ackWire, _) = try await waitForPeerRoomMessage(roomId: roomId, roomToken: created.senderToken, expectedFrom: "receiver", sinceSeq: created.seq)
+        let (ackWire, _) = try await waitOrCancelRoom(roomId: roomId, token: created.senderToken, expectedFrom: "receiver", sinceSeq: created.seq)
         guard let raw = try? SyncCrypto.b64uDecode(ackWire.msgB64), let ack = try? JSONDecoder().decode(PipeAckPayload.self, from: raw),
               ack.op == "pipe_ack" && ack.msgId == prep.msgId, let macB64 = ack.ackMac, let macBytes = try? SyncCrypto.b64uDecode(macB64),
               (try? SyncSealedHeader.verifyDirectAckMac(part0Key32: p0Key, msgIdRaw16: prep.msgIdRaw, gotMac: macBytes)) != nil else {
@@ -499,6 +513,7 @@ extension SyncClient {
         }
         guard parts.count == 1 + manifest.blobs.count else { throw SyncError(code: .errManifestInvalid, message: "pipe parts count mismatch") }
         if let wantApp = options.appId, !wantApp.isEmpty, manifest.appId != wantApp { throw SyncError(code: .errManifestInvalid, message: "parcel app_id \(manifest.appId) does not match expected \(wantApp)") }
+        await options.onManifestReady?(manifest)
         let blobs = try await pullAndVerifyBlobs(st: st, itemId: "", expiresAt: 0, msgIdRaw16: msgIdRaw16, manifest: manifest, partMap: partMap, totalBytes: totalBytes, initialDoneBytes: p0Layout.totalBytes, mode: DeliveryMode.pipe, onProgress: options.onProgress) { partId, txIdx in
             try await self.fetchPipeChunkData(pipeId: pipeId, recvToken: recvToken, partId: partId, txIdx: txIdx)
         }
