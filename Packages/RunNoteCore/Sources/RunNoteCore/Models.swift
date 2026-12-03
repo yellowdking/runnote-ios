@@ -258,6 +258,7 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
     public var pinned: Bool
     public var favorite: Bool
     public var trashed: Bool
+    public var trashedAt: String?
     public var createdAt: String
     public var updatedAt: String
     public var sortOrder: Double
@@ -275,6 +276,7 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         pinned: Bool = false,
         favorite: Bool = false,
         trashed: Bool = false,
+        trashedAt: String? = nil,
         createdAt: String = "",
         updatedAt: String = "",
         sortOrder: Double = 0.0,
@@ -291,6 +293,7 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         self.pinned = pinned
         self.favorite = favorite
         self.trashed = trashed
+        self.trashedAt = trashed ? trashedAt : nil
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.sortOrder = sortOrder
@@ -311,6 +314,8 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         let pinned = d["pinned"]?.boolValue ?? false
         let favorite = d["favorite"]?.boolValue ?? false
         let trashed = d["trashed"]?.boolValue ?? false
+        let rawTrashedAt = d["trashedAt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trashedAt = (trashed && rawTrashedAt?.isEmpty == false) ? rawTrashedAt : nil
         let createdAt = d["createdAt"]?.stringValue ?? ""
         let updatedAt = d["updatedAt"]?.stringValue ?? ""
         let sortOrder = d["sortOrder"]?.doubleValue ?? 0.0
@@ -356,6 +361,7 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
             pinned: pinned,
             favorite: favorite,
             trashed: trashed,
+            trashedAt: trashedAt,
             createdAt: createdAt,
             updatedAt: updatedAt,
             sortOrder: sortOrder,
@@ -402,6 +408,9 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
                 "ocrText": .string(syncMeta.ocrText),
             ]),
         ]
+        if trashed, let trashedAt = trashedAt, !trashedAt.isEmpty {
+            root["trashedAt"] = .string(trashedAt)
+        }
         if let conflictOf = conflictOf, !conflictOf.isEmpty {
             root["conflictOf"] = .string(conflictOf)
         }
@@ -418,6 +427,7 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     public var pinned: Bool
     public var favorite: Bool
     public var trashed: Bool
+    public var trashedAt: String?
     public var createdAt: String
     public var updatedAt: String
     public var sortOrder: Double
@@ -438,6 +448,7 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         pinned: Bool = false,
         favorite: Bool = false,
         trashed: Bool = false,
+        trashedAt: String? = nil,
         createdAt: String = "",
         updatedAt: String = "",
         sortOrder: Double = 0.0,
@@ -457,6 +468,7 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.pinned = pinned
         self.favorite = favorite
         self.trashed = trashed
+        self.trashedAt = trashed ? trashedAt : nil
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.sortOrder = sortOrder
@@ -470,7 +482,7 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, type, title, notebookId, tags, pinned, favorite, trashed
+        case id, type, title, notebookId, tags, pinned, favorite, trashed, trashedAt
         case createdAt, updatedAt, sortOrder, rev, syncBadge, syncedPeers, autoPush, excerpt, searchText, ocrText
     }
 
@@ -483,7 +495,10 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
         self.pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
         self.favorite = (try? c.decodeIfPresent(Bool.self, forKey: .favorite)) ?? false
-        self.trashed = (try? c.decodeIfPresent(Bool.self, forKey: .trashed)) ?? false
+        let isTrashed = (try? c.decodeIfPresent(Bool.self, forKey: .trashed)) ?? false
+        self.trashed = isTrashed
+        let rawTa = (try? c.decodeIfPresent(String.self, forKey: .trashedAt))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.trashedAt = (isTrashed && rawTa?.isEmpty == false) ? rawTa : nil
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
         self.sortOrder = (try? c.decodeIfPresent(Double.self, forKey: .sortOrder)) ?? 0.0
