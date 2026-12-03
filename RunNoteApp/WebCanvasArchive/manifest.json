@@ -14,12 +14,13 @@
     },
     {
       "target": "vendor/styles/editors.css",
-      "rawBytes": 19355,
-      "sha256": "ae71b2833f86a430da8708bec9d89104ac58d8112b2578600dea29c8202f7593",
+      "rawBytes": 26793,
+      "sha256": "9e83bc1284b78c3c2655ea355dc8b9abb0a95d52c7665c811f5f0c519f0babd8",
       "encoding": "utf8-concat",
       "chunks": [
         "styles__editors_css.part00.css",
-        "styles__editors_css.part01.css"
+        "styles__editors_css.part01.css",
+        "styles__editors_css.part02.css"
       ]
     },
     {
