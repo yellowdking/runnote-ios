@@ -76,6 +76,14 @@ public struct MainShellView: View {
         .sheet(item: $viewModel.shareSheetPayload) { item in
             ActivityShareSheet(items: item.items)
         }
+        .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
+            if !unlocked {
+                viewModel.historyTargetNoteId = nil
+                viewModel.showSyncSheet = false
+                viewModel.showSearchSheet = false
+                viewModel.showSettingsSheet = false
+            }
+        }
     }
 
     @ViewBuilder
@@ -86,7 +94,7 @@ public struct MainShellView: View {
             } detail: {
                 if let note = viewModel.activeNote {
                     ActiveEditorContainer(note: note, showBackButton: false)
-                        .id(note.id)
+                        .id("\(note.id):\(note.syncMeta.rev)")
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "square.and.pencil")
@@ -104,7 +112,7 @@ public struct MainShellView: View {
             if let note = viewModel.activeNote {
                 NavigationStack {
                     ActiveEditorContainer(note: note, showBackButton: true)
-                        .id(note.id)
+                        .id("\(note.id):\(note.syncMeta.rev)")
                 }
             } else {
                 NavigationStack {
