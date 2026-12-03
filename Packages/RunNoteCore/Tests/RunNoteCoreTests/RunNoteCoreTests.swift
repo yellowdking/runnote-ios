@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import XCTest
 import SyncToolSDK
 @testable import RunNoteCore
@@ -532,5 +533,242 @@ final class RunNoteCoreTests: XCTestCase {
         let (r1, r2) = await (q1, q2)
         XCTAssertEqual(r1.code, "PAYLOAD_TOO_LARGE")
         XCTAssertEqual(r2.code, "INVALID_IMAGE")
+    }
+
+    // MARK: - 7. v2.0.0 Perspective Rectifier, Zhang–He Aspect, PDF Multi-Zone & Asset Replacement
+
+    func testV200PerspectiveRectifierPdfZonesAndReplaceAsset() throws {
+        // 7a. Zhang–He 2-VP true physical aspect-ratio recovery on 42° yaw + 18° pitch 16:9 classroom slide
+        let imgW = 4000.0
+        let imgH = 3000.0
+        let f = 0.78 * imgW
+        let yaw = 42.0 * .pi / 180.0
+        let pitch = 18.0 * .pi / 180.0
+        let cy = cos(yaw), sy = sin(yaw)
+        let cp = cos(pitch), sp = sin(pitch)
+
+        func project3D(_ X: Double, _ Y: Double) -> CGPoint {
+            // Rotate around Y (yaw), then around X (pitch), translate to Z0 = 4.2m
+            let x1 = X * cy
+            let z1 = -X * sy
+            let y2 = Y * cp - z1 * sp
+            let z2 = Y * sp + z1 * cp + 4.2
+            let px = (imgW * 0.5) + f * (x1 / z2)
+            let py = (imgH * 0.5) + f * (y2 / z2)
+            return CGPoint(x: px / imgW, y: py / imgH)
+        }
+
+        let skewed16x9 = NormalizedQuad(
+            topLeft: project3D(-0.8, -0.45),
+            topRight: project3D(0.8, -0.45),
+            bottomRight: project3D(0.8, 0.45),
+            bottomLeft: project3D(-0.8, 0.45)
+        )
+        XCTAssertTrue(skewed16x9.isConvex)
+        let recoveredRatio = PerspectiveRectifier.estimatePhysicalAspectRatio(
+            quad: skewed16x9,
+            imageWidth: imgW,
+            imageHeight: imgH
+        )
+        XCTAssertEqual(recoveredRatio, 16.0 / 9.0, accuracy: 0.025)
+
+        // Bowtie / self-intersecting quad must fail convexity and reject rectify
+        let bowtie = NormalizedQuad(
+            topLeft: CGPoint(x: 0.1, y: 0.1),
+            topRight: CGPoint(x: 0.9, y: 0.9),
+            bottomRight: CGPoint(x: 0.1, y: 0.9),
+            bottomLeft: CGPoint(x: 0.9, y: 0.1)
+        )
+        XCTAssertFalse(bowtie.isConvex)
+
+        // 7b. Vision detectQuad + CoreImage rectify + 90° clockwise turn + continuous-tone enhance
+        #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+        let slidePng = try makeSyntheticPng(width: 2000, height: 1500)
+        XCTAssertThrowsError(try PerspectiveRectifier.rectify(imageData: slidePng, quad: bowtie))
+
+        let detectedQuad = PerspectiveRectifier.detectQuad(imageData: slidePng)
+        XCTAssertTrue(detectedQuad.isConvex)
+
+        let warpedJpeg = try PerspectiveRectifier.rectify(
+            imageData: slidePng,
+            quad: skewed16x9,
+            quarterTurnsClockwise: 0,
+            aspectPreset: .auto,
+            enhance: true,
+            maxOutputEdge: 3808
+        )
+        XCTAssertFalse(warpedJpeg.isEmpty)
+        let warpedDims = try XCTUnwrap(ImageTranscoder.orientedDimensions(of: warpedJpeg))
+        XCTAssertLessThanOrEqual(max(warpedDims.width, warpedDims.height), 3808)
+        XCTAssertEqual(Double(warpedDims.width) / Double(warpedDims.height), 16.0 / 9.0, accuracy: 0.03)
+
+        let rotatedJpeg = try PerspectiveRectifier.rectify(
+            imageData: slidePng,
+            quad: .defaultInset,
+            quarterTurnsClockwise: 1,
+            aspectPreset: .ratio16x9,
+            enhance: false,
+            maxOutputEdge: 1600
+        )
+        let rotDims = try XCTUnwrap(ImageTranscoder.orientedDimensions(of: rotatedJpeg))
+        XCTAssertEqual(rotDims.width, 1600)
+        XCTAssertEqual(rotDims.height, 900)
+        #endif
+
+        // 7c. Page range parser, horizontal gutter mirror, OHP-v1 unreserved query & PDFKit sub-PDF slicing
+        XCTAssertEqual(try PdfZoneProcessor.parsePageSelection("", totalPages: 4), [1, 2, 3, 4])
+        XCTAssertEqual(try PdfZoneProcessor.parsePageSelection("全部", totalPages: 3), [1, 2, 3])
+        XCTAssertEqual(try PdfZoneProcessor.parsePageSelection("2-4，8, 11~12", totalPages: 15), [2, 3, 4, 8, 11, 12])
+        XCTAssertEqual(PdfZoneProcessor.formatPageMap([2, 3, 4, 8, 11, 12]), "2-4_8_11-12")
+        XCTAssertThrowsError(try PdfZoneProcessor.parsePageSelection("0-2", totalPages: 10))
+        XCTAssertThrowsError(try PdfZoneProcessor.parsePageSelection("6-3", totalPages: 10))
+        XCTAssertThrowsError(try PdfZoneProcessor.parsePageSelection("1-11", totalPages: 10))
+
+        let oddRect = NormalizedRect(x: 0.08, y: 0.10, width: 0.80, height: 0.78)
+        let evenRect = oddRect.mirroredHorizontally()
+        XCTAssertEqual(evenRect.x, 0.12, accuracy: 1e-6)
+        XCTAssertEqual(evenRect.mirroredHorizontally().x, 0.08, accuracy: 1e-6)
+
+        let queryPath = OcrClient.buildZonesQueryPath(
+            format: "json",
+            includeMarkdown: true,
+            pagesSpec: "1-10",
+            pageMapSpec: "2-11",
+            main: .defaultMain,
+            header: .defaultHeader,
+            footer: .defaultFooter,
+            mirrorEven: true
+        )
+        XCTAssertNotNil(URL(string: "http://127.0.0.1:18620\(queryPath)"))
+        XCTAssertFalse(queryPath.contains("%"))
+        XCTAssertTrue(queryPath.contains("page_map=2-11"))
+        XCTAssertTrue(queryPath.contains("z_main=0.0500_0.0900_0.9000_0.8100"))
+        XCTAssertTrue(queryPath.contains("mirror=1"))
+
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+        if let pdfConsumer = CGDataConsumer(data: pdfData as CFMutableData),
+           let pdfCtx = CGContext(consumer: pdfConsumer, mediaBox: &mediaBox, nil) {
+            for i in 1...3 {
+                pdfCtx.beginPDFPage(nil)
+                pdfCtx.setFillColor(red: 0.1 * CGFloat(i), green: 0.2, blue: 0.3, alpha: 1.0)
+                pdfCtx.fill(CGRect(x: 40, y: 40, width: 200, height: 60))
+                pdfCtx.endPDFPage()
+            }
+            pdfCtx.closePDF()
+        }
+        let fullDoc = try XCTUnwrap(PDFDocument(data: pdfData as Data))
+        XCTAssertEqual(fullDoc.pageCount, 3)
+        let slicedBytes = try XCTUnwrap(PdfZoneProcessor.buildSubPdfData(from: fullDoc, oneBasedPages: [2, 3]))
+        let slicedDoc = try XCTUnwrap(PDFDocument(data: slicedBytes))
+        XCTAssertEqual(slicedDoc.pageCount, 2)
+
+        // 7d. Cross-batch stitching (CJK + Latin hyphen), header [P1-20] dedup & bare page-number filtering
+        let seg1 = PdfZoneProcessor.BatchSegment(
+            firstOrigPage: 1,
+            lastOrigPage: 10,
+            main: ZoneTextPair(text: "传输控制协议在拥塞窗口增长过快时会触发慢启"),
+            headerText: "[P1-10] 第三章 传输层",
+            footerText: "[P3] ① 参见 RFC 9293\n[P4] - 4 -"
+        )
+        let seg2 = PdfZoneProcessor.BatchSegment(
+            firstOrigPage: 11,
+            lastOrigPage: 20,
+            main: ZoneTextPair(text: "动阈值减半机制。随后进入拥塞避免阶段，支持 trans-"),
+            headerText: "[P11-20] 第三章 传输层 20",
+            footerText: "第 12 页"
+        )
+        let seg3 = PdfZoneProcessor.BatchSegment(
+            firstOrigPage: 21,
+            lastOrigPage: 21,
+            main: ZoneTextPair(text: "mission reliability across lossy links."),
+            headerText: "[P21] 第四章 网络层",
+            footerText: ""
+        )
+        let segJump = PdfZoneProcessor.BatchSegment(
+            firstOrigPage: 25,
+            lastOrigPage: 26,
+            main: ZoneTextPair(text: "跳页后的独立段落"),
+            headerText: "",
+            footerText: ""
+        )
+        let stitched = PdfZoneProcessor.mergeBatchSegments([seg1, seg2, seg3, segJump], processedPages: 23)
+        XCTAssertTrue(stitched.ok)
+        XCTAssertTrue(stitched.main.text.contains("触发慢启动阈值减半机制。"))
+        XCTAssertTrue(stitched.main.text.contains("支持 transmission reliability"))
+        XCTAssertTrue(stitched.main.text.hasSuffix("\n\n跳页后的独立段落"))
+        XCTAssertEqual(stitched.header.text, "[P1-20] 第三章 传输层\n[P21] 第四章 网络层")
+        XCTAssertEqual(stitched.footer.text, "[P3] ① 参见 RFC 9293")
+        XCTAssertTrue(stitched.merged.text.hasPrefix("> 第三章 传输层（P1-20）\n> 第四章 网络层（P21）"))
+        XCTAssertTrue(stitched.merged.text.hasSuffix("---\n\n[P3] ① 参见 RFC 9293"))
+
+        // Preserve English "Chapter 3" vs "Chapter 4" without collapsing chapter numbers!
+        let chSeg1 = PdfZoneProcessor.BatchSegment(firstOrigPage: 1, lastOrigPage: 3, main: ZoneTextPair(text: "A."), headerText: "[P1-3] Chapter 3")
+        let chSeg2 = PdfZoneProcessor.BatchSegment(firstOrigPage: 4, lastOrigPage: 6, main: ZoneTextPair(text: "B."), headerText: "[P4-6] Chapter 4")
+        let chMerged = PdfZoneProcessor.mergeBatchSegments([chSeg1, chSeg2], processedPages: 6)
+        XCTAssertEqual(chMerged.header.text, "[P1-3] Chapter 3\n[P4-6] Chapter 4")
+
+        // Parse per-page `zones.*.pages` from ocr-hub v0.6.0 & ensure blank boundary page 10 prevents false stitch P9->P11!
+        let sampleV06Json = #"{"text":"p9","markdown":"p9","zones":{"main":{"text":"p9","markdown":"p9","pages":[{"page":9,"text":"半截未完待续","markdown":"半截未完待续"},{"page":10,"text":"","markdown":""}]},"header":{"text":"[P9] 第三章","pages":[{"page":9,"text":"第三章 9"}]},"footer":{"text":"","pages":[]},"merged":{"text":"p9","markdown":"p9"}}}"#
+        let parsedBatch1 = OcrClient.parseZonesResponseJSON(sampleV06Json)
+        XCTAssertEqual(parsedBatch1.pages.count, 2)
+        XCTAssertEqual(parsedBatch1.pages[0].page, 9)
+        XCTAssertEqual(parsedBatch1.pages[1].page, 10)
+        XCTAssertEqual(parsedBatch1.pages[1].main.text, "")
+
+        let blankBoundarySegs: [PdfZoneProcessor.BatchSegment] = parsedBatch1.pages.map {
+            PdfZoneProcessor.BatchSegment(firstOrigPage: $0.page, lastOrigPage: $0.page, main: $0.main, headerText: $0.headerText, footerText: $0.footerText)
+        } + [
+            PdfZoneProcessor.BatchSegment(firstOrigPage: 11, lastOrigPage: 11, main: ZoneTextPair(text: "下页新起内容"), headerText: "第三章 11")
+        ]
+        let blankMerged = PdfZoneProcessor.mergeBatchSegments(blankBoundarySegs, processedPages: 3)
+        XCTAssertEqual(blankMerged.main.text, "半截未完待续\n\n下页新起内容")
+        XCTAssertEqual(blankMerged.header.text, "[P9] 第三章\n[P11] 第三章")
+
+        // 7e. VaultManager.replaceNoteAsset immutable SHA-256 replacement + history + ocrAssetIds
+        let vaultDir = try makeTempDir("replace-asset-v200")
+        defer { try? FileManager.default.removeItem(at: vaultDir) }
+        let vault = VaultManager(dataDir: vaultDir)
+        _ = try vault.initVault(mode: "local")
+
+        let root = try loadGoldenVectors()
+        let rawPngB64 = root["rnvtEnvelopes"]!["cases"]![2]!["rawImageBase64"]!.stringValue!
+        let oldRaw = try VaultCrypto.b64Decode(rawPngB64)
+        let oldSaved = try vault.saveAsset(rawBytes: oldRaw, mime: "image/png", transcodeIfNeeded: false)
+
+        let note = try vault.createNote(
+            type: "text",
+            title: "课堂板书",
+            content: [
+                "markdown": .string("前文\n![图片](asset://\(oldSaved.assetId))\n后文"),
+                "html": .string("<p>前文</p><figure data-asset-id=\"\(oldSaved.assetId)\"><img data-asset-id=\"\(oldSaved.assetId)\" /></figure><p>后文</p>"),
+                "embeds": .array([
+                    .object(["assetId": .string(oldSaved.assetId), "mime": .string("image/png"), "name": .string("image")])
+                ]),
+            ]
+        )
+
+        #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+        let newRaw = try makeSyntheticPng(width: 320, height: 240)
+        #else
+        let newRaw = oldRaw + Data([0x00])
+        #endif
+
+        let replaced = try vault.replaceNoteAsset(
+            noteId: note.id,
+            oldAssetId: oldSaved.assetId,
+            newRawBytes: newRaw,
+            mime: "image/png",
+            markOcrIndexed: true
+        )
+        XCTAssertNotEqual(replaced.newAssetId, oldSaved.assetId)
+        XCTAssertTrue(replaced.note.content["markdown"]?.stringValue?.contains("asset://\(replaced.newAssetId)") == true)
+        XCTAssertFalse(replaced.note.content["markdown"]?.stringValue?.contains(oldSaved.assetId) == true)
+        XCTAssertTrue(replaced.note.content["html"]?.stringValue?.contains(replaced.newAssetId) == true)
+        XCTAssertEqual(replaced.note.content["embeds"]?.arrayValue?.first?["assetId"]?.stringValue, replaced.newAssetId)
+        XCTAssertTrue(replaced.note.syncMeta.ocrAssetIds.contains(replaced.newAssetId))
+        XCTAssertGreaterThanOrEqual(replaced.note.syncMeta.rev, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vault.assetsDir.appendingPathComponent("\(oldSaved.assetId).rna").path))
+        XCTAssertFalse((try vault.listNoteHistory(noteId: note.id)).isEmpty)
     }
 }
