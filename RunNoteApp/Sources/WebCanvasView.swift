@@ -154,6 +154,7 @@ private final class WeakScriptReplyProxy: NSObject, WKScriptMessageHandlerWithRe
 public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScriptMessageHandlerWithReply, UIScrollViewDelegate {
     @Published public var saveStatus: String = "已保存"
     @Published public var currentNote: Note
+    public let readOnly: Bool
     public var titleDraft: String
     public var titleDirty: Bool = false
 
@@ -164,8 +165,9 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     private var kbHideObserver: NSObjectProtocol?
     private var pendingOcrExportContinuation: CheckedContinuation<Data?, Never>?
 
-    public init(note: Note) {
+    public init(note: Note, readOnly: Bool = false) {
         self.currentNote = note
+        self.readOnly = readOnly
         self.titleDraft = note.title
         super.init()
         kbHideObserver = NotificationCenter.default.addObserver(
@@ -213,14 +215,21 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             return
         }
         let safeTheme = currentTheme == "dark" ? "dark" : "light"
-        webView.evaluateJavaScript("window.__runnoteMountNote(\(jsonStr), '\(safeTheme)')", completionHandler: nil)
+        let optsJson = readOnly ? "{ readOnly: true }" : "{ readOnly: false }"
+        webView.evaluateJavaScript("window.__runnoteMountNote(\(jsonStr), '\(safeTheme)', \(optsJson))", completionHandler: nil)
+    }
+
+    public func fitView() {
+        webView?.evaluateJavaScript("window.__runnoteFitView && window.__runnoteFitView()", completionHandler: nil)
     }
 
     public func undo() {
+        guard !readOnly else { return }
         webView?.evaluateJavaScript("window.__runnoteUndo && window.__runnoteUndo()", completionHandler: nil)
     }
 
     public func redo() {
+        guard !readOnly else { return }
         webView?.evaluateJavaScript("window.__runnoteRedo && window.__runnoteRedo()", completionHandler: nil)
     }
 
@@ -277,7 +286,7 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     }
 
     public func flushNow() async {
-        guard let vm = viewModel else { return }
+        guard !readOnly, let vm = viewModel else { return }
         var noteToSave = currentNote
         var shouldSave = false
 
@@ -338,7 +347,8 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             return ["ok": true]
 
         case "onChange":
-            guard let vm = viewModel,
+            guard !readOnly,
+                  let vm = viewModel,
                   let contentAny = dict["content"],
                   let contentVal = try? JSONValue.fromFoundationObject(contentAny),
                   let contentObj = contentVal.objectValue else {
@@ -369,7 +379,8 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             return ["ok": true]
 
         case "saveAsset":
-            guard let vm = viewModel,
+            guard !readOnly,
+                  let vm = viewModel,
                   let dataUrl = dict["dataUrl"] as? String else {
                 return ["ok": false, "error": "无效资源"]
             }
@@ -382,7 +393,8 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             }
 
         case "ocrDataUrl":
-            guard let vm = viewModel,
+            guard !readOnly,
+                  let vm = viewModel,
                   let dataUrl = dict["dataUrl"] as? String else {
                 return ["ok": false, "error": "无效图片"]
             }
@@ -423,6 +435,7 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             }
 
         case "createTextFromOcr":
+            guard !readOnly else { return ["ok": false] }
             let newTitle = (dict["title"] as? String) ?? "识字笔记"
             let rawText = (dict["text"] as? String) ?? ""
             if let noteId = await createTextNoteFromOcr(title: newTitle, text: rawText) {
@@ -431,6 +444,7 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             return ["ok": false, "error": "创建失败"]
 
         case "scanLanTopology":
+            guard !readOnly else { return ["ok": false] }
             let rawCidr = (dict["cidr"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let manual = (rawCidr?.isEmpty == false) ? rawCidr : nil
             let outcome = await LanScanner.scanSubnet(manualCidr: manual)
