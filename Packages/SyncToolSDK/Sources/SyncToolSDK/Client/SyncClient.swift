@@ -298,7 +298,6 @@ internal struct RoomPostMsgResp: Codable {
 }
 internal struct RoomPollResp: Codable {
     var state: String, seq: Int, messages: [RoomMessageWire], reason: String
-    enum CodingKeys: String, CodingKey { case state, seq, messages, reason }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         state = try c.dec(.state, ""); seq = try c.dec(.seq, 0); messages = try c.dec(.messages, []); reason = try c.dec(.reason, "")
