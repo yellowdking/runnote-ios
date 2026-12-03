@@ -37,6 +37,7 @@ public final class AppViewModel: ObservableObject {
 
     public var activeEditorFlushHandler: (() async -> Void)?
     private var backgroundedAt: Date?
+    private var lastTrashPurgeAt: Date?
     private var toastTask: Task<Void, Never>?
 
     public init() {
@@ -199,8 +200,27 @@ public final class AppViewModel: ObservableObject {
         if let cfg = try? vault.getConfig() {
             config = cfg
         }
+        purgeExpiredTrashIfNeeded(force: true)
         refreshNotes()
+        _ = await syncBridge.pruneInactiveDevices(force: false)
         await refreshInboxSilently()
+    }
+
+    public func purgeExpiredTrashIfNeeded(force: Bool = false) {
+        guard vaultStatus.unlocked else { return }
+        let now = Date()
+        if !force, let prev = lastTrashPurgeAt, now.timeIntervalSince(prev) < 6 * 3600 {
+            return
+        }
+        lastTrashPurgeAt = now
+        let purged = (try? vault.purgeExpiredTrash()) ?? 0
+        if purged > 0 {
+            if let curId = activeNote?.id, (try? vault.getNote(noteId: curId)) == nil {
+                activeNote = nil
+                selectedNoteId = nil
+            }
+            refreshNotes()
+        }
     }
 
     // MARK: - Scene Phase & Background Task Handling
@@ -229,6 +249,7 @@ public final class AppViewModel: ObservableObject {
                 return
             }
             Task {
+                purgeExpiredTrashIfNeeded(force: false)
                 let pulled = await syncBridge.handleSceneDidBecomeActive()
                 if !pulled.isEmpty {
                     refreshNotes()
@@ -417,6 +438,30 @@ public final class AppViewModel: ObservableObject {
     public func openHistorySheet(forNoteId noteId: String) async {
         await flushActiveEditorIfNeeded()
         historyTargetNoteId = noteId
+    }
+
+    public func restoreHistoryVersion(noteId: String, versionId: String) async -> Bool {
+        await flushActiveEditorIfNeeded()
+        guard let restored = try? vault.restoreNoteVersion(noteId: noteId, versionId: versionId) else {
+            showToast("恢复失败")
+            return false
+        }
+        activeNote = restored
+        selectedNoteId = restored.id
+        refreshNotes()
+        if notes.first(where: { $0.id == noteId })?.autoPush == true {
+            let bgId = UIApplication.shared.beginBackgroundTask(withName: "RunNoteRestoreAutoPush")
+            Task.detached(priority: .utility) { [syncBridge] in
+                _ = await syncBridge.pushNoteToAutoPeers(noteId: noteId)
+                await MainActor.run {
+                    if bgId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgId)
+                    }
+                }
+            }
+        }
+        showToast("已恢复版本")
+        return true
     }
 
     public func presentMarkdownShare(for note: Note) async {
