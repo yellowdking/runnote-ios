@@ -771,4 +771,242 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: vault.assetsDir.appendingPathComponent("\(oldSaved.assetId).rna").path))
         XCTAssertFalse((try vault.listNoteHistory(noteId: note.id)).isEmpty)
     }
+
+    // MARK: - 8. v2.1.0 Trash 30-Day Auto-Purge, Rename Sync, 7-Day Prune & Version Preview
+
+    func testV210TrashPurgeDeviceRenameInactivePruneAndHistoryPreview() async throws {
+        let vaultDir = try makeTempDir("v210-suite")
+        let restoreDir = try makeTempDir("v210-restore")
+        defer {
+            try? FileManager.default.removeItem(at: vaultDir)
+            try? FileManager.default.removeItem(at: restoreDir)
+        }
+
+        let vault = VaultManager(dataDir: vaultDir)
+        _ = try vault.initVault(mode: "local")
+
+        // 8a. Trash `trashedAt` lifecycle, content-hash invariance, `.rnbak` round-trip & 30-day purge + orphan asset GC
+        let orphanAsset = try vault.saveAsset(rawBytes: Data("exclusive-trash-asset".utf8), mime: "image/png", transcodeIfNeeded: false)
+        let sharedAsset = try vault.saveAsset(rawBytes: Data("shared-keep-asset".utf8), mime: "image/png", transcodeIfNeeded: false)
+
+        let activeKeep = try vault.createNote(
+            type: "text",
+            title: "保留笔记",
+            content: [
+                "markdown": .string("![图](asset://\(sharedAsset.assetId))"),
+                "html": .string("<p><img data-asset-id=\"\(sharedAsset.assetId)\" /></p>"),
+                "embeds": .array([.object(["assetId": .string(sharedAsset.assetId), "mime": .string("image/png"), "name": .string("keep")])]),
+            ]
+        )
+
+        let doomed = try vault.createNote(
+            type: "text",
+            title: "待清理笔记",
+            tags: ["临时"],
+            content: [
+                "markdown": .string("![图](asset://\(orphanAsset.assetId))\n![共](asset://\(sharedAsset.assetId))"),
+                "html": .string("<p><img data-asset-id=\"\(orphanAsset.assetId)\" /><img data-asset-id=\"\(sharedAsset.assetId)\" /></p>"),
+                "embeds": .array([]),
+            ]
+        )
+        let hashBeforeTrash = NoteCodec.computeNoteContentHash(doomed)
+
+        try vault.deleteNote(noteId: doomed.id, permanent: false)
+        let trashedNote = try vault.getNote(noteId: doomed.id)
+        XCTAssertTrue(trashedNote.trashed)
+        XCTAssertNotNil(trashedNote.trashedAt)
+        XCTAssertEqual(NoteCodec.computeNoteContentHash(trashedNote), hashBeforeTrash)
+
+        let backupBlob = try vault.exportBackupData()
+        let restoredVault = VaultManager(dataDir: restoreDir)
+        _ = try restoredVault.restoreBackupData(backupBlob)
+        let roundTrippedTrash = try restoredVault.getNote(noteId: doomed.id)
+        XCTAssertEqual(roundTrippedTrash.trashedAt, trashedNote.trashedAt)
+
+        // Restore clears `trashedAt`, then re-trash to test legacy missing-trashedAt backfill + 30d window
+        let untrashedSummary = try vault.restoreNote(noteId: doomed.id)
+        XCTAssertFalse(untrashedSummary.trashed)
+        XCTAssertNil(untrashedSummary.trashedAt)
+        XCTAssertNil(try vault.getNote(noteId: doomed.id).trashedAt)
+
+        // Simulate a legacy v2.0 soft-deleted note with `trashed = true` and `trashedAt = nil` via JSON round-trip
+        let legacyJson = try JSONValue.parseJSONString(
+            #"{"schemaVersion":2,"id":"legacy-trash-1","type":"text","title":"旧版回收站","tags":[],"pinned":false,"favorite":false,"trashed":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","sortOrder":0,"content":{"html":"<p>old</p>","markdown":"old","embeds":[]}}"#
+        )
+        let legacyDecoded = try Note.fromJSONValue(legacyJson)
+        XCTAssertTrue(legacyDecoded.trashed)
+        XCTAssertNil(legacyDecoded.trashedAt)
+
+        try vault.deleteNote(noteId: doomed.id, permanent: false)
+        let t0Epoch = try XCTUnwrap(NoteCodec.parseIsoEpoch(try vault.getNote(noteId: doomed.id).trashedAt))
+        let t0 = Date(timeIntervalSince1970: TimeInterval(t0Epoch))
+
+        // Clock rollback (`now < trashedAt`) and `< 30d` must never delete
+        XCTAssertEqual(try vault.purgeExpiredTrash(retentionDays: 30, now: t0.addingTimeInterval(-86_400)), 0)
+        XCTAssertEqual(try vault.purgeExpiredTrash(retentionDays: 30, now: t0.addingTimeInterval(29 * 86_400)), 0)
+
+        // At `30d + 5s`, `doomed` is purged and its exclusive `orphanAsset` is GC'd while `sharedAsset` remains
+        XCTAssertEqual(try vault.purgeExpiredTrash(retentionDays: 30, now: t0.addingTimeInterval(30 * 86_400 + 5)), 1)
+        XCTAssertThrowsError(try vault.getNote(noteId: doomed.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vault.assetsDir.appendingPathComponent("\(orphanAsset.assetId).rna").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vault.assetsDir.appendingPathComponent("\(sharedAsset.assetId).rna").path))
+
+        // 8b. Legacy `PersistedVaultSyncState` decode, `runnote.profile.v1` rename sync & 7-day inactive auto-prune
+        let legacySyncJson = Data(#"{"version":1,"relayMode":"builtin","customRelayUri":"","masterSeedB64u":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","localLabel":"iPhone","replayWatermarkTs":0,"pendingTokenDeletes":[],"relays":{},"devices":{},"seenMsgs":{},"sealedManifestCache":{},"sealedCheckpoints":{}}"#.utf8)
+        let legacySyncState = try JSONDecoder().decode(PersistedVaultSyncState.self, from: legacySyncJson)
+        XCTAssertEqual(legacySyncState.localLabel, "iPhone")
+        XCTAssertFalse(legacySyncState.transferActivityMigrated)
+        XCTAssertTrue(legacySyncState.deviceLastTransferAt.isEmpty)
+
+        let renameParcel = NoteParcelCodec.encodeDeviceRenameParcel(
+            deviceId: "00112233445566778899aabbccddeeff",
+            label: "办公室 Mac",
+            platform: "macos",
+            updatedAt: 1_765_000_100
+        )
+        XCTAssertEqual(renameParcel.schema, "runnote.profile.v1")
+        XCTAssertTrue(renameParcel.blobs.isEmpty)
+        XCTAssertTrue(NoteParcelCodec.isProfileControlSchema("runnote.profile.v1"))
+        XCTAssertFalse(NoteParcelCodec.isProfileControlSchema("runnote.note.v2"))
+
+        let ks = VaultSyncKeyStore(vault: vault)
+        let stalePeerId = "11111111111111111111111111111111"
+        let freshPeerId = "22222222222222222222222222222222"
+        let baseTs: Int64 = 1_765_000_000
+
+        try await ks.putDevice(DeviceCard(
+            deviceId: stalePeerId,
+            label: "旧电脑名",
+            platform: "windows",
+            signPk: "s1",
+            kemPk: "k1",
+            issuedAt: baseTs,
+            cardSig: "sig1",
+            pairedAt: baseTs - 20 * 86_400
+        ))
+        try await ks.putDevice(DeviceCard(
+            deviceId: freshPeerId,
+            label: "新手机",
+            platform: "android",
+            signPk: "s2",
+            kemPk: "k2",
+            issuedAt: baseTs,
+            cardSig: "sig2",
+            pairedAt: baseTs
+        ))
+
+        _ = try vault.recordNoteSynced(
+            noteId: activeKeep.id,
+            peerId: stalePeerId,
+            peerLabel: "旧电脑名",
+            peerPlatform: "windows",
+            autoPush: true
+        )
+
+        // Upgrade migration protects existing paired devices starting at `baseTs`
+        try await ks.ensureTransferActivityMigrated(fallbackSyncEpochs: [:], nowSec: baseTs)
+        let immCandidates = try await ks.getInactiveDeviceCandidates(nowSec: baseTs + 86_400, maxIdleSec: SyncBridge.inactiveDeviceRetentionSec)
+        XCTAssertTrue(immCandidates.isEmpty)
+
+        // Ordered peer rename updates both `VaultSyncKeyStore` and `Note.syncMeta.peers`, rejecting stale timestamps
+        let changed1 = try await ks.updatePeerLabelIfNewer(deviceId: stalePeerId, newLabel: "书房台式机", platform: "windows", msgTs: baseTs + 50)
+        XCTAssertTrue(changed1)
+        _ = try vault.updatePeerDeviceLabel(peerId: stalePeerId, label: "书房台式机", platform: "windows")
+        XCTAssertEqual(try vault.getNote(noteId: activeKeep.id).syncMeta.peers[stalePeerId]?.label, "书房台式机")
+
+        let staleRejected = try await ks.updatePeerLabelIfNewer(deviceId: stalePeerId, newLabel: "过期旧包名", platform: "windows", msgTs: baseTs + 10)
+        XCTAssertFalse(staleRejected)
+        XCTAssertEqual(try await ks.getDevice(stalePeerId)?.label, "书房台式机")
+
+        // Record transfer only on `freshPeerId` at day +4; at day +8, `stalePeerId` is >= 7d idle while `freshPeerId` is 4d idle
+        try await ks.recordDeviceTransfer(deviceId: freshPeerId, at: baseTs + 4 * 86_400)
+        // Clock rollback guard
+        let rollbackCands = try await ks.getInactiveDeviceCandidates(nowSec: baseTs - 100, maxIdleSec: SyncBridge.inactiveDeviceRetentionSec)
+        XCTAssertTrue(rollbackCands.isEmpty)
+
+        let bridge = SyncBridge(vault: vault)
+
+        // Spoofed `deviceId != sender.deviceId` or unknown `op` on `runnote.profile.v1` must not overwrite label,
+        // and `NoteParcelCodec.importReceivedParcel` must return `nil` on control parcels!
+        let spoofedManifest = Manifest(
+            msgId: "0123456789abcdef0123456789abcdef",
+            appId: "com.yellowdking.runnote",
+            schema: "runnote.profile.v1",
+            createdAt: baseTs + 200,
+            sender: SenderInfo(deviceId: stalePeerId, label: "伪造名称", platform: "windows"),
+            inlinePayload: [
+                "op": .string("device_rename"),
+                "deviceId": .string(freshPeerId),
+                "label": .string("伪造名称"),
+                "platform": .string("windows"),
+                "updatedAt": .int(baseTs + 200),
+            ],
+            blobs: []
+        )
+        let wasCtrl = await bridge.applyAuthenticatedManifestMeta(manifest: spoofedManifest, client: nil, silentBurnItemId: nil)
+        XCTAssertTrue(wasCtrl)
+        let afterSpoofCheck = await bridge.listDevices(pruneBeforeListing: false)
+        XCTAssertEqual(afterSpoofCheck.first(where: { $0.deviceId == stalePeerId })?.label, "书房台式机")
+        XCTAssertNil(try NoteParcelCodec.importReceivedParcel(ReceivedParcel(manifest: spoofedManifest), into: vault))
+
+        let validCtrlManifest = Manifest(
+            msgId: "fedcba9876543210fedcba9876543210",
+            appId: "com.yellowdking.runnote",
+            schema: "runnote.profile.v1",
+            createdAt: baseTs + 300,
+            sender: SenderInfo(deviceId: stalePeerId, label: "书房主力机", platform: "windows"),
+            inlinePayload: [
+                "op": .string("device_rename"),
+                "deviceId": .string(stalePeerId),
+                "label": .string("书房主力机"),
+                "platform": .string("windows"),
+                "updatedAt": .int(baseTs + 300),
+            ],
+            blobs: []
+        )
+        let wasCtrlValid = await bridge.applyAuthenticatedManifestMeta(manifest: validCtrlManifest, client: nil, silentBurnItemId: nil)
+        XCTAssertTrue(wasCtrlValid)
+        let remainingCheck = await bridge.listDevices(pruneBeforeListing: false)
+        XCTAssertEqual(remainingCheck.first(where: { $0.deviceId == stalePeerId })?.label, "书房主力机")
+        XCTAssertEqual(try vault.getNote(noteId: activeKeep.id).syncMeta.peers[stalePeerId]?.label, "书房主力机")
+
+        let prunedPeers = await bridge.pruneInactiveDevices(
+            force: true,
+            now: Date(timeIntervalSince1970: TimeInterval(baseTs + 8 * 86_400))
+        )
+        XCTAssertEqual(prunedPeers, 1)
+        let remainingDevices = await bridge.listDevices(pruneBeforeListing: false)
+        XCTAssertEqual(remainingDevices.map(\.deviceId), [freshPeerId])
+        XCTAssertEqual(try vault.getNote(noteId: activeKeep.id).syncMeta.peers[stalePeerId]?.autoPush, false)
+
+        // 8c. Version history full read-only snapshot retrieval + pre-restore `"恢复前"` snapshot + rev increment
+        let snap1 = try vault.createNoteSnapshot(noteId: activeKeep.id, label: "初稿")
+        var editedKeep = try vault.getNote(noteId: activeKeep.id)
+        editedKeep.title = "修改后标题"
+        editedKeep.content["markdown"] = .string("修改后正文")
+        editedKeep.content["html"] = .string("<p>修改后正文</p>")
+        _ = try vault.saveNote(editedKeep)
+        let revBeforeRestore = try vault.getNote(noteId: activeKeep.id).syncMeta.rev
+
+        let previewRec = try vault.getNoteVersion(noteId: activeKeep.id, versionId: snap1.versionId)
+        XCTAssertEqual(previewRec.note.title, "保留笔记")
+        XCTAssertTrue(previewRec.note.content["markdown"]?.stringValue?.contains(sharedAsset.assetId) == true)
+
+        let restoredNote = try vault.restoreNoteVersion(noteId: activeKeep.id, versionId: snap1.versionId)
+        XCTAssertEqual(restoredNote.title, "保留笔记")
+        XCTAssertGreaterThan(restoredNote.syncMeta.rev, revBeforeRestore)
+        let historyAfter = try vault.listNoteHistory(noteId: activeKeep.id)
+        XCTAssertTrue(historyAfter.contains(where: { $0.label == "恢复前" }))
+
+        // 8d. `ReceiveOptions.onManifestReady` compile & callback signature check
+        let recvOpts = ReceiveOptions(
+            onSASDisplay: { _ in },
+            onSASConfirm: { _ in true },
+            onManifestReady: { _ in },
+            appId: "com.yellowdking.runnote",
+            autoAck: true
+        )
+        XCTAssertEqual(recvOpts.appId, "com.yellowdking.runnote")
+        XCTAssertNotNil(recvOpts.onManifestReady)
+    }
 }
