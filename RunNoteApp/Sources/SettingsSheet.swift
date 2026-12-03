@@ -400,11 +400,34 @@ public struct SettingsSheet: View {
                 .foregroundStyle(palette.accent)
             }
 
-            if relayChoice == "custom" {
+            HStack(spacing: 8) {
                 TextField("本机名称", text: $deviceLabelDraft)
                     .textFieldStyle(.plain)
                     .modifier(RunInputBoxModifier())
 
+                Button {
+                    let clean = deviceLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else {
+                        viewModel.showToast("请输入本机名称")
+                        return
+                    }
+                    Task {
+                        let saved = await viewModel.syncBridge.setDeviceLabel(clean)
+                        deviceLabelDraft = saved
+                        relayStatus = await viewModel.syncBridge.getRelayStatus()
+                        viewModel.showToast("已保存")
+                    }
+                } label: {
+                    Text("保存")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.accent, in: Capsule())
+                }
+            }
+
+            if relayChoice == "custom" {
                 TextField("粘贴 synctool://relay?... 中继链接", text: $customRelayUriDraft)
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
@@ -457,7 +480,7 @@ public struct SettingsSheet: View {
                             }
                         }
                     } label: {
-                        Text("保存")
+                        Text("保存中继")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.onAccent)
                             .frame(maxWidth: .infinity)
