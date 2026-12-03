@@ -366,6 +366,7 @@ public final class VaultManager: @unchecked Sendable {
         if needRebuild {
             try rebuildIndexFromNotes()
         }
+        _ = try? purgeExpiredTrashUnlocked(retentionDays: Self.trashRetentionDays, now: Date())
         return status()
     }
 
@@ -700,9 +701,10 @@ public final class VaultManager: @unchecked Sendable {
             title: cleanTitle.isEmpty ? NoteCodec.defaultTitle(forType: ntype) : cleanTitle,
             notebookId: raw.notebookId,
             tags: cleanTags,
-            pinned: raw.pinned,
+            pinned: raw.trashed ? false : raw.pinned,
             favorite: raw.favorite,
-            trashed: false,
+            trashed: raw.trashed,
+            trashedAt: raw.trashed ? ((raw.trashedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? raw.trashedAt : now) : nil,
             createdAt: raw.createdAt.isEmpty ? now : raw.createdAt,
             updatedAt: raw.updatedAt.isEmpty ? now : raw.updatedAt,
             sortOrder: sortVal,
@@ -763,6 +765,12 @@ public final class VaultManager: @unchecked Sendable {
             var seenTags = Set<String>()
             let cleanTags = note.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && seenTags.insert($0).inserted }
 
+            let resolvedTrashedAt: String? = note.trashed
+                ? ((note.trashedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? note.trashedAt
+                    : ((existingDisk?.trashed == true && existingDisk?.trashedAt?.isEmpty == false) ? existingDisk?.trashedAt : now))
+                : nil
+
             var cleanBase = Note(
                 schemaVersion: 2,
                 id: note.id,
@@ -773,6 +781,7 @@ public final class VaultManager: @unchecked Sendable {
                 pinned: note.pinned,
                 favorite: note.favorite,
                 trashed: note.trashed,
+                trashedAt: resolvedTrashedAt,
                 createdAt: note.createdAt.isEmpty ? (existingMeta?.createdAt ?? now) : note.createdAt,
                 updatedAt: now,
                 sortOrder: sortVal,
@@ -817,7 +826,11 @@ public final class VaultManager: @unchecked Sendable {
                 _ = try? pruneOrphanAssets()
             } else {
                 var cur = try getNote(noteId: noteId)
+                let wasTrashed = cur.trashed
                 cur.trashed = true
+                if !wasTrashed || (cur.trashedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    cur.trashedAt = NoteCodec.utcNowIso()
+                }
                 cur.pinned = false
                 _ = try saveNote(cur, skipAutoHistory: true)
             }
@@ -829,8 +842,79 @@ public final class VaultManager: @unchecked Sendable {
         try synchronized {
             var cur = try getNote(noteId: noteId)
             cur.trashed = false
+            cur.trashedAt = nil
             return try saveNote(cur, skipAutoHistory: true)
         }
+    }
+
+    public static let trashRetentionDays: Int = 30
+
+    @discardableResult
+    public func purgeExpiredTrash(retentionDays: Int = VaultManager.trashRetentionDays, now: Date = Date()) throws -> Int {
+        try synchronized {
+            try purgeExpiredTrashUnlocked(retentionDays: retentionDays, now: now)
+        }
+    }
+
+    internal func purgeExpiredTrashUnlocked(retentionDays: Int, now: Date) throws -> Int {
+        let key = try requireUnlocked()
+        let nowIso = NoteCodec.utcNowIso(from: now)
+        let nowEpoch = Int64(now.timeIntervalSince1970)
+        let ttlSec = Int64(max(1, retentionDays)) * 86_400
+
+        let trashedEntries = index.values.filter { $0.trashed }
+        guard !trashedEntries.isEmpty else { return 0 }
+
+        var purgedCount = 0
+        var indexDirty = false
+
+        for summary in trashedEntries {
+            let nid = summary.id
+            var candidateIso = summary.trashedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if candidateIso.isEmpty,
+               let f = try? noteFile(nid),
+               let diskNote = try? readEncryptedNote(f, noteId: nid, key: key),
+               let diskTa = diskNote.trashedAt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !diskTa.isEmpty {
+                candidateIso = diskTa
+                index[nid]?.trashedAt = diskTa
+                indexDirty = true
+            }
+
+            // Legacy soft-deleted notes without `trashedAt`: stamp `nowIso` on first scan rather than deleting immediately
+            if candidateIso.isEmpty || NoteCodec.parseIsoEpoch(candidateIso) == nil {
+                if let f = try? noteFile(nid), var diskNote = try? readEncryptedNote(f, noteId: nid, key: key) {
+                    diskNote.trashed = true
+                    diskNote.trashedAt = nowIso
+                    try? writeEncryptedNote(diskNote, key: key)
+                }
+                index[nid]?.trashedAt = nowIso
+                indexDirty = true
+                continue
+            }
+
+            guard nowEpoch >= 1_700_000_000,
+                  let trashedEpoch = NoteCodec.parseIsoEpoch(candidateIso),
+                  nowEpoch > trashedEpoch else {
+                continue
+            }
+
+            if (nowEpoch - trashedEpoch) >= ttlSec {
+                if let f = try? noteFile(nid) { try? FileManager.default.removeItem(at: f) }
+                if let hd = try? noteHistoryDir(nid) { try? FileManager.default.removeItem(at: hd) }
+                lastSnapshotMeta.removeValue(forKey: nid)
+                index.removeValue(forKey: nid)
+                purgedCount += 1
+            }
+        }
+
+        if indexDirty || purgedCount > 0 {
+            try persistIndex()
+        }
+        if purgedCount > 0 {
+            _ = try? pruneOrphanAssets()
+        }
+        return purgedCount
     }
 
     @discardableResult
