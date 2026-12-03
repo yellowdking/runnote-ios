@@ -104,6 +104,7 @@ const mountEl = document.getElementById('canvas-stage-mount');
 let currentNote = null;
 let currentType = 'sketch';
 let currentTheme = 'light';
+let currentReadOnly = false;
 let editorInstance = null;
 let dirtyFlag = false;
 let changeDebounceTimer = null;
@@ -162,10 +163,16 @@ function emitChangeDebounced() {
     return Boolean(
       el.closest(
         'button, input, textarea, select, label, a, [contenteditable="true"], ' +
-          '.rn-sketch-toolbar, .rn-sketch-popover, .rn-mm-toolbar, .rn-mm-popover, ' +
-          '.rn-topo-toolbar, .rn-topo-dock, .rn-topo-vp-pill, .rn-topo-modal, .rn-topo-scan-popover'
+          '.rn-sketch-toolbar, .rn-sketch-popover, .rn-sketch-viewport-pill, ' +
+          '.rn-mm-toolbar, .rn-mm-popover, .rn-mm-viewport-pill, ' +
+          '.rn-topo-toolbar, .rn-topo-dock, .rn-topo-viewport-pill, .rn-topo-modal, .rn-topo-inspector, .rn-topo-scan-popover'
       )
     );
+  }
+
+  function isReadOnlyViewportControl(el) {
+    if (!el || !(el instanceof Element)) return false;
+    return Boolean(el.closest('.rn-sketch-viewport-pill, .rn-mm-viewport-pill, .rn-topo-viewport-pill'));
   }
 
   function findZoomStageTarget() {
@@ -334,6 +341,25 @@ function emitChangeDebounced() {
     'pointerdown',
     (e) => {
       if (isReplaying) return;
+      if (currentReadOnly) {
+        if (isReadOnlyViewportControl(e.target)) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        activePointers.set(e.pointerId, {
+          x: e.clientX,
+          y: e.clientY,
+          startX: e.clientX,
+          startY: e.clientY,
+          downTs: performance.now(),
+          type: e.pointerType || 'touch',
+        });
+        gestureMode = 'multitouch';
+        const m = computeMultiMetrics();
+        lastCentroid = m ? { x: m.cx, y: m.cy } : null;
+        lastSpan = m && m.count >= 2 ? m.span : 0;
+        topoZoomAccum = 1;
+        return;
+      }
       // Apple Pencil ('pen') or mouse passes straight through with 0ms latency!
       if (e.pointerType === 'pen' || e.pointerType === 'mouse') return;
       if (isInteractiveUiControl(e.target)) return;
@@ -435,7 +461,7 @@ function emitChangeDebounced() {
         lastCentroid = null;
         lastSpan = 0;
         topoZoomAccum = 1;
-        emitChangeDebounced();
+        if (!currentReadOnly) emitChangeDebounced();
       } else {
         // Re-anchor centroid to remaining finger(s) so 2->1 finger lift never jumps!
         const m = computeMultiMetrics();
@@ -484,12 +510,36 @@ function emitChangeDebounced() {
 
   window.addEventListener('pointerup', handlePointerEnd, { capture: true, passive: false });
   window.addEventListener('pointercancel', handlePointerEnd, { capture: true, passive: false });
+
+  for (const evtName of ['dblclick', 'keydown', 'keyup', 'paste', 'cut', 'drop', 'contextmenu']) {
+    window.addEventListener(
+      evtName,
+      (e) => {
+        if (!currentReadOnly) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      },
+      { capture: true }
+    );
+  }
+
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (!currentReadOnly || isReadOnlyViewportControl(e.target)) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    },
+    { capture: true }
+  );
 })();
 
 /* ---------- 6. Global Entry Points Called by Swift `WebCanvasView` ---------- */
-window.__runnoteMountNote = async function mountNote(notePayload, theme = 'light') {
+window.__runnoteMountNote = async function mountNote(notePayload, theme = 'light', opts = {}) {
   currentTheme = theme === 'dark' ? 'dark' : 'light';
+  currentReadOnly = Boolean(opts && opts.readOnly);
   document.documentElement.setAttribute('data-theme', currentTheme);
+  document.documentElement.setAttribute('data-readonly', currentReadOnly ? 'true' : 'false');
 
   if (changeDebounceTimer) {
     clearTimeout(changeDebounceTimer);
@@ -512,7 +562,9 @@ window.__runnoteMountNote = async function mountNote(notePayload, theme = 'light
     api: bridgeApi,
     icons,
     theme: currentTheme,
+    readOnly: currentReadOnly,
     onChange(nextContent) {
+      if (currentReadOnly) return;
       currentNote.content = nextContent;
       emitChangeDebounced();
     },
@@ -534,6 +586,14 @@ window.__runnoteSetTheme = function setTheme(theme) {
   document.documentElement.setAttribute('data-theme', currentTheme);
   editorInstance?.setTheme?.(currentTheme);
   return true;
+};
+
+window.__runnoteFitView = function fitView() {
+  const fitBtn = mountEl.querySelector(
+    '.rn-topo-vp-btn[data-vp="fit"], .rn-sketch-viewport-pill button[title*="适配"], .rn-mm-viewport-pill button[title*="适配"]'
+  );
+  fitBtn?.click?.();
+  return Boolean(fitBtn);
 };
 
 window.__runnoteFlushNow = function flushNow() {
