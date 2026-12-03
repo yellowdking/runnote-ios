@@ -7,24 +7,20 @@ private final class SasModalCoordinator: ObservableObject {
     @Published var responderCodeToDisplay: String?
     @Published var showInitiatorSasInput: Bool = false
     @Published var initiatorCodeDraft: String = ""
+    @Published var initiatorAttempt: Int = 0
 
-    private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var inputContinuation: CheckedContinuation<String, Error>?
 
-    func requestResponderConfirm(sas: String) async -> Bool {
+    func showResponderCode(_ sas: String) {
         responderCodeToDisplay = sas
-        return await withCheckedContinuation { cont in
-            confirmContinuation = cont
-        }
     }
 
-    func resolveResponder(accepted: Bool) {
+    func clearResponderCode() {
         responderCodeToDisplay = nil
-        confirmContinuation?.resume(returning: accepted)
-        confirmContinuation = nil
     }
 
     func requestInitiatorInput() async throws -> String {
+        initiatorAttempt += 1
         initiatorCodeDraft = ""
         showInitiatorSasInput = true
         return try await withCheckedThrowingContinuation { cont in
@@ -33,19 +29,36 @@ private final class SasModalCoordinator: ObservableObject {
     }
 
     func resolveInitiatorInput(code: String?) {
-        showInitiatorSasInput = false
-        if let code, !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            inputContinuation?.resume(returning: code.trimmingCharacters(in: .whitespacesAndNewlines))
-        } else {
-            inputContinuation?.resume(throwing: CancellationError())
+        let trimmed = (code ?? "").filter(\.isNumber)
+        if trimmed.count == 6 {
+            showInitiatorSasInput = false
+            let cont = inputContinuation
+            inputContinuation = nil
+            cont?.resume(returning: trimmed)
+        } else if code == nil {
+            showInitiatorSasInput = false
+            initiatorAttempt = 0
+            let cont = inputContinuation
+            inputContinuation = nil
+            cont?.resume(throwing: CancellationError())
         }
-        inputContinuation = nil
     }
 
-    func cancelAll() {
-        resolveResponder(accepted: false)
-        resolveInitiatorInput(code: nil)
+    func resetSession() {
+        responderCodeToDisplay = nil
+        showInitiatorSasInput = false
+        initiatorCodeDraft = ""
+        initiatorAttempt = 0
+        if let cont = inputContinuation {
+            inputContinuation = nil
+            cont.resume(throwing: CancellationError())
+        }
     }
+}
+
+private struct LiveIncomingPreview: Equatable {
+    let title: String
+    let noteType: String
 }
 
 public struct SyncCenterSheet: View {
@@ -62,12 +75,14 @@ public struct SyncCenterSheet: View {
     @State private var pingStatusText: String = "官方默认中继"
     @State private var pingOk: Bool?
 
-    @State private var activeTab: String = "inbox"
+    @State private var activeTab: String = "recv"
     @State private var devices: [SyncBridge.PairedDevice] = []
     @State private var inboxItems: [SyncBridge.InboxItem] = []
 
     @State private var activeOffer: SyncBridge.PairOfferInfo?
     @State private var offerIsOneshot: Bool = false
+    @State private var incomingLivePreview: LiveIncomingPreview?
+    @State private var lastReceivedNote: NoteSummary?
     @State private var smartInputText: String = ""
     @State private var statusHint: String = ""
     @State private var busy: Bool = false
@@ -95,8 +110,18 @@ public struct SyncCenterSheet: View {
                         selectedKey: activeTab
                     ) { activeTab = $0 }
 
-                    if let offer = activeOffer {
+                    if let sas = sasCoordinator.responderCodeToDisplay {
+                        responderSasCard(sas)
+                    } else if sasCoordinator.showInitiatorSasInput {
+                        initiatorSasInputCard
+                    } else if let offer = activeOffer {
                         activeOfferCard(offer)
+                    }
+
+                    if let live = incomingLivePreview {
+                        liveReceivingCard(live)
+                    } else if let received = lastReceivedNote, activeTab == "recv" {
+                        completedReceiveCard(received)
                     }
 
                     switch activeTab {
@@ -118,19 +143,17 @@ public struct SyncCenterSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
-                        sasCoordinator.cancelAll()
-                        viewModel.syncBridge.cancelActiveRoom()
+                        cancelCurrentSession()
                         dismiss()
                     }
                 }
             }
             .onAppear {
-                activeTab = initialNote != nil ? "send" : "inbox"
+                activeTab = initialNote != nil ? "send" : "recv"
                 Task { await refreshAllAndPing() }
             }
             .onDisappear {
-                sasCoordinator.cancelAll()
-                viewModel.syncBridge.cancelActiveRoom()
+                cancelCurrentSession()
                 Task { await viewModel.refreshInboxSilently() }
             }
             .sheet(isPresented: $showScanner) {
@@ -140,34 +163,6 @@ public struct SyncCenterSheet: View {
                 }
                 .environment(\.runPalette, palette)
             }
-            .alert(
-                "配对验证码",
-                isPresented: Binding(
-                    get: { sasCoordinator.responderCodeToDisplay != nil },
-                    set: { if !$0 { sasCoordinator.resolveResponder(accepted: false) } }
-                )
-            ) {
-                Button("对方已输入，完成") {
-                    sasCoordinator.resolveResponder(accepted: true)
-                }
-                Button("取消", role: .cancel) {
-                    sasCoordinator.resolveResponder(accepted: false)
-                }
-            } message: {
-                Text("请在对方设备输入验证码：\n\(sasCoordinator.responderCodeToDisplay ?? "")")
-            }
-            .alert("输入验证码", isPresented: $sasCoordinator.showInitiatorSasInput) {
-                TextField("6 位数字验证码", text: $sasCoordinator.initiatorCodeDraft)
-                    .keyboardType(.numberPad)
-                Button("确认") {
-                    sasCoordinator.resolveInitiatorInput(code: sasCoordinator.initiatorCodeDraft)
-                }
-                Button("取消", role: .cancel) {
-                    sasCoordinator.resolveInitiatorInput(code: nil)
-                }
-            } message: {
-                Text("请输入对方屏幕显示的 6 位验证码")
-            }
         }
     }
 
@@ -176,10 +171,25 @@ public struct SyncCenterSheet: View {
         if initialNote != nil {
             list.append(("send", "发送"))
         }
-        let inboxTitle = inboxItems.isEmpty ? "收件箱" : "收件箱 (\(inboxItems.count))"
-        list.append(("inbox", inboxTitle))
-        list.append(("pair", "设备与配对"))
+        let recvTitle = inboxItems.isEmpty ? "接收" : "接收 (\(inboxItems.count))"
+        list.append(("recv", recvTitle))
+        list.append(("pair", "设备"))
         return list
+    }
+
+    private func formatSasDisplay(_ raw: String) -> String {
+        let digits = raw.filter(\.isNumber)
+        guard digits.count == 6 else { return raw }
+        let idx = digits.index(digits.startIndex, offsetBy: 3)
+        return "\(digits[..<idx]) \(digits[idx...])"
+    }
+
+    private func cancelCurrentSession() {
+        sasCoordinator.resetSession()
+        viewModel.syncBridge.cancelActiveRoom()
+        activeOffer = nil
+        incomingLivePreview = nil
+        busy = false
     }
 
     // MARK: - Subviews
@@ -220,11 +230,36 @@ public struct SyncCenterSheet: View {
                 .foregroundStyle(palette.accent)
             }
 
-            if relayChoice == "custom" {
+            HStack(spacing: 8) {
                 TextField("本机名称", text: $deviceLabel)
                     .textFieldStyle(.plain)
                     .modifier(RunInputBoxModifier())
 
+                Button {
+                    let clean = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else {
+                        statusHint = "请输入本机名称"
+                        return
+                    }
+                    Task {
+                        let saved = await viewModel.syncBridge.setDeviceLabel(clean)
+                        deviceLabel = saved
+                        relayStatus = await viewModel.syncBridge.getRelayStatus()
+                        statusHint = "已保存"
+                    }
+                } label: {
+                    Text("保存")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.accent, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .disabled(busy)
+            }
+
+            if relayChoice == "custom" {
                 TextField("粘贴 synctool://relay?... 中继链接", text: $customUriInput)
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
@@ -277,6 +312,155 @@ public struct SyncCenterSheet: View {
     }
 
     @ViewBuilder
+    private func responderSasCard(_ sas: String) -> some View {
+        VStack(spacing: 12) {
+            Text(formatSasDisplay(sas))
+                .font(.system(size: 28, weight: .bold, design: .monospaced))
+                .foregroundStyle(palette.accent)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 10)
+                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
+
+            HStack {
+                Text("等待对方输入 6 位码")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                Button("取消") {
+                    cancelCurrentSession()
+                    statusHint = ""
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.danger)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                .strokeBorder(palette.accent.opacity(0.45), lineWidth: 1.2)
+        )
+    }
+
+    private var initiatorSasInputCard: some View {
+        let digitsOnly = sasCoordinator.initiatorCodeDraft.filter(\.isNumber)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("输入 6 位码")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer()
+                Button("取消") {
+                    cancelCurrentSession()
+                    statusHint = ""
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.danger)
+            }
+
+            if sasCoordinator.initiatorAttempt > 1 {
+                Text("核验码不匹配，请重试")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.danger)
+            }
+
+            HStack(spacing: 10) {
+                TextField("6 位数字", text: Binding(
+                    get: { sasCoordinator.initiatorCodeDraft },
+                    set: { next in
+                        sasCoordinator.initiatorCodeDraft = String(next.filter(\.isNumber).prefix(6))
+                    }
+                ))
+                .keyboardType(.numberPad)
+                .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                .multilineTextAlignment(.center)
+                .textFieldStyle(.plain)
+                .submitLabel(.done)
+                .onSubmit {
+                    if digitsOnly.count == 6 {
+                        sasCoordinator.resolveInitiatorInput(code: digitsOnly)
+                    }
+                }
+                .modifier(RunInputBoxModifier())
+
+                Button {
+                    sasCoordinator.resolveInitiatorInput(code: digitsOnly)
+                } label: {
+                    Text("确定")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .background(palette.accent, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .disabled(digitsOnly.count != 6)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                .strokeBorder(palette.accent.opacity(0.45), lineWidth: 1.2)
+        )
+    }
+
+    @ViewBuilder
+    private func liveReceivingCard(_ live: LiveIncomingPreview) -> some View {
+        HStack(spacing: 10) {
+            NoteTypeBadgeView(type: live.noteType)
+            Text("正在接收：\(live.title)")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(1)
+            Spacer()
+            ProgressView()
+                .scaleEffect(0.85)
+        }
+        .padding(14)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func completedReceiveCard(_ note: NoteSummary) -> some View {
+        HStack(spacing: 10) {
+            NoteTypeBadgeView(type: note.type)
+            Text(note.title.isEmpty ? "无标题" : note.title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(1)
+            Spacer()
+            Button {
+                let targetId = note.id
+                dismiss()
+                Task {
+                    await viewModel.openNote(id: targetId)
+                }
+            } label: {
+                Text("打开")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(palette.accent, in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(14)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                .strokeBorder(palette.accent.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
     private func sendNoteSection(_ note: NoteSummary) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if devices.isEmpty {
@@ -289,7 +473,7 @@ public struct SyncCenterSheet: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "qrcode.viewfinder")
-                            Text("扫码配对电脑或手机")
+                            Text("扫码配对")
                         }
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.onAccent)
@@ -397,7 +581,6 @@ public struct SyncCenterSheet: View {
 
     private var inboxAndReceiveSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Prominent Scan QR Button
             Button {
                 showScanner = true
             } label: {
@@ -421,7 +604,7 @@ public struct SyncCenterSheet: View {
                     .textInputAutocapitalization(.characters)
                     .modifier(RunInputBoxModifier())
 
-                Button("确认") {
+                Button("接收") {
                     submitSmartAccept(smartInputText)
                 }
                 .font(.system(size: 14, weight: .semibold))
@@ -429,11 +612,12 @@ public struct SyncCenterSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(palette.accent, in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(busy || smartInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             HStack {
-                Text("收件箱")
+                Text(inboxItems.count >= 2 ? "待接收 \(inboxItems.count) 篇" : "待接收")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
@@ -443,11 +627,12 @@ public struct SyncCenterSheet: View {
                 .font(.system(size: 13))
                 .foregroundStyle(palette.textSecondary)
 
-                if !inboxItems.isEmpty {
+                if inboxItems.count >= 2 {
                     Button("全部接收") {
                         Task {
                             busy = true
                             if let pulled = try? await viewModel.syncBridge.pullAllInbox() {
+                                lastReceivedNote = pulled.first?.summary
                                 statusHint = "已接收 \(pulled.count) 篇笔记"
                                 viewModel.refreshNotes()
                                 await refreshAll()
@@ -468,7 +653,9 @@ public struct SyncCenterSheet: View {
                     .padding(.vertical, 8)
             } else {
                 ForEach(inboxItems) { item in
-                    HStack {
+                    HStack(spacing: 10) {
+                        NoteTypeBadgeView(type: item.noteType)
+
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.title.isEmpty ? "无标题" : item.title)
                                 .font(.system(size: 15, weight: .medium))
@@ -477,12 +664,16 @@ public struct SyncCenterSheet: View {
                             Text("来自 \(item.senderLabel)")
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.textMuted)
+                                .lineLimit(1)
                         }
+
                         Spacer()
+
                         Button {
                             Task {
                                 busy = true
                                 if let merged = try? await viewModel.syncBridge.pullInboxItem(itemId: item.itemId) {
+                                    lastReceivedNote = merged.summary
                                     statusHint = "已接收：\(merged.summary.title)"
                                     viewModel.refreshNotes()
                                     await refreshAll()
@@ -496,6 +687,7 @@ public struct SyncCenterSheet: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
                                 .background(palette.accent, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .disabled(busy)
                     }
@@ -517,7 +709,7 @@ public struct SyncCenterSheet: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "qrcode.viewfinder")
-                    Text("扫描对方二维码")
+                    Text("扫码配对")
                 }
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(palette.onAccent)
@@ -544,7 +736,7 @@ public struct SyncCenterSheet: View {
                 Button {
                     startPairOffer(mode: 2)
                 } label: {
-                    Text("生成配对码（连电脑）")
+                    Text("生成配对码")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.textPrimary)
                         .frame(maxWidth: .infinity)
@@ -562,7 +754,7 @@ public struct SyncCenterSheet: View {
                     .textInputAutocapitalization(.characters)
                     .modifier(RunInputBoxModifier())
 
-                Button("加入") {
+                Button("连接") {
                     submitSmartAccept(smartInputText)
                 }
                 .font(.system(size: 14, weight: .semibold))
@@ -570,6 +762,7 @@ public struct SyncCenterSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(palette.accent, in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(busy || smartInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
@@ -623,9 +816,8 @@ public struct SyncCenterSheet: View {
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
                 Button("取消") {
-                    viewModel.syncBridge.cancelActiveRoom()
-                    activeOffer = nil
-                    busy = false
+                    cancelCurrentSession()
+                    statusHint = ""
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(palette.danger)
@@ -641,7 +833,7 @@ public struct SyncCenterSheet: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "doc.on.doc")
-                        Text("复制完整链接")
+                        Text("复制链接")
                     }
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.accent)
@@ -688,6 +880,7 @@ public struct SyncCenterSheet: View {
         if let items = try? await viewModel.syncBridge.listInbox() {
             inboxItems = items
             viewModel.inboxCount = items.count
+            devices = await viewModel.syncBridge.listDevices(pruneBeforeListing: false)
         }
     }
 
@@ -706,8 +899,10 @@ public struct SyncCenterSheet: View {
     }
 
     private func startPairOffer(mode: Int) {
+        sasCoordinator.resetSession()
         busy = true
         offerIsOneshot = false
+        incomingLivePreview = nil
         statusHint = ""
         let coordinator = sasCoordinator
         Task {
@@ -722,15 +917,17 @@ public struct SyncCenterSheet: View {
                     onSasInputRequired: {
                         try await coordinator.requestInitiatorInput()
                     },
-                    onSasConfirmRequired: { sas in
-                        await coordinator.requestResponderConfirm(sas: sas)
+                    onSasDisplay: { sas in
+                        await MainActor.run { coordinator.showResponderCode(sas) }
                     }
                 )
                 activeOffer = nil
+                coordinator.resetSession()
                 statusHint = "已配对：\(dev.label)"
                 await refreshAll()
             } catch {
                 activeOffer = nil
+                coordinator.resetSession()
                 if !(error is CancellationError) {
                     statusHint = error.localizedDescription
                 }
@@ -740,8 +937,10 @@ public struct SyncCenterSheet: View {
     }
 
     private func startOneshotOffer(noteId: String, mode: Int) {
+        sasCoordinator.resetSession()
         busy = true
         offerIsOneshot = true
+        incomingLivePreview = nil
         statusHint = ""
         let coordinator = sasCoordinator
         Task {
@@ -758,9 +957,11 @@ public struct SyncCenterSheet: View {
                     }
                 )
                 activeOffer = nil
+                coordinator.resetSession()
                 statusHint = "已发送"
             } catch {
                 activeOffer = nil
+                coordinator.resetSession()
                 if !(error is CancellationError) {
                     statusHint = error.localizedDescription
                 }
@@ -772,7 +973,10 @@ public struct SyncCenterSheet: View {
     private func submitSmartAccept(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        sasCoordinator.resetSession()
         busy = true
+        incomingLivePreview = nil
+        lastReceivedNote = nil
         statusHint = "正在连接…"
         let coordinator = sasCoordinator
         Task {
@@ -780,27 +984,41 @@ public struct SyncCenterSheet: View {
                 let outcome = try await viewModel.syncBridge.acceptSmartInput(
                     rawInput: trimmed,
                     deviceLabel: deviceLabel,
-                    onSasConfirmRequired: { sas in
-                        await coordinator.requestResponderConfirm(sas: sas)
+                    onSasDisplay: { sas in
+                        await MainActor.run { coordinator.showResponderCode(sas) }
+                    },
+                    onManifestReady: { title, ntype in
+                        await MainActor.run {
+                            coordinator.clearResponderCode()
+                            incomingLivePreview = LiveIncomingPreview(title: title, noteType: ntype)
+                        }
                     },
                     onStatusHint: { hint in
                         await MainActor.run { statusHint = hint }
                     }
                 )
+                coordinator.resetSession()
+                incomingLivePreview = nil
                 smartInputText = ""
                 switch outcome {
                 case .paired(let dev, let pulled):
+                    if let first = pulled.first?.summary {
+                        lastReceivedNote = first
+                    }
                     if !pulled.isEmpty {
                         statusHint = "已配对 \(dev.label)，同步 \(pulled.count) 篇笔记"
                     } else {
                         statusHint = "已配对：\(dev.label)"
                     }
                 case .received(let merged):
+                    lastReceivedNote = merged.summary
                     statusHint = "已接收：\(merged.summary.title)"
                 }
                 viewModel.refreshNotes()
                 await refreshAll()
             } catch {
+                coordinator.resetSession()
+                incomingLivePreview = nil
                 if !(error is CancellationError) {
                     statusHint = error.localizedDescription
                 }
