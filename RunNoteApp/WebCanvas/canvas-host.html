@@ -55,6 +55,19 @@
       min-width: 0;
       min-height: 0;
     }
+    html[data-readonly="true"] .rn-sketch-toolbar,
+    html[data-readonly="true"] .rn-sketch-popover,
+    html[data-readonly="true"] .rn-mm-toolbar,
+    html[data-readonly="true"] .rn-mm-popover,
+    html[data-readonly="true"] .rn-topo-toolbar,
+    html[data-readonly="true"] .rn-topo-dock,
+    html[data-readonly="true"] .rn-topo-modal,
+    html[data-readonly="true"] .rn-topo-inspector,
+    html[data-readonly="true"] .rn-topo-scan-popover,
+    html[data-readonly="true"] button[title*="纸面"],
+    html[data-readonly="true"] button[title*="快捷键"] {
+      display: none !important;
+    }
   </style>
 </head>
 <body>
