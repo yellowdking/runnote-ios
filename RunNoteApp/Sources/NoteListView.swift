@@ -134,6 +134,9 @@ public struct NoteListView: View {
                             tint: palette.danger
                         ) {
                             viewModel.trashedOnly.toggle()
+                            if viewModel.trashedOnly {
+                                viewModel.purgeExpiredTrashIfNeeded(force: true)
+                            }
                             viewModel.refreshNotes()
                         }
                     }
@@ -141,17 +144,19 @@ public struct NoteListView: View {
                 }
                 .padding(.bottom, 8)
 
-                if viewModel.trashedOnly && !viewModel.notes.isEmpty {
+                if viewModel.trashedOnly {
                     HStack {
-                        Text("共 \(viewModel.notes.count) 篇已删除笔记")
+                        Text("30 天后自动清除")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.textMuted)
                         Spacer()
-                        Button("清空废纸篓") {
-                            showEmptyTrashConfirm = true
+                        if !viewModel.notes.isEmpty {
+                            Button("清空废纸篓") {
+                                showEmptyTrashConfirm = true
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.danger)
                         }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.danger)
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 6)
