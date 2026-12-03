@@ -102,7 +102,33 @@ public enum OcrClient {
         }
     }
 
+    internal final class CapabilitiesStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [String: (caps: Set<String>, expiresAtUptime: TimeInterval)] = [:]
+
+        func getValid(baseUrl: String) -> Set<String>? {
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = map[baseUrl], entry.expiresAtUptime > now else { return nil }
+            return entry.caps
+        }
+
+        func put(baseUrl: String, caps: Set<String>, ttl: TimeInterval = 300.0) {
+            lock.lock()
+            map[baseUrl] = (caps, ProcessInfo.processInfo.systemUptime + ttl)
+            lock.unlock()
+        }
+
+        func clear() {
+            lock.lock()
+            map.removeAll()
+            lock.unlock()
+        }
+    }
+
     private static let sessionStore = SessionStore()
+    internal static let capabilitiesStore = CapabilitiesStore()
 
     private actor AutoIndexSerialQueue {
         private var tail: Task<Void, Never>?
@@ -190,6 +216,7 @@ public enum OcrClient {
 
     public static func clearSessionCache() {
         sessionStore.clear()
+        capabilitiesStore.clear()
     }
 
     // MARK: - Endpoint Normalization
@@ -379,7 +406,7 @@ public enum OcrClient {
 
         let startNs = DispatchTime.now().uptimeNanoseconds
         do {
-            _ = try await executeOhpRequest(
+            let (respBytes, _) = try await executeOhpRequest(
                 endpoint: ep,
                 pathWithQuery: "/v1/models",
                 method: "GET",
@@ -388,11 +415,14 @@ public enum OcrClient {
                 timeout: 8.0,
                 forceHandshake: true
             )
+            let caps = extractCapabilitiesFromModelsJSON(String(decoding: respBytes, as: UTF8.self))
+            capabilitiesStore.put(baseUrl: ep.baseUrl, caps: caps)
             let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
             return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
         } catch let httpErr as OhpHttpError {
             if httpErr.statusCode == 404 {
                 if await probeLegacyHealth(endpoint: ep, timeout: 6.0) {
+                    capabilitiesStore.put(baseUrl: ep.baseUrl, caps: [])
                     let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
                     return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
                 }
@@ -517,7 +547,7 @@ public enum OcrClient {
 
     // MARK: - Internal Transport & Handshake
 
-    private struct OhpHttpError: Error {
+    internal struct OhpHttpError: Error {
         let statusCode: Int
         let body: Data
     }
@@ -622,7 +652,7 @@ public enum OcrClient {
         return cached
     }
 
-    private static func executeOhpRequest(
+    internal static func executeOhpRequest(
         endpoint: ParsedEndpoint,
         pathWithQuery: String,
         method: String,
@@ -711,7 +741,7 @@ public enum OcrClient {
         return (200..<300).contains(http.statusCode)
     }
 
-    private static func mapHttpError(_ code: Int) -> (error: String, code: String) {
+    internal static func mapHttpError(_ code: Int) -> (error: String, code: String) {
         switch code {
         case 401: return ("服务校验失败", "AUTH_FAILED")
         case 403: return ("访问被拒绝", "FORBIDDEN")
@@ -724,7 +754,7 @@ public enum OcrClient {
         }
     }
 
-    private static func mapNetworkError(_ error: Error) -> (error: String, code: String) {
+    internal static func mapNetworkError(_ error: Error) -> (error: String, code: String) {
         if let urlErr = error as? URLError, urlErr.code == .timedOut {
             return ("连接超时", "TIMEOUT")
         }
