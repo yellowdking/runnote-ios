@@ -281,6 +281,86 @@ extension VaultManager {
     }
 
     @discardableResult
+    internal func updatePeerDeviceLabel(peerId: String, label: String, platform: String = "") throws -> Int {
+        try synchronized {
+            let key = try requireUnlocked()
+            let cleanPeer = peerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanLabel = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+            let cleanPlat = platform.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanPeer.isEmpty && !cleanLabel.isEmpty else { return 0 }
+
+            var updatedCount = 0
+            for nid in Array(index.keys) {
+                guard let f = try? noteFile(nid),
+                      FileManager.default.fileExists(atPath: f.path),
+                      var note = try? readEncryptedNote(f, noteId: nid, key: key) else { continue }
+                var sm = NoteCodec.normalizeSyncMeta(note.syncMeta, note: note)
+                guard let matchedKey = sm.peers.keys.first(where: { $0.lowercased() == cleanPeer }),
+                      var pinfo = sm.peers[matchedKey] else { continue }
+                let platNeedsUpdate = !cleanPlat.isEmpty && pinfo.platform != cleanPlat
+                guard pinfo.label != cleanLabel || platNeedsUpdate else { continue }
+                pinfo.label = cleanLabel
+                if !cleanPlat.isEmpty { pinfo.platform = cleanPlat }
+                sm.peers[matchedKey] = pinfo
+                let prevOcr = String((index[nid]?.ocrText ?? sm.ocrText).prefix(4000))
+                sm.ocrText = prevOcr
+                note.syncMeta = sm
+                try writeEncryptedNote(note, key: key)
+                index[nid] = NoteCodec.makeNoteSummary(note: note, prevOcrText: prevOcr)
+                updatedCount += 1
+            }
+            if updatedCount > 0 {
+                try persistIndex()
+            }
+            return updatedCount
+        }
+    }
+
+    internal func clearAutoPushForPeer(peerId: String) throws {
+        try synchronized {
+            let key = try requireUnlocked()
+            let cleanPeer = peerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanPeer.isEmpty else { return }
+            var changed = false
+            for nid in Array(index.keys) {
+                guard let summary = index[nid],
+                      summary.syncedPeers.contains(where: { $0.deviceId.lowercased() == cleanPeer && $0.autoPush }),
+                      let f = try? noteFile(nid),
+                      var note = try? readEncryptedNote(f, noteId: nid, key: key) else { continue }
+                var sm = NoteCodec.normalizeSyncMeta(note.syncMeta, note: note)
+                for pKey in Array(sm.peers.keys) where pKey.lowercased() == cleanPeer {
+                    sm.peers[pKey]?.autoPush = false
+                }
+                let prevOcr = String((summary.ocrText.isEmpty ? sm.ocrText : summary.ocrText).prefix(4000))
+                sm.ocrText = prevOcr
+                note.syncMeta = sm
+                try writeEncryptedNote(note, key: key)
+                index[nid] = NoteCodec.makeNoteSummary(note: note, prevOcrText: prevOcr)
+                changed = true
+            }
+            if changed {
+                try persistIndex()
+            }
+        }
+    }
+
+    internal func maxPeerLastSyncedEpochByDevice() -> [String: Int64] {
+        synchronized {
+            var out: [String: Int64] = [:]
+            for summary in index.values {
+                for peer in summary.syncedPeers {
+                    let cleanId = peer.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !cleanId.isEmpty, let ts = NoteCodec.parseIsoEpoch(peer.lastSyncedAt), ts > 0 else { continue }
+                    if ts > (out[cleanId] ?? 0) {
+                        out[cleanId] = ts
+                    }
+                }
+            }
+            return out
+        }
+    }
+
+    @discardableResult
     internal func recordNoteSynced(
         noteId: String,
         peerId: String,
