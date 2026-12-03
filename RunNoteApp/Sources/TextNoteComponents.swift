@@ -28,7 +28,30 @@ func downsampledUIImage(from data: Data, maxPixelSize: Int) -> UIImage? {
     return UIImage(cgImage: cgImage)
 }
 
-// MARK: - Shared OCR Session Models & Result Sheet (`文本` | `表格`)
+// MARK: - GFM Pipe-Table Separator Detection & OCR Session Models
+
+func containsGfmTableSeparator(_ markdown: String) -> Bool {
+    guard markdown.contains("|"),
+          let cellRegex = try? NSRegularExpression(pattern: "^:?-{3,}:?$") else {
+        return false
+    }
+    for rawLine in markdown.components(separatedBy: "\n") {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("|") else { continue }
+        var body = trimmed
+        if body.hasPrefix("|") { body.removeFirst() }
+        if body.hasSuffix("|") { body.removeLast() }
+        let cells = body.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard !cells.isEmpty else { continue }
+        let allMatch = cells.allSatisfy { cell in
+            guard !cell.isEmpty else { return false }
+            let r = NSRange(cell.startIndex..<cell.endIndex, in: cell)
+            return cellRegex.firstMatch(in: cell, range: r) != nil
+        }
+        if allMatch { return true }
+    }
+    return false
+}
 
 struct OcrSourceItem: Sendable {
     let data: Data
@@ -47,12 +70,17 @@ struct OcrDraftPayload: Identifiable {
     let initialText: String
     let perItemInitialTexts: [String]
     let sources: [OcrSourceItem]
+    var multiZone: MultiZoneRecognizeResult? = nil
+    var enabledZoneKeys: [String] = []
+    var allowRectify: Bool = false
 }
 
 struct OcrResultEditorSheet: View {
     let draft: OcrDraftPayload
     let ocrConfig: OcrConfig
     var primaryActionTitle: String = "插入正文"
+    var onReplaceAsset: ((_ oldAssetId: String, _ newBytes: Data, _ mime: String) -> String?)? = nil
+    var onAutoIndexReplaced: ((_ text: String, _ assetIds: [String]) -> Void)? = nil
     let onCopy: (String) -> Void
     let onIndexOnly: (String) -> Void
     let onPrimaryAction: (String) -> Void
@@ -62,8 +90,14 @@ struct OcrResultEditorSheet: View {
 
     @State private var selectedFormat: String
     @State private var activeFormat: String
+    @State private var activeZone: String
     @State private var text: String
     @State private var cache: [String: String]
+    @State private var currentSources: [OcrSourceItem]
+    @State private var currentPerItemTexts: [String]
+    @State private var currentInitFormat: String
+    @State private var currentAssetIds: [String]
+    @State private var inlineRectifyReq: PerspectiveCropRequest?
     @State private var loadingFormat: Bool = false
     @State private var errorHint: String = ""
 
@@ -71,33 +105,78 @@ struct OcrResultEditorSheet: View {
         draft: OcrDraftPayload,
         ocrConfig: OcrConfig,
         primaryActionTitle: String = "插入正文",
+        onReplaceAsset: ((_ oldAssetId: String, _ newBytes: Data, _ mime: String) -> String?)? = nil,
+        onAutoIndexReplaced: ((_ text: String, _ assetIds: [String]) -> Void)? = nil,
         onCopy: @escaping (String) -> Void,
         onIndexOnly: @escaping (String) -> Void,
         onPrimaryAction: @escaping (String) -> Void
     ) {
         let initFmt = draft.initialFormat == "markdown" ? "markdown" : "text"
-        var initialCache: [String: String] = [initFmt: draft.initialText]
-        // Long screenshots keep sliced `text` output cleanly without unsliced markdown crush
-        if !draft.sources.isEmpty && draft.sources.allSatisfy({ !$0.isPdf && $0.isLongScreenshot }) {
-            initialCache["text"] = draft.initialText
-            initialCache["markdown"] = draft.initialText
+        let initZone: String
+        var initialCache: [String: String] = [:]
+
+        if let mz = draft.multiZone {
+            initZone = draft.enabledZoneKeys.count >= 2 ? "merged" : (draft.enabledZoneKeys.first ?? "main")
+            let pairs: [(String, ZoneTextPair)] = [
+                ("merged", mz.merged),
+                ("main", mz.main),
+                ("header", mz.header),
+                ("footer", mz.footer),
+            ]
+            for (zKey, pair) in pairs {
+                let cleanTxt = pair.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanMd = pair.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                initialCache["\(zKey):text"] = cleanTxt
+                initialCache["\(zKey):markdown"] = cleanMd.isEmpty ? cleanTxt : cleanMd
+            }
+        } else {
+            initZone = "single"
+            initialCache["single:\(initFmt)"] = draft.initialText
+            if !draft.sources.isEmpty && draft.sources.allSatisfy({ !$0.isPdf && $0.isLongScreenshot }) {
+                initialCache["single:text"] = draft.initialText
+                initialCache["single:markdown"] = draft.initialText
+            }
         }
+
+        let startKey = "\(initZone):\(initFmt)"
+        let resolvedInitialText = initialCache[startKey] ?? draft.initialText
+
         self.draft = draft
         self.ocrConfig = ocrConfig
         self.primaryActionTitle = primaryActionTitle
+        self.onReplaceAsset = onReplaceAsset
+        self.onAutoIndexReplaced = onAutoIndexReplaced
         self.onCopy = onCopy
         self.onIndexOnly = onIndexOnly
         self.onPrimaryAction = onPrimaryAction
         self._selectedFormat = State(initialValue: initFmt)
         self._activeFormat = State(initialValue: initFmt)
-        self._text = State(initialValue: draft.initialText)
+        self._activeZone = State(initialValue: initZone)
+        self._text = State(initialValue: resolvedInitialText)
         self._cache = State(initialValue: initialCache)
+        self._currentSources = State(initialValue: draft.sources)
+        self._currentPerItemTexts = State(initialValue: draft.perItemInitialTexts)
+        self._currentInitFormat = State(initialValue: initFmt)
+        self._currentAssetIds = State(initialValue: draft.assetIds)
+    }
+
+    private var availableZoneTabs: [(String, String)] {
+        guard draft.multiZone != nil, draft.enabledZoneKeys.count >= 2 else { return [] }
+        var tabs: [(String, String)] = [("merged", "合并")]
+        if draft.enabledZoneKeys.contains("main") { tabs.append(("main", "正文")) }
+        if draft.enabledZoneKeys.contains("header") { tabs.append(("header", "页眉")) }
+        if draft.enabledZoneKeys.contains("footer") { tabs.append(("footer", "页脚")) }
+        return tabs
+    }
+
+    private var canRectifySingleImage: Bool {
+        draft.allowRectify && draft.multiZone == nil && currentSources.count == 1 && !currentSources[0].isPdf
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                HStack(spacing: 10) {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Picker("", selection: $selectedFormat) {
                         Text("文本").tag("text")
                         Text("表格").tag("markdown")
@@ -108,9 +187,51 @@ struct OcrResultEditorSheet: View {
                         switchFormat(to: nextFmt)
                     }
 
+                    if canRectifySingleImage {
+                        Button {
+                            openInlineRectifier()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "crop")
+                                Text("区域矫正")
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .disabled(loadingFormat)
+                    }
+
                     if loadingFormat {
                         ProgressView()
                             .scaleEffect(0.85)
+                    }
+                }
+
+                if !availableZoneTabs.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(availableZoneTabs, id: \.0) { zKey, zLabel in
+                                let selected = (activeZone == zKey)
+                                Button {
+                                    switchZone(to: zKey)
+                                } label: {
+                                    Text(zLabel)
+                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? palette.onAccent : palette.textSecondary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(selected ? palette.accent : palette.bgSurface, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(selected ? Color.clear : palette.border, lineWidth: 1)
+                                        )
+                                }
+                                .disabled(loadingFormat)
+                            }
+                        }
                     }
                 }
 
@@ -184,22 +305,36 @@ struct OcrResultEditorSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
+            .fullScreenCover(item: $inlineRectifyReq) { req in
+                PerspectiveCropSheet(request: req) { rectifiedJpeg, shouldReplace in
+                    handleRectifiedResult(rectifiedJpeg: rectifiedJpeg, shouldReplace: shouldReplace)
+                }
+            }
         }
+    }
+
+    private func switchZone(to nextZone: String) {
+        guard nextZone != activeZone, !loadingFormat else { return }
+        cache["\(activeZone):\(activeFormat)"] = text
+        activeZone = nextZone
+        errorHint = ""
+        text = cache["\(nextZone):\(activeFormat)"] ?? ""
     }
 
     private func switchFormat(to nextFmt: String) {
         guard nextFmt != activeFormat else { return }
         let prevFmt = activeFormat
-        cache[prevFmt] = text
+        cache["\(activeZone):\(prevFmt)"] = text
         errorHint = ""
 
-        if let hit = cache[nextFmt] {
+        let targetKey = "\(activeZone):\(nextFmt)"
+        if let hit = cache[targetKey] {
             activeFormat = nextFmt
             text = hit
             return
         }
 
-        guard !draft.sources.isEmpty else {
+        guard !currentSources.isEmpty else {
             selectedFormat = prevFmt
             return
         }
@@ -207,9 +342,10 @@ struct OcrResultEditorSheet: View {
         activeFormat = nextFmt
         loadingFormat = true
         let cfg = ocrConfig
-        let srcs = draft.sources
-        let initFmt = draft.initialFormat == "markdown" ? "markdown" : "text"
-        let initPerItem = draft.perItemInitialTexts
+        let srcs = currentSources
+        let initFmt = currentInitFormat
+        let initPerItem = currentPerItemTexts
+        let zoneSnapshot = activeZone
 
         Task {
             var collected: [String] = []
@@ -238,14 +374,76 @@ struct OcrResultEditorSheet: View {
                 loadingFormat = false
                 if !collected.isEmpty {
                     let joined = collected.joined(separator: "\n\n")
-                    cache[nextFmt] = joined
-                    if activeFormat == nextFmt {
+                    cache["\(zoneSnapshot):\(nextFmt)"] = joined
+                    if activeZone == zoneSnapshot && activeFormat == nextFmt {
                         text = joined
                     }
                 } else {
                     errorHint = lastErr.isEmpty ? "未识别到文字" : lastErr
                     activeFormat = prevFmt
                     selectedFormat = prevFmt
+                }
+            }
+        }
+    }
+
+    private func openInlineRectifier() {
+        guard let src = currentSources.first else { return }
+        let mode: PerspectiveCropRequest.SourceMode = (currentAssetIds.count == 1)
+            ? .existingAsset(assetId: currentAssetIds[0])
+            : .externalOnly
+        inlineRectifyReq = PerspectiveCropRequest(
+            imageData: src.data,
+            mime: src.mime,
+            mode: mode
+        )
+    }
+
+    private func handleRectifiedResult(rectifiedJpeg: Data, shouldReplace: Bool) {
+        var didReplace = false
+        if shouldReplace,
+           currentAssetIds.count == 1,
+           let newId = onReplaceAsset?(currentAssetIds[0], rectifiedJpeg, "image/jpeg") {
+            currentAssetIds = [newId]
+            didReplace = true
+        }
+
+        let newSrc = OcrSourceItem(
+            data: rectifiedJpeg,
+            mime: "image/jpeg",
+            isLongScreenshot: OcrClient.isLongScreenshot(rectifiedJpeg)
+        )
+        currentSources = [newSrc]
+        cache.removeAll()
+        errorHint = ""
+        loadingFormat = true
+
+        let fmt = activeFormat
+        let cfg = ocrConfig
+        Task {
+            let res = await OcrClient.recognize(
+                imageBytes: rectifiedJpeg,
+                mime: "image/jpeg",
+                config: cfg,
+                format: newSrc.isLongScreenshot ? "text" : fmt
+            )
+            let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            await MainActor.run {
+                loadingFormat = false
+                if res.ok && !clean.isEmpty {
+                    currentInitFormat = fmt
+                    currentPerItemTexts = [clean]
+                    cache["single:\(fmt)"] = clean
+                    if newSrc.isLongScreenshot {
+                        cache["single:text"] = clean
+                        cache["single:markdown"] = clean
+                    }
+                    text = clean
+                    if didReplace {
+                        onAutoIndexReplaced?(clean, currentAssetIds)
+                    }
+                } else {
+                    errorHint = res.error.isEmpty ? "未识别到文字" : res.error
                 }
             }
         }
@@ -261,6 +459,7 @@ struct TextEmbedThumbCard: View {
     var badgeLabel: String = "识图"
     let onTapPreview: () -> Void
     let onTapOcr: () -> Void
+    var onTapRectify: (() -> Void)? = nil
     let onTapDelete: (() -> Void)?
 
     @Environment(\.runPalette) private var palette
@@ -318,6 +517,25 @@ struct TextEmbedThumbCard: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onTapPreview)
+        .contextMenu {
+            Button(action: onTapPreview) {
+                Label("预览", systemImage: "eye")
+            }
+            Button(action: onTapOcr) {
+                Label("识图", systemImage: "text.viewfinder")
+            }
+            if let onTapRectify {
+                Button(action: onTapRectify) {
+                    Label("区域矫正", systemImage: "crop")
+                }
+            }
+            if let onTapDelete {
+                Divider()
+                Button(role: .destructive, action: onTapDelete) {
+                    Label("移除", systemImage: "trash")
+                }
+            }
+        }
         .task(id: assetId) {
             let v = vault
             let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
@@ -368,6 +586,7 @@ struct InlineVaultImageView: View {
 struct FullscreenAssetImageViewer: View {
     let assetId: String
     let vault: VaultManager
+    var onRequestRectify: (() -> Void)? = nil
     let onToast: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -430,7 +649,7 @@ struct FullscreenAssetImageViewer: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 Button {
                     dismiss()
                 } label: {
@@ -442,6 +661,22 @@ struct FullscreenAssetImageViewer: View {
                 }
                 Spacer()
                 if let uiImage {
+                    if let onRequestRectify {
+                        Button {
+                            dismiss()
+                            onRequestRectify()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "crop")
+                                Text("区域矫正")
+                            }
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(.white.opacity(0.18), in: Capsule())
+                        }
+                    }
                     Button {
                         UIImageWriteToSavedPhotosAlbum(uiImage, nil, nil, nil)
                         onToast("已保存到相册")
@@ -539,8 +774,6 @@ struct TextMarkdownPreviewPane: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-
-    // MARK: - Contiguous GFM Pipe-Table Block Parser
 
     private func parsePreviewBlocks(_ source: String) -> [PreviewBlock] {
         let lines = source.components(separatedBy: "\n")
@@ -693,8 +926,6 @@ struct TextMarkdownPreviewPane: View {
         return set
     }
 
-    // MARK: - Single-Line Markdown Renderer
-
     @ViewBuilder
     private func renderLine(_ rawLine: String, index: Int) -> some View {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -842,7 +1073,6 @@ private struct PreviewPipeTableView: View {
         }
         .background(rowBg)
         .overlay(alignment: .topLeading) {
-            // Full-height vertical column borders matching tallest wrapped cell in row
             HStack(spacing: 0) {
                 ForEach(0..<max(0, colWidths.count - 1), id: \.self) { cIdx in
                     Color.clear.frame(width: colWidths[cIdx] - 1)
