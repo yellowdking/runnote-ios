@@ -30,6 +30,37 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
     var seenMsgs: [String: SeenMsgEntry] = [:]
     var sealedManifestCache: [String: String] = [:]
     var sealedCheckpoints: [String: String] = [:]
+    var deviceLastTransferAt: [String: Int64] = [:]
+    var deviceLabelUpdatedAt: [String: Int64] = [:]
+    var transferActivityMigrated: Bool = false
+
+    init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case version, relayMode, customRelayUri, masterSeedB64u, localLabel
+        case replayWatermarkTs, pendingTokenDeletes, relays, devices, seenMsgs
+        case sealedManifestCache, sealedCheckpoints
+        case deviceLastTransferAt, deviceLabelUpdatedAt, transferActivityMigrated
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 1
+        self.relayMode = (try? c.decodeIfPresent(String.self, forKey: .relayMode)) ?? "builtin"
+        self.customRelayUri = (try? c.decodeIfPresent(String.self, forKey: .customRelayUri)) ?? ""
+        self.masterSeedB64u = try? c.decodeIfPresent(String.self, forKey: .masterSeedB64u)
+        self.localLabel = try? c.decodeIfPresent(String.self, forKey: .localLabel)
+        self.replayWatermarkTs = (try? c.decodeIfPresent(Int64.self, forKey: .replayWatermarkTs)) ?? 0
+        self.pendingTokenDeletes = (try? c.decodeIfPresent([String].self, forKey: .pendingTokenDeletes)) ?? []
+        self.relays = (try? c.decodeIfPresent([String: RelayProfile].self, forKey: .relays)) ?? [:]
+        self.devices = (try? c.decodeIfPresent([String: DeviceCard].self, forKey: .devices)) ?? [:]
+        self.seenMsgs = (try? c.decodeIfPresent([String: SeenMsgEntry].self, forKey: .seenMsgs)) ?? [:]
+        self.sealedManifestCache = (try? c.decodeIfPresent([String: String].self, forKey: .sealedManifestCache)) ?? [:]
+        self.sealedCheckpoints = (try? c.decodeIfPresent([String: String].self, forKey: .sealedCheckpoints)) ?? [:]
+        self.deviceLastTransferAt = (try? c.decodeIfPresent([String: Int64].self, forKey: .deviceLastTransferAt)) ?? [:]
+        self.deviceLabelUpdatedAt = (try? c.decodeIfPresent([String: Int64].self, forKey: .deviceLabelUpdatedAt)) ?? [:]
+        self.transferActivityMigrated = (try? c.decodeIfPresent(Bool.self, forKey: .transferActivityMigrated)) ?? false
+    }
 }
 
 internal actor VaultSyncKeyStore: SyncKeyStore {
@@ -293,13 +324,119 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
         let k = TransferCheckpoint.buildKey(direction: direction, msgId: msgId, partId: partId)
         if state.sealedCheckpoints.removeValue(forKey: k) != nil { try persist() }
     }
+
+    func recordDeviceTransfer(deviceId: String, at unixSec: Int64) throws {
+        try ensureLoaded()
+        let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, unixSec > 0 else { return }
+        let prev = state.deviceLastTransferAt[key] ?? 0
+        if unixSec > prev {
+            state.deviceLastTransferAt[key] = unixSec
+            try persist()
+        }
+    }
+
+    func updatePeerLabelIfNewer(deviceId: String, newLabel: String, platform: String?, msgTs: Int64) throws -> Bool {
+        try ensureLoaded()
+        let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanLabel = String(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        let cleanPlat = (platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !cleanLabel.isEmpty, var card = state.devices[key], !card.revoked else {
+            return false
+        }
+        let prevTs = state.deviceLabelUpdatedAt[key] ?? 0
+        if msgTs > 0 && prevTs > 0 && msgTs < prevTs {
+            return false
+        }
+        let nextTs = max(prevTs, max(msgTs, 1))
+        let labelChanged = card.label != cleanLabel
+        let platChanged = !cleanPlat.isEmpty && card.platform != cleanPlat
+        if labelChanged || platChanged || nextTs != prevTs {
+            card.label = cleanLabel
+            if !cleanPlat.isEmpty { card.platform = cleanPlat }
+            state.devices[key] = card
+            state.deviceLabelUpdatedAt[key] = nextTs
+            try persist()
+        }
+        return labelChanged || platChanged
+    }
+
+    func ensureTransferActivityMigrated(fallbackSyncEpochs: [String: Int64], nowSec: Int64) throws {
+        try ensureLoaded()
+        guard !state.transferActivityMigrated else { return }
+        let safeNow = max(nowSec, 1)
+        for (id, card) in state.devices where !card.revoked {
+            let key = id.lowercased()
+            if (state.deviceLastTransferAt[key] ?? 0) <= 0 {
+                let fallback = fallbackSyncEpochs[key] ?? 0
+                state.deviceLastTransferAt[key] = max(card.pairedAt, max(fallback, safeNow))
+            }
+        }
+        state.transferActivityMigrated = true
+        try persist()
+    }
+
+    func getInactiveDeviceCandidates(nowSec: Int64, maxIdleSec: Int64) throws -> [String] {
+        try ensureLoaded()
+        guard nowSec >= 1_700_000_000, maxIdleSec > 0 else { return [] }
+        var dirty = false
+        var expired: [String] = []
+        for (id, card) in state.devices where !card.revoked {
+            let key = id.lowercased()
+            let anchorTs = max(state.deviceLastTransferAt[key] ?? 0, card.pairedAt)
+            if anchorTs <= 0 {
+                state.deviceLastTransferAt[key] = nowSec
+                dirty = true
+                continue
+            }
+            guard nowSec > anchorTs else { continue }
+            if (nowSec - anchorTs) >= maxIdleSec {
+                expired.append(key)
+            }
+        }
+        if dirty {
+            try persist()
+        }
+        return expired.sorted()
+    }
+
+    func clearDeviceActivityMeta(_ deviceId: String) throws {
+        try ensureLoaded()
+        let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let r1 = state.deviceLastTransferAt.removeValue(forKey: key) != nil
+        let r2 = state.deviceLabelUpdatedAt.removeValue(forKey: key) != nil
+        if r1 || r2 {
+            try persist()
+        }
+    }
 }
 
-// MARK: - `runnote.note.v2` Parcel Codec
+// MARK: - `runnote.note.v2` & `runnote.profile.v1` Parcel Codec
 
 internal enum NoteParcelCodec {
     static let appId = "com.yellowdking.runnote"
     static let schema = "runnote.note.v2"
+    static let profileSchema = "runnote.profile.v1"
+
+    static func isProfileControlSchema(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return low == profileSchema || low == "runnote.device.v1" || low == "runnote.peer_meta.v1"
+    }
+
+    static func encodeDeviceRenameParcel(deviceId: String, label: String, platform: String = "ios", updatedAt: Int64) -> ParcelInput {
+        ParcelInput(
+            appId: appId,
+            schema: profileSchema,
+            inlinePayload: [
+                "op": .string("device_rename"),
+                "deviceId": .string(deviceId),
+                "label": .string(String(label.prefix(64))),
+                "platform": .string(platform),
+                "updatedAt": .int(updatedAt),
+            ],
+            blobs: []
+        )
+    }
 
     private static let assetIdRegex = try! NSRegularExpression(pattern: #"^[a-f0-9]{64}$"#, options: [.caseInsensitive])
     private static let htmlAssetRegex = try! NSRegularExpression(pattern: #"data-asset-id=["']([a-f0-9]{64})["']"#, options: [.caseInsensitive])
@@ -464,6 +601,9 @@ internal enum NoteParcelCodec {
     }
 
     static func importReceivedParcel(_ received: ReceivedParcel, into vault: VaultManager) throws -> IncomingMergeResult? {
+        if isProfileControlSchema(received.manifest.schema) {
+            return nil
+        }
         var inlineMeta = NoteParcelInlineMeta()
         if let inlineObj = received.manifest.inlinePayload,
            let rawInline = try? JSONEncoder().encode(inlineObj),
