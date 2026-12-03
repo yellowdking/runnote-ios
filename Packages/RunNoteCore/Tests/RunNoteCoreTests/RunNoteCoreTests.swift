@@ -916,7 +916,8 @@ final class RunNoteCoreTests: XCTestCase {
 
         let staleRejected = try await ks.updatePeerLabelIfNewer(deviceId: stalePeerId, newLabel: "过期旧包名", platform: "windows", msgTs: baseTs + 10)
         XCTAssertFalse(staleRejected)
-        XCTAssertEqual(try await ks.getDevice(stalePeerId)?.label, "书房台式机")
+        let currentStaleDev = try await ks.getDevice(stalePeerId)
+        XCTAssertEqual(currentStaleDev?.label, "书房台式机")
 
         // Record transfer only on `freshPeerId` at day +4; at day +8, `stalePeerId` is >= 7d idle while `freshPeerId` is 4d idle
         try await ks.recordDeviceTransfer(deviceId: freshPeerId, at: baseTs + 4 * 86_400)
