@@ -155,6 +155,7 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     public static let defaultDeviceLabel: String = "润记 iOS"
+    public static let inactiveDeviceRetentionSec: Int64 = 7 * 86_400
     public static let relayDeployCommand: String =
         "# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）\n" +
         "docker run --rm -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest init\n\n" +
@@ -221,6 +222,7 @@ public final class SyncBridge: @unchecked Sendable {
     private var cachedRelayUri: String = ""
     private var cachedDeviceLabel: String = ""
     private var activeRoomCancel: (@Sendable () -> Void)?
+    private var lastInactivePruneEpoch: Int64 = 0
 
     public init(vault: VaultManager, tempDir: URL? = nil) {
         self.vault = vault
@@ -411,9 +413,15 @@ public final class SyncBridge: @unchecked Sendable {
 
     public func useDefaultRelay(deviceLabel: String = "") async -> RelayPingResult {
         do {
+            let prevLabel = ((try? await keyStore.getLocalLabel()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             try await keyStore.setRelayMode(mode: .builtin, customUri: "", deviceLabel: deviceLabel)
+            let nextLabel = ((try? await keyStore.getLocalLabel()) ?? Self.defaultDeviceLabel).trimmingCharacters(in: .whitespacesAndNewlines)
             await invalidateCachedClient()
-            return await ping()
+            let res = await ping()
+            if res.ok && !nextLabel.isEmpty && nextLabel != prevLabel {
+                Task { await self.broadcastDeviceRenameBestEffort(newLabel: nextLabel) }
+            }
+            return res
         } catch {
             let mapped = Self.mapError(error, fallback: "切换默认中继失败")
             return RelayPingResult(ok: false, error: mapped.message)
@@ -426,14 +434,19 @@ public final class SyncBridge: @unchecked Sendable {
             return RelayPingResult(ok: false, error: "链接格式不正确")
         }
         do {
+            let prevLabel = ((try? await keyStore.getLocalLabel()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let profile = try SyncUri.parseRelayUri(extracted)
             let normalizedUri = try SyncUri.formatRelayUri(profile)
             try await keyStore.setRelayMode(mode: .custom, customUri: normalizedUri, deviceLabel: deviceLabel)
+            let nextLabel = ((try? await keyStore.getLocalLabel()) ?? Self.defaultDeviceLabel).trimmingCharacters(in: .whitespacesAndNewlines)
             await invalidateCachedClient()
             let res = await ping()
             if res.ok {
                 if let client = try? await resolveClient() {
                     _ = try? await client.registerMailbox()
+                }
+                if !nextLabel.isEmpty && nextLabel != prevLabel {
+                    Task { await self.broadcastDeviceRenameBestEffort(newLabel: nextLabel) }
                 }
             }
             return res
@@ -443,9 +456,43 @@ public final class SyncBridge: @unchecked Sendable {
         }
     }
 
-    public func setDeviceLabel(_ label: String) async {
-        try? await keyStore.setLocalLabel(label)
+    @discardableResult
+    public func setDeviceLabel(_ label: String, waitForBroadcast: Bool = false) async -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effLabel = trimmed.isEmpty ? Self.defaultDeviceLabel : String(trimmed.prefix(64))
+        let prevLabel = ((try? await keyStore.getLocalLabel()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        try? await keyStore.setLocalLabel(effLabel)
         await invalidateCachedClient()
+        if effLabel != prevLabel {
+            if waitForBroadcast {
+                await broadcastDeviceRenameBestEffort(newLabel: effLabel)
+            } else {
+                Task { await self.broadcastDeviceRenameBestEffort(newLabel: effLabel) }
+            }
+        }
+        return effLabel
+    }
+
+    internal func broadcastDeviceRenameBestEffort(newLabel: String) async {
+        guard vault.isUnlocked else { return }
+        guard let client = try? await resolveClient(labelOverride: newLabel),
+              let identity = try? await client.getIdentity(),
+              let peers = try? await keyStore.listDevices(),
+              !peers.isEmpty else { return }
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let parcel = NoteParcelCodec.encodeDeviceRenameParcel(
+            deviceId: identity.deviceId,
+            label: newLabel,
+            platform: "ios",
+            updatedAt: nowSec
+        )
+        for peer in peers where !peer.revoked && !peer.outboundDepositToken.isEmpty {
+            _ = try? await client.sendToPeer(
+                targetDeviceId: peer.deviceId,
+                parcel: parcel,
+                options: SendOptions(deliveryMode: DeliveryMode.spool)
+            )
+        }
     }
 
     public func ping() async -> RelayPingResult {
@@ -460,22 +507,136 @@ public final class SyncBridge: @unchecked Sendable {
         }
     }
 
-    // MARK: - Device Management
+    // MARK: - Device Management & 7-Day Inactive Auto-Prune
 
-    public func listDevices() async -> [PairedDevice] {
-        guard vault.isUnlocked, let cards = try? await keyStore.listDevices() else { return [] }
+    public var hasActiveRoomSession: Bool {
+        lockObj.lock()
+        defer { lockObj.unlock() }
+        return activeRoomCancel != nil
+    }
+
+    public func listDevices(pruneBeforeListing: Bool = true) async -> [PairedDevice] {
+        guard vault.isUnlocked else { return [] }
+        if pruneBeforeListing {
+            _ = await pruneInactiveDevices(force: false)
+        }
+        guard let cards = try? await keyStore.listDevices() else { return [] }
         return cards.map {
             PairedDevice(deviceId: $0.deviceId, label: $0.label, platform: $0.platform, pairedAt: $0.pairedAt)
         }
     }
 
     public func removeDevice(deviceId: String) async throws {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         do {
             let client = try await resolveClient()
-            try await client.revokeDevice(deviceId: deviceId)
+            try await client.revokeDevice(deviceId: cleanId)
         } catch {
-            try? await keyStore.deleteDevice(deviceId)
+            try? await keyStore.deleteDevice(cleanId)
         }
+        try? await keyStore.clearDeviceActivityMeta(cleanId)
+        try? vault.clearAutoPushForPeer(peerId: cleanId)
+    }
+
+    @discardableResult
+    public func pruneInactiveDevices(
+        force: Bool = false,
+        now: Date = Date(),
+        maxIdleSec: Int64 = SyncBridge.inactiveDeviceRetentionSec
+    ) async -> Int {
+        guard vault.isUnlocked, !hasActiveRoomSession else { return 0 }
+        let nowSec = Int64(now.timeIntervalSince1970)
+        guard nowSec >= 1_700_000_000 else { return 0 }
+
+        lockObj.lock()
+        let prevPrune = lastInactivePruneEpoch
+        if !force && prevPrune > 0 && nowSec >= prevPrune && (nowSec - prevPrune) < 3600 {
+            lockObj.unlock()
+            return 0
+        }
+        lastInactivePruneEpoch = nowSec
+        lockObj.unlock()
+
+        let fallbackEpochs = vault.maxPeerLastSyncedEpochByDevice()
+        try? await keyStore.ensureTransferActivityMigrated(fallbackSyncEpochs: fallbackEpochs, nowSec: nowSec)
+        guard let candidates = try? await keyStore.getInactiveDeviceCandidates(nowSec: nowSec, maxIdleSec: maxIdleSec),
+              !candidates.isEmpty else {
+            return 0
+        }
+
+        // Skip revoking peers that still have unpulled incoming notes waiting in inbox
+        var peersWithPendingInbox = Set<String>()
+        if let pendingItems = try? await listInbox() {
+            for item in pendingItems {
+                peersWithPendingInbox.insert(item.senderDeviceId.lowercased())
+            }
+        }
+
+        var pruned = 0
+        for devId in candidates where !peersWithPendingInbox.contains(devId.lowercased()) {
+            try? await removeDevice(deviceId: devId)
+            pruned += 1
+        }
+        return pruned
+    }
+
+    internal func applyAuthenticatedManifestMeta(
+        manifest: Manifest,
+        client: SyncClient?,
+        silentBurnItemId: String?
+    ) async -> Bool {
+        let isCtrl = NoteParcelCodec.isProfileControlSchema(manifest.schema)
+        let senderId = manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let canUpdateLabel: Bool
+        let cleanLabel: String
+        let effPlat: String
+        let msgTs: Int64
+
+        if isCtrl {
+            let op = (manifest.inlinePayload?["op"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let claimedId = (manifest.inlinePayload?["deviceId"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            canUpdateLabel = (op == "device_rename") && (claimedId.isEmpty || claimedId == senderId)
+            let inlineLabel = manifest.inlinePayload?["label"]?.stringValue ?? ""
+            let rawLabel = inlineLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? manifest.sender.label
+                : inlineLabel
+            cleanLabel = String(rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+            let inlinePlat = manifest.inlinePayload?["platform"]?.stringValue ?? ""
+            effPlat = inlinePlat.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (manifest.sender.platform ?? "")
+                : inlinePlat
+            msgTs = max(manifest.createdAt, manifest.inlinePayload?["updatedAt"]?.intValue ?? 0)
+        } else {
+            canUpdateLabel = true
+            cleanLabel = String(manifest.sender.label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+            effPlat = manifest.sender.platform ?? ""
+            msgTs = manifest.createdAt
+        }
+
+        if canUpdateLabel && !senderId.isEmpty && !cleanLabel.isEmpty {
+            let changed = (try? await keyStore.updatePeerLabelIfNewer(
+                deviceId: senderId,
+                newLabel: cleanLabel,
+                platform: effPlat,
+                msgTs: msgTs
+            )) ?? false
+            if changed {
+                _ = try? vault.updatePeerDeviceLabel(peerId: senderId, label: cleanLabel, platform: effPlat)
+            }
+        }
+
+        if isCtrl, let itemId = silentBurnItemId, !itemId.isEmpty, let cli = client {
+            do {
+                _ = try await cli.fetchParcel(itemId: itemId, appId: NoteParcelCodec.appId, autoAck: false)
+                try? await cli.ackItem(itemId: itemId)
+            } catch {
+                try? await cli.ackItem(itemId: itemId)
+            }
+        }
+        return isCtrl
     }
 
     // MARK: - Pairing, One-Shot Send & Smart Accept
@@ -512,10 +673,12 @@ public final class SyncBridge: @unchecked Sendable {
         includeRelay: Bool = true,
         onOfferReady: @escaping @Sendable (PairOfferInfo) async -> Void,
         onSasInputRequired: (@Sendable () async throws -> String)? = nil,
+        onSasDisplay: (@Sendable (String) async -> Void)? = nil,
         onSasConfirmRequired: (@Sendable (String) async throws -> Bool)? = nil
     ) async throws -> PairedDevice {
         try await runCancellableRoom {
             let client = try await self.resolveClient(labelOverride: deviceLabel)
+            let effConfirm: @Sendable (String) async throws -> Bool = onSasConfirmRequired ?? { _ in true }
             let opts = PairOptions(
                 mode: mode,
                 label: deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -537,9 +700,15 @@ public final class SyncBridge: @unchecked Sendable {
                     )
                 },
                 onSASInput: onSasInputRequired,
-                onSASConfirm: onSasConfirmRequired
+                onSASDisplay: { sas in
+                    if let cb = onSasDisplay {
+                        Task { await cb(sas) }
+                    }
+                },
+                onSASConfirm: effConfirm
             )
             let card = try await client.initiateDeviceBind(options: opts)
+            try? await self.keyStore.recordDeviceTransfer(deviceId: card.deviceId, at: max(card.pairedAt, Int64(Date().timeIntervalSince1970)))
             _ = try? await client.registerMailbox()
             return PairedDevice(deviceId: card.deviceId, label: card.label, platform: card.platform, pairedAt: card.pairedAt)
         }
@@ -595,7 +764,9 @@ public final class SyncBridge: @unchecked Sendable {
     public func acceptSmartInput(
         rawInput: String,
         deviceLabel: String = "",
+        onSasDisplay: (@Sendable (String) async -> Void)? = nil,
         onSasConfirmRequired: (@Sendable (String) async throws -> Bool)? = nil,
+        onManifestReady: (@Sendable (String, String) async -> Void)? = nil,
         onStatusHint: (@Sendable (String) async -> Void)? = nil
     ) async throws -> SmartAcceptResult {
         try await runCancellableRoom {
@@ -613,12 +784,28 @@ public final class SyncBridge: @unchecked Sendable {
             }
 
             await onStatusHint?("正在连接…")
+            let effConfirm: @Sendable (String) async throws -> Bool = onSasConfirmRequired ?? { _ in true }
+            let sasDisplayHook: @Sendable (String) -> Void = { sas in
+                if let cb = onSasDisplay {
+                    Task { await cb(sas) }
+                }
+            }
             let pairOpts = PairOptions(
                 label: deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines),
-                onSASConfirm: onSasConfirmRequired
+                onSASDisplay: sasDisplayHook,
+                onSASConfirm: effConfirm
             )
             let recvOpts = ReceiveOptions(
-                onSASConfirm: onSasConfirmRequired,
+                onSASDisplay: sasDisplayHook,
+                onSASConfirm: effConfirm,
+                onManifestReady: { manifest in
+                    let inline = manifest.inlinePayload
+                    let rawTitle = inline?["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let title = rawTitle.isEmpty ? "同步笔记" : rawTitle
+                    let ntype = inline?["noteType"]?.stringValue ?? "text"
+                    await onManifestReady?(title, ntype)
+                    await onStatusHint?("正在接收：\(title)")
+                },
                 appId: NoteParcelCodec.appId,
                 autoAck: true
             )
@@ -631,6 +818,7 @@ public final class SyncBridge: @unchecked Sendable {
 
             switch outcome {
             case .paired(let card):
+                try? await self.keyStore.recordDeviceTransfer(deviceId: card.deviceId, at: max(card.pairedAt, Int64(Date().timeIntervalSince1970)))
                 _ = try? await tempClient.registerMailbox()
                 let pairedDevice = PairedDevice(
                     deviceId: card.deviceId,
@@ -653,6 +841,11 @@ public final class SyncBridge: @unchecked Sendable {
                 return .paired(device: pairedDevice, pulledNotes: pulled)
 
             case .received(let parcel):
+                _ = await self.applyAuthenticatedManifestMeta(manifest: parcel.manifest, client: nil, silentBurnItemId: nil)
+                let senderId = parcel.manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !senderId.isEmpty, let existing = try? await self.keyStore.getDevice(senderId), !existing.revoked {
+                    try? await self.keyStore.recordDeviceTransfer(deviceId: senderId, at: Int64(Date().timeIntervalSince1970))
+                }
                 guard let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: self.vault) else {
                     throw SyncUserError(code: "ERR_MANIFEST_INVALID", message: "同步数据格式异常")
                 }
@@ -681,6 +874,7 @@ public final class SyncBridge: @unchecked Sendable {
                 parcel: parcelInput,
                 options: SendOptions(deliveryMode: DeliveryMode.spool)
             )
+            try? await keyStore.recordDeviceTransfer(deviceId: cleanPeerId, at: Int64(Date().timeIntervalSince1970))
             let updatedSummary = try? vault.recordNoteSynced(
                 noteId: noteId,
                 peerId: cleanPeerId,
@@ -733,26 +927,43 @@ public final class SyncBridge: @unchecked Sendable {
         do {
             let client = try await resolveClient()
             let previews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
-            return previews.map { p in
+            var out: [InboxItem] = []
+            for p in previews {
+                let isControl = await applyAuthenticatedManifestMeta(
+                    manifest: p.manifest,
+                    client: client,
+                    silentBurnItemId: p.itemId
+                )
+                if isControl {
+                    continue
+                }
                 let inline = p.manifest.inlinePayload
                 let noteId = inline?["noteId"]?.stringValue ?? ""
                 let title = inline?["title"]?.stringValue ?? "同步笔记"
                 let noteType = inline?["noteType"]?.stringValue ?? "text"
                 let updatedAt = inline?["updatedAt"]?.stringValue ?? Self.unixTsToIso(p.createdAt)
-                return InboxItem(
-                    itemId: p.itemId,
-                    noteId: noteId,
-                    title: title.isEmpty ? "同步笔记" : title,
-                    noteType: noteType.isEmpty ? "text" : noteType,
-                    senderDeviceId: p.manifest.sender.deviceId,
-                    senderLabel: p.manifest.sender.label.isEmpty ? "已配对设备" : p.manifest.sender.label,
-                    senderPlatform: p.manifest.sender.platform ?? "",
-                    totalBytes: p.totalBytes,
-                    createdAt: p.createdAt,
-                    expiresAt: p.expiresAt,
-                    updatedAt: updatedAt
+                let senderId = p.manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let latestCard = senderId.isEmpty ? nil : (try? await keyStore.getDevice(senderId))
+                let effSenderLabel = (latestCard?.label.isEmpty == false)
+                    ? latestCard!.label
+                    : (p.manifest.sender.label.isEmpty ? "已配对设备" : p.manifest.sender.label)
+                out.append(
+                    InboxItem(
+                        itemId: p.itemId,
+                        noteId: noteId,
+                        title: title.isEmpty ? "同步笔记" : title,
+                        noteType: noteType.isEmpty ? "text" : noteType,
+                        senderDeviceId: p.manifest.sender.deviceId,
+                        senderLabel: effSenderLabel,
+                        senderPlatform: p.manifest.sender.platform ?? "",
+                        totalBytes: p.totalBytes,
+                        createdAt: p.createdAt,
+                        expiresAt: p.expiresAt,
+                        updatedAt: updatedAt
+                    )
                 )
             }
+            return out
         } catch {
             throw Self.mapError(error, fallback: "获取收件箱失败")
         }
@@ -762,15 +973,35 @@ public final class SyncBridge: @unchecked Sendable {
         let previews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
         guard !previews.isEmpty else { return [] }
         var mergedResults: [IncomingMergeResult] = []
+        let nowSec = Int64(Date().timeIntervalSince1970)
         for preview in previews {
+            if NoteParcelCodec.isProfileControlSchema(preview.manifest.schema) {
+                _ = await applyAuthenticatedManifestMeta(
+                    manifest: preview.manifest,
+                    client: client,
+                    silentBurnItemId: preview.itemId
+                )
+                continue
+            }
             do {
                 let parcel = try await client.fetchParcel(
                     itemId: preview.itemId,
                     appId: NoteParcelCodec.appId,
                     autoAck: false
                 )
-                if let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault) {
-                    mergedResults.append(merged)
+                let isControl = await applyAuthenticatedManifestMeta(
+                    manifest: parcel.manifest,
+                    client: nil,
+                    silentBurnItemId: nil
+                )
+                if !isControl {
+                    let senderId = parcel.manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !senderId.isEmpty {
+                        try? await keyStore.recordDeviceTransfer(deviceId: senderId, at: nowSec)
+                    }
+                    if let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault) {
+                        mergedResults.append(merged)
+                    }
                 }
                 try? await client.ackItem(itemId: preview.itemId)
             } catch let se as SyncError where se.code == .errMsgReplayDetected || se.code == .errReplayDetected {
@@ -799,6 +1030,19 @@ public final class SyncBridge: @unchecked Sendable {
                 appId: NoteParcelCodec.appId,
                 autoAck: false
             )
+            let isControl = await applyAuthenticatedManifestMeta(
+                manifest: parcel.manifest,
+                client: nil,
+                silentBurnItemId: nil
+            )
+            if isControl {
+                try? await client.ackItem(itemId: itemId)
+                return nil
+            }
+            let senderId = parcel.manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !senderId.isEmpty {
+                try? await keyStore.recordDeviceTransfer(deviceId: senderId, at: Int64(Date().timeIntervalSince1970))
+            }
             let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault)
             try? await client.ackItem(itemId: itemId)
             return merged
@@ -828,7 +1072,8 @@ public final class SyncBridge: @unchecked Sendable {
 
     public func handleSceneDidBecomeActive() async -> [IncomingMergeResult] {
         guard vault.isUnlocked else { return [] }
-        let devices = await listDevices()
+        _ = await pruneInactiveDevices(force: false)
+        let devices = await listDevices(pruneBeforeListing: false)
         guard !devices.isEmpty else { return [] }
         return (try? await pullAllInbox()) ?? []
     }
