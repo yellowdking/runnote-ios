@@ -94,6 +94,7 @@ public struct QrScannerView: View {
                 guard let newItem else { return }
                 Task {
                     await decodePhotoBarcode(newItem)
+                    selectedPhoto = nil
                 }
             }
         }
