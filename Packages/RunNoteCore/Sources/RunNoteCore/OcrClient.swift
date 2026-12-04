@@ -7,6 +7,7 @@ import Security
 public enum OcrClient {
     public static let defaultPort: Int = 18620
     public static let maxUploadBytes: Int = 15 * 1024 * 1024
+    public static let maxResponseBytes: Int = 64 * 1024 * 1024
     public static let deployCommand: String =
         "# 1. 启动文字识别服务（放行 TCP 18620）\n" +
         "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n" +
@@ -16,7 +17,7 @@ public enum OcrClient {
     internal static let ohpVersion = "OHP-v1"
     internal static let ohpProtocolKey = Data("ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56".utf8)
     public static let clientId = "runnote/1.2"
-    private static let userAgent = "RunNote/1.4"
+    private static let userAgent = "RunNote/2.1"
     private static let ticketRefreshMarginSec: TimeInterval = 60.0
 
     private static let builtinAppId = Data("com.yellowdking.runnote".utf8)
@@ -62,43 +63,131 @@ public enum OcrClient {
         public let baseUrl: String
     }
 
-    private struct CachedSession: Sendable {
+    internal struct CachedSession: Sendable, Equatable {
         let ticket: String
         let sessionKey: String
         let expiresAtUptime: TimeInterval
+        let expiresAtWall: TimeInterval
+        let refreshMarginSec: TimeInterval
         let clockOffsetSec: TimeInterval
     }
 
-    private final class SessionStore: @unchecked Sendable {
+    internal static func computeRefreshMargin(expiresIn: TimeInterval) -> TimeInterval {
+        let clamped = max(10.0, expiresIn)
+        return min(ticketRefreshMarginSec, max(5.0, clamped * 0.2))
+    }
+
+    internal static func isSessionFresh(
+        _ session: CachedSession?,
+        failedTicket: String? = nil,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        nowWall: TimeInterval = Date().timeIntervalSince1970
+    ) -> Bool {
+        guard let s = session else { return false }
+        if let ft = failedTicket, !ft.isEmpty, s.ticket == ft {
+            return false
+        }
+        let serverNowWall = nowWall + s.clockOffsetSec
+        return (s.expiresAtUptime - nowUptime) > s.refreshMarginSec
+            && (s.expiresAtWall - serverNowWall) > s.refreshMarginSec
+    }
+
+    internal final class SessionStore: @unchecked Sendable {
         private let lock = NSLock()
         private var map: [String: CachedSession] = [:]
+        private var clockOffsets: [String: TimeInterval] = [:]
 
-        func getValid(baseUrl: String) -> CachedSession? {
-            let now = ProcessInfo.processInfo.systemUptime
+        func getFresh(
+            baseUrl: String,
+            failedTicket: String? = nil,
+            nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+            nowWall: TimeInterval = Date().timeIntervalSince1970
+        ) -> CachedSession? {
             lock.lock()
             defer { lock.unlock() }
-            guard let s = map[baseUrl], (s.expiresAtUptime - now) > OcrClient.ticketRefreshMarginSec else {
-                return nil
-            }
-            return s
+            let s = map[baseUrl]
+            return OcrClient.isSessionFresh(s, failedTicket: failedTicket, nowUptime: nowUptime, nowWall: nowWall) ? s : nil
+        }
+
+        func peek(baseUrl: String) -> CachedSession? {
+            lock.lock()
+            defer { lock.unlock() }
+            return map[baseUrl]
         }
 
         func put(baseUrl: String, session: CachedSession) {
             lock.lock()
             map[baseUrl] = session
+            clockOffsets[baseUrl] = session.clockOffsetSec
             lock.unlock()
         }
 
-        func remove(baseUrl: String) {
+        func getClockOffset(baseUrl: String) -> TimeInterval {
             lock.lock()
-            map.removeValue(forKey: baseUrl)
+            defer { lock.unlock() }
+            return clockOffsets[baseUrl] ?? map[baseUrl]?.clockOffsetSec ?? 0.0
+        }
+
+        func setClockOffset(baseUrl: String, offsetSec: TimeInterval) {
+            lock.lock()
+            clockOffsets[baseUrl] = offsetSec
+            if let cur = map[baseUrl] {
+                map[baseUrl] = CachedSession(
+                    ticket: cur.ticket,
+                    sessionKey: cur.sessionKey,
+                    expiresAtUptime: cur.expiresAtUptime,
+                    expiresAtWall: cur.expiresAtWall,
+                    refreshMarginSec: cur.refreshMarginSec,
+                    clockOffsetSec: offsetSec
+                )
+            }
             lock.unlock()
         }
 
         func clear() {
             lock.lock()
             map.removeAll()
+            clockOffsets.removeAll()
             lock.unlock()
+        }
+    }
+
+    internal actor HandshakeCoordinator {
+        private var inFlight: [String: (id: UUID, task: Task<CachedSession, Error>)] = [:]
+
+        func ensureSession(
+            endpoint: ParsedEndpoint,
+            failedTicket: String? = nil,
+            force: Bool = false,
+            timeout: TimeInterval,
+            store: SessionStore = OcrClient.sessionStore,
+            handshakeFn: @escaping @Sendable (ParsedEndpoint, TimeInterval) async throws -> CachedSession = { ep, to in
+                try await OcrClient.performHandshake(endpoint: ep, timeout: to)
+            }
+        ) async throws -> CachedSession {
+            if !force, let fresh = store.getFresh(baseUrl: endpoint.baseUrl, failedTicket: failedTicket) {
+                return fresh
+            }
+            if let existing = inFlight[endpoint.baseUrl] {
+                let joined = try await existing.task.value
+                if !force && OcrClient.isSessionFresh(joined, failedTicket: failedTicket) {
+                    return joined
+                }
+            }
+            if !force, let fresh = store.getFresh(baseUrl: endpoint.baseUrl, failedTicket: failedTicket) {
+                return fresh
+            }
+            let id = UUID()
+            let task = Task<CachedSession, Error> {
+                try await handshakeFn(endpoint, timeout)
+            }
+            inFlight[endpoint.baseUrl] = (id, task)
+            defer {
+                if inFlight[endpoint.baseUrl]?.id == id {
+                    inFlight.removeValue(forKey: endpoint.baseUrl)
+                }
+            }
+            return try await task.value
         }
     }
 
@@ -127,7 +216,8 @@ public enum OcrClient {
         }
     }
 
-    private static let sessionStore = SessionStore()
+    internal static let sessionStore = SessionStore()
+    private static let handshakeCoordinator = HandshakeCoordinator()
     internal static let capabilitiesStore = CapabilitiesStore()
 
     private actor AutoIndexSerialQueue {
@@ -427,7 +517,7 @@ public enum OcrClient {
                     return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
                 }
             }
-            let mapped = mapHttpError(httpErr.statusCode)
+            let mapped = mapHttpError(httpErr.statusCode, body: httpErr.body)
             return PingResult(ok: false, error: mapped.error, code: mapped.code)
         } catch {
             let mapped = mapNetworkError(error)
@@ -523,7 +613,7 @@ public enum OcrClient {
                 forceHandshake: false
             )
         } catch let httpErr as OhpHttpError {
-            let mapped = mapHttpError(httpErr.statusCode)
+            let mapped = mapHttpError(httpErr.statusCode, body: httpErr.body)
             return RecognizeResult(ok: false, error: mapped.error, code: mapped.code)
         } catch {
             let mapped = mapNetworkError(error)
@@ -552,6 +642,113 @@ public enum OcrClient {
         let body: Data
     }
 
+    internal struct OhpRedirectBlockedError: Error {
+        let statusCode: Int
+    }
+
+    internal struct OhpResponseTooLargeError: Error {}
+
+    internal final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let shared = NoRedirectSessionDelegate()
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    internal static func normalizeRequestPath(_ rawPathWithQuery: String) -> String {
+        let withoutFrag = (rawPathWithQuery.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var clean = withoutFrag.isEmpty ? "/" : withoutFrag
+        if !clean.hasPrefix("/") {
+            clean = "/\(clean)"
+        }
+        if let qIdx = clean.firstIndex(of: "?") {
+            let pathPart = String(clean[..<qIdx])
+            let queryPart = String(clean[clean.index(after: qIdx)...])
+            clean = queryPart.isEmpty ? (pathPart.isEmpty ? "/" : pathPart) : "\(pathPart)?\(queryPart)"
+        }
+        return clean.replacingOccurrences(of: " ", with: "%20")
+    }
+
+    internal static func extractServerTime(body: Data, headerValue: String?) -> TimeInterval? {
+        if !body.isEmpty,
+           let text = String(data: body, encoding: .utf8),
+           let jv = try? JSONValue.parseJSONString(text),
+           let srvVal = jv["server_time"]?.doubleValue,
+           srvVal.isFinite, srvVal > 0 {
+            return srvVal
+        }
+        if let hdr = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hdr.isEmpty,
+           let parsed = Double(hdr),
+           parsed.isFinite, parsed > 0 {
+            return parsed
+        }
+        return nil
+    }
+
+    internal static func extractServerTime(body: Data, response: HTTPURLResponse) -> TimeInterval? {
+        extractServerTime(body: body, headerValue: response.value(forHTTPHeaderField: "X-OCR-Server-Time"))
+    }
+
+    internal static func parseErrorDetail(_ raw: Data) -> String {
+        guard !raw.isEmpty,
+              let text = String(data: raw, encoding: .utf8),
+              let jv = try? JSONValue.parseJSONString(text),
+              let obj = jv.objectValue,
+              let detail = obj["detail"],
+              detail != .null else {
+            return ""
+        }
+        switch detail {
+        case .string(let s):
+            return redactBuiltinOcr(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .array(let items):
+            var parts: [String] = []
+            for item in items {
+                if let dict = item.objectValue {
+                    let msg = (dict["msg"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let locParts: [String] = (dict["loc"]?.arrayValue ?? []).compactMap { elem in
+                        if let s = elem.stringValue { return s }
+                        if let i = elem.int64Value { return String(i) }
+                        return nil
+                    }
+                    let loc = locParts.joined(separator: ".")
+                    if !loc.isEmpty && !msg.isEmpty {
+                        parts.append("\(loc): \(msg)")
+                    } else if !msg.isEmpty {
+                        parts.append(msg)
+                    } else {
+                        parts.append(item.toCanonicalJSONString())
+                    }
+                } else if let s = item.stringValue {
+                    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { parts.append(clean) }
+                } else if item != .null {
+                    parts.append(item.toCanonicalJSONString())
+                }
+            }
+            return redactBuiltinOcr(parts.filter { !$0.isEmpty }.joined(separator: "; "))
+        case .int(let v):
+            return "\(v)"
+        case .double(let v):
+            return "\(v)"
+        case .bool(let v):
+            return "\(v)"
+        case .object:
+            return redactBuiltinOcr(detail.toCanonicalJSONString())
+        case .null:
+            return ""
+        }
+    }
+
     private static func makeSession(for host: String, timeout: TimeInterval) -> URLSession {
         let effTimeout = max(1.0, timeout)
         let cfg = URLSessionConfiguration.ephemeral
@@ -562,7 +759,21 @@ public enum OcrClient {
         if isLocalOrPrivateHost(host) {
             cfg.connectionProxyDictionary = [:]
         }
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: NoRedirectSessionDelegate.shared, delegateQueue: nil)
+    }
+
+    private static func runBoundedRequest(_ req: URLRequest, on session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        let (respData, urlResp) = try await session.data(for: req, delegate: NoRedirectSessionDelegate.shared)
+        guard let http = urlResp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        if (300..<400).contains(http.statusCode) {
+            throw OhpRedirectBlockedError(statusCode: http.statusCode)
+        }
+        if http.expectedContentLength > Int64(maxResponseBytes) || respData.count > maxResponseBytes {
+            throw OhpResponseTooLargeError()
+        }
+        return (respData, http)
     }
 
     private static func isLocalOrPrivateHost(_ host: String) -> Bool {
@@ -578,17 +789,18 @@ public enum OcrClient {
             || (ip >> 16) == ((169 << 8) | 254)
     }
 
-    private static func performHandshake(
+    internal static func performHandshake(
         endpoint: ParsedEndpoint,
         timeout: TimeInterval,
-        clockOffset: TimeInterval = 0.0,
+        clockOffset: TimeInterval? = nil,
         allowClockRetry: Bool = true
     ) async throws -> CachedSession {
         guard let url = URL(string: "\(endpoint.baseUrl)/v1/handshake") else {
             throw OhpHttpError(statusCode: 400, body: Data())
         }
+        let effInitialOffset = clockOffset ?? sessionStore.getClockOffset(baseUrl: endpoint.baseUrl)
         let clientNonce = randomHex(byteCount: 16)
-        let ts = Int64(Date().timeIntervalSince1970 + clockOffset)
+        let ts = Int64(Date().timeIntervalSince1970 + effInitialOffset)
         let proof = computeHandshakeProof(timestamp: ts, clientNonce: clientNonce, clientName: clientId)
         let reqObj: JSONValue = .object([
             "client": .string(clientId),
@@ -608,17 +820,18 @@ public enum OcrClient {
         let urlSession = makeSession(for: endpoint.host, timeout: timeout)
         defer { urlSession.finishTasksAndInvalidate() }
 
-        let (respData, urlResp) = try await urlSession.data(for: req)
-        guard let http = urlResp as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
+        let (respData, http) = try await runBoundedRequest(req, on: urlSession)
 
         if http.statusCode == 409 && allowClockRetry {
-            if let errText = String(data: respData, encoding: .utf8),
-               let jv = try? JSONValue.parseJSONString(errText),
-               let srvTime = jv["server_time"]?.doubleValue {
+            if let srvTime = extractServerTime(body: respData, response: http) {
                 let adjusted = srvTime - Date().timeIntervalSince1970
-                return try await performHandshake(endpoint: endpoint, timeout: timeout, clockOffset: adjusted, allowClockRetry: false)
+                sessionStore.setClockOffset(baseUrl: endpoint.baseUrl, offsetSec: adjusted)
+                return try await performHandshake(
+                    endpoint: endpoint,
+                    timeout: timeout,
+                    clockOffset: adjusted,
+                    allowClockRetry: false
+                )
             }
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -631,21 +844,23 @@ public enum OcrClient {
         }
         let ticket = (obj["ticket"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let serverNonce = (obj["server_nonce"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let expiresIn = obj["expires_in"]?.doubleValue ?? 600.0
+        let expiresIn = max(10.0, obj["expires_in"]?.doubleValue ?? 600.0)
         guard !ticket.isEmpty && !serverNonce.isEmpty else {
             throw OhpHttpError(statusCode: 401, body: Data())
         }
-        let effOffset: TimeInterval
-        if let srvTime = obj["server_time"]?.doubleValue {
-            effOffset = srvTime - Date().timeIntervalSince1970
-        } else {
-            effOffset = clockOffset
-        }
+        let nowWall = Date().timeIntervalSince1970
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let srvTimeOpt = obj["server_time"]?.doubleValue
+        let effOffset = srvTimeOpt.map { $0 - nowWall } ?? effInitialOffset
+        let srvWall = srvTimeOpt ?? (nowWall + effOffset)
+        let margin = computeRefreshMargin(expiresIn: expiresIn)
         let sessionKey = deriveSessionKey(clientNonce: clientNonce, serverNonce: serverNonce)
         let cached = CachedSession(
             ticket: ticket,
             sessionKey: sessionKey,
-            expiresAtUptime: ProcessInfo.processInfo.systemUptime + max(30.0, expiresIn),
+            expiresAtUptime: nowUptime + expiresIn,
+            expiresAtWall: srvWall + expiresIn,
+            refreshMarginSec: margin,
             clockOffsetSec: effOffset
         )
         sessionStore.put(baseUrl: endpoint.baseUrl, session: cached)
@@ -661,37 +876,43 @@ public enum OcrClient {
         timeout: TimeInterval,
         forceHandshake: Bool
     ) async throws -> (Data, String) {
-        guard let url = URL(string: "\(endpoint.baseUrl)\(pathWithQuery)") else {
+        let cleanPath = normalizeRequestPath(pathWithQuery)
+        guard let url = URL(string: "\(endpoint.baseUrl)\(cleanPath)") else {
             throw OhpHttpError(statusCode: 400, body: Data())
         }
 
+        let effMethod = method.uppercased()
+        let effBody = (effMethod == "GET" || effMethod == "HEAD") ? Data() : body
         var didRefresh401 = false
+        var didRetry409 = false
         var didRetry429 = false
-        var needFreshSession = forceHandshake
+        var failedTicket: String?
+        var forceFirst = forceHandshake
 
         while true {
-            let session: CachedSession
-            if !needFreshSession, let existing = sessionStore.getValid(baseUrl: endpoint.baseUrl) {
-                session = existing
-            } else {
-                session = try await performHandshake(endpoint: endpoint, timeout: min(timeout, 8.0))
-                needFreshSession = false
-            }
+            let session = try await handshakeCoordinator.ensureSession(
+                endpoint: endpoint,
+                failedTicket: failedTicket,
+                force: forceFirst,
+                timeout: min(timeout, 8.0)
+            )
+            forceFirst = false
+            let usedTicket = session.ticket
 
             let ts = String(Int64(Date().timeIntervalSince1970 + session.clockOffsetSec))
             let hmacHeaders = buildHmacHeaders(
                 sessionKey: session.sessionKey,
-                method: method,
-                pathWithQuery: pathWithQuery,
-                body: body,
-                ticket: session.ticket,
+                method: effMethod,
+                pathWithQuery: cleanPath,
+                body: effBody,
+                ticket: usedTicket,
                 timestamp: ts
             )
 
             var req = URLRequest(url: url, timeoutInterval: timeout)
-            req.httpMethod = method.uppercased()
-            if req.httpMethod != "GET" && req.httpMethod != "HEAD" {
-                req.httpBody = body
+            req.httpMethod = effMethod
+            if effMethod != "GET" && effMethod != "HEAD" {
+                req.httpBody = effBody
             }
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
@@ -700,14 +921,20 @@ public enum OcrClient {
             let urlSession = makeSession(for: endpoint.host, timeout: timeout)
             defer { urlSession.finishTasksAndInvalidate() }
 
-            let (respData, urlResp) = try await urlSession.data(for: req)
-            guard let http = urlResp as? HTTPURLResponse else {
-                throw URLError(.badServerResponse)
-            }
+            let (respData, http) = try await runBoundedRequest(req, on: urlSession)
             if http.statusCode == 401 && !didRefresh401 {
                 didRefresh401 = true
-                needFreshSession = true
-                sessionStore.remove(baseUrl: endpoint.baseUrl)
+                if let srvTime = extractServerTime(body: respData, response: http) {
+                    sessionStore.setClockOffset(baseUrl: endpoint.baseUrl, offsetSec: srvTime - Date().timeIntervalSince1970)
+                }
+                failedTicket = usedTicket
+                continue
+            }
+            if http.statusCode == 409 && !didRetry409,
+               let srvTime = extractServerTime(body: respData, response: http) {
+                didRetry409 = true
+                sessionStore.setClockOffset(baseUrl: endpoint.baseUrl, offsetSec: srvTime - Date().timeIntervalSince1970)
+                failedTicket = nil
                 continue
             }
             if http.statusCode == 429 && !didRetry429 {
@@ -718,6 +945,7 @@ public enum OcrClient {
                     backoffSec = min(parsed, 5.0)
                 }
                 try await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
+                failedTicket = nil
                 continue
             }
             guard (200..<300).contains(http.statusCode) else {
@@ -736,12 +964,17 @@ public enum OcrClient {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let urlSession = makeSession(for: endpoint.host, timeout: timeout)
         defer { urlSession.finishTasksAndInvalidate() }
-        guard let (_, resp) = try? await urlSession.data(for: req),
-              let http = resp as? HTTPURLResponse else { return false }
+        guard let (_, http) = try? await runBoundedRequest(req, on: urlSession) else { return false }
         return (200..<300).contains(http.statusCode)
     }
 
-    internal static func mapHttpError(_ code: Int) -> (error: String, code: String) {
+    internal static func mapHttpError(_ code: Int, body: Data = Data()) -> (error: String, code: String) {
+        if code == 422 {
+            let detail = parseErrorDetail(body)
+            if !detail.isEmpty {
+                return (detail, "BAD_REQUEST")
+            }
+        }
         switch code {
         case 401: return ("服务校验失败", "AUTH_FAILED")
         case 403: return ("访问被拒绝", "FORBIDDEN")
@@ -755,6 +988,12 @@ public enum OcrClient {
     }
 
     internal static func mapNetworkError(_ error: Error) -> (error: String, code: String) {
+        if error is OhpResponseTooLargeError {
+            return ("响应体积超出上限", "RESPONSE_TOO_LARGE")
+        }
+        if error is OhpRedirectBlockedError {
+            return ("服务重定向已拦截", "REDIRECT_BLOCKED")
+        }
         if let urlErr = error as? URLError, urlErr.code == .timedOut {
             return ("连接超时", "TIMEOUT")
         }
