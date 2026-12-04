@@ -4,17 +4,21 @@ extension VaultManager {
     // MARK: - Encrypted Assets (`.rna`)
 
     public func saveAsset(rawBytes: Data, mime: String = "image/png", transcodeIfNeeded: Bool = true) throws -> (assetId: String, mime: String) {
-        try synchronized {
+        guard isUnlocked else { throw VaultError.locked }
+        guard !rawBytes.isEmpty else { throw VaultError.invalidArgument("图片数据为空") }
+
+        // Perform CPU-heavy HEIC/48MP transcoding & SHA-256 outside `lockObj` so UI reads never stall
+        let (finalBytes, finalMime): (Data, String)
+        if transcodeIfNeeded {
+            (finalBytes, finalMime) = try ImageTranscoder.normalizeForVault(rawBytes, preferredMime: mime)
+        } else {
+            let clean = mime.trimmingCharacters(in: .whitespacesAndNewlines)
+            (finalBytes, finalMime) = (rawBytes, clean.isEmpty ? "image/png" : clean)
+        }
+        let assetId = VaultCrypto.sha256Hex(finalBytes)
+
+        return try synchronized {
             let key = try requireUnlocked()
-            guard !rawBytes.isEmpty else { throw VaultError.invalidArgument("图片数据为空") }
-            let (finalBytes, finalMime): (Data, String)
-            if transcodeIfNeeded {
-                (finalBytes, finalMime) = try ImageTranscoder.normalizeForVault(rawBytes, preferredMime: mime)
-            } else {
-                let clean = mime.trimmingCharacters(in: .whitespacesAndNewlines)
-                (finalBytes, finalMime) = (rawBytes, clean.isEmpty ? "image/png" : clean)
-            }
-            let assetId = VaultCrypto.sha256Hex(finalBytes)
             let assetFile = assetsDir.appendingPathComponent("\(assetId).rna")
             if !FileManager.default.fileExists(atPath: assetFile.path) {
                 let metaBytes = Data(CanonicalJSON.encode(.object(["mime": .string(finalMime)]), sortKeys: true).utf8)
