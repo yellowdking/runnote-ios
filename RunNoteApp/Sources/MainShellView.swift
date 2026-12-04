@@ -9,6 +9,7 @@ public struct MainShellView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
 
     public init() {}
 
@@ -30,9 +31,36 @@ public struct MainShellView: View {
                     Task { await viewModel.bootstrap() }
                 }
             } else if !viewModel.vaultStatus.unlocked {
-                UnlockVaultView()
+                if viewModel.vaultStatus.corrupt {
+                    InitRetryView(errorMessage: "保险库校验异常，请重试或恢复备份") {
+                        Task { await viewModel.bootstrap() }
+                    }
+                } else {
+                    UnlockVaultView()
+                }
             } else {
                 workspaceContent
+            }
+
+            if viewModel.isPrivacyCurtainVisible {
+                ZStack {
+                    palette.bgApp.ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                                .fill(palette.accentSoft)
+                                .frame(width: 54, height: 54)
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                        }
+                        Text("润记")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                    }
+                }
+                .zIndex(200)
+                .allowsHitTesting(true)
             }
 
             if let toast = viewModel.toastMessage {
@@ -82,6 +110,7 @@ public struct MainShellView: View {
                 viewModel.showSyncSheet = false
                 viewModel.showSearchSheet = false
                 viewModel.showSettingsSheet = false
+                viewModel.shareSheetPayload = nil
             }
         }
     }
@@ -89,12 +118,16 @@ public struct MainShellView: View {
     @ViewBuilder
     private var workspaceContent: some View {
         if horizontalSizeClass == .regular {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: $splitVisibility) {
                 NoteListView(isSplitSidebar: true)
             } detail: {
                 if let note = viewModel.activeNote {
-                    ActiveEditorContainer(note: note, showBackButton: false)
-                        .id("\(note.id):\(note.syncMeta.rev)")
+                    ActiveEditorContainer(
+                        note: note,
+                        showBackButton: false,
+                        onToggleSidebar: toggleSplitSidebar
+                    )
+                    .id(note.id)
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "square.and.pencil")
@@ -108,11 +141,18 @@ public struct MainShellView: View {
                     .background(palette.bgApp)
                 }
             }
+            .onChange(of: viewModel.activeNote?.id) { nextId in
+                guard nextId != nil else { return }
+                let bounds = UIScreen.main.bounds
+                if bounds.height > bounds.width && splitVisibility == .all {
+                    splitVisibility = .automatic
+                }
+            }
         } else {
             if let note = viewModel.activeNote {
                 NavigationStack {
-                    ActiveEditorContainer(note: note, showBackButton: true)
-                        .id("\(note.id):\(note.syncMeta.rev)")
+                    ActiveEditorContainer(note: note, showBackButton: true, onToggleSidebar: nil)
+                        .id(note.id)
                 }
             } else {
                 NavigationStack {
@@ -121,19 +161,33 @@ public struct MainShellView: View {
             }
         }
     }
+
+    private func toggleSplitSidebar() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if splitVisibility == .detailOnly {
+                splitVisibility = .all
+            } else if splitVisibility == .all || splitVisibility == .doubleColumn {
+                splitVisibility = .detailOnly
+            } else {
+                let bounds = UIScreen.main.bounds
+                splitVisibility = (bounds.height > bounds.width) ? .all : .detailOnly
+            }
+        }
+    }
 }
 
 private struct ActiveEditorContainer: View {
     let note: Note
     let showBackButton: Bool
+    let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
 
     var body: some View {
         Group {
             if note.type == "text" {
-                TextNoteEditorView(note: note, showBackButton: showBackButton)
+                TextNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
             } else {
-                WebCanvasEditorScreen(note: note, showBackButton: showBackButton)
+                WebCanvasEditorScreen(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
             }
         }
     }
