@@ -205,14 +205,28 @@ extension SyncClient {
             try await self.transport.fetchChunkData(pathAndQuery: "/v1/spool/\(itemId)/parts/\(partId)/chunks/\(txIdx)", opts: self.mailboxAuthOpts(st))
         }
         let parcel = ReceivedParcel(itemId: itemId, manifest: manifest, blobs: blobs)
-        if let h = handler { try await h(parcel) }
+        if let h = handler {
+            defer {
+                let msgDir = st.tempDir.appendingPathComponent(manifest.msgId, isDirectory: true)
+                try? FileManager.default.removeItem(at: msgDir)
+                tempDirTracker.untrack(msgDir)
+            }
+            try await h(parcel)
+        }
         pendingAckItems[itemId] = (opened.msgId, opened.createdAt)
-        if options.autoAck { try await ackItemInternal(st: st, itemId: itemId) }
+        if options.autoAck { try await ackItemInternal(st: st, itemId: itemId, removeTempDir: handler != nil) }
         return parcel
     }
 
-    internal func ackItemInternal(st: InitializedState, itemId: String) async throws {
-        if let pending = pendingAckItems.removeValue(forKey: itemId) { try await keyStore.markSeenMsgId(pending.msgId, createdAt: pending.createdAt, seenAt: Int64(Date().timeIntervalSince1970)) }
+    internal func ackItemInternal(st: InitializedState, itemId: String, removeTempDir: Bool = true) async throws {
+        if let pending = pendingAckItems.removeValue(forKey: itemId) {
+            try await keyStore.markSeenMsgId(pending.msgId, createdAt: pending.createdAt, seenAt: Int64(Date().timeIntervalSince1970))
+            if removeTempDir {
+                let msgDir = st.tempDir.appendingPathComponent(pending.msgId, isDirectory: true)
+                try? FileManager.default.removeItem(at: msgDir)
+                tempDirTracker.untrack(msgDir)
+            }
+        }
         try await keyStore.deleteCachedManifest(itemId)
         do { _ = try await transport.doControl(method: "POST", pathAndQuery: "/v1/spool/\(itemId)/ack", jsonBodyBytes: Data("{}".utf8), opts: mailboxAuthOpts(st)) }
         catch let se as SyncError where se.code == .errNotFound {}
