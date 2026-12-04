@@ -1,3 +1,6 @@
+      ctx2d.moveTo(sx, 0);
+      ctx2d.lineTo(sx, height);
+      ctx2d.stroke();
     }
     for (let wy = startWorldY; wy <= endWorldY; wy += step) {
       const sy = Math.round(wy * zoom + viewport.y) + 0.5;
@@ -52,7 +55,8 @@ export function createEditor(container, note, ctx = {}) {
   let smoothPressure = 1;
   let moveSnapshots = null; // Map of id -> original geometry
   let resizeInfo = null; // { shapeId, handle, orig }
-  let activeTextEditor = null; // { el, shape, isNew }
+  let activeTextEditor = null; // { el, shape, isNew, prevText, blurTimer }
+  let destroyed = false;
 
   // Undo / Redo history
   const history = [];
@@ -210,8 +214,8 @@ export function createEditor(container, note, ctx = {}) {
 
   toolbar.appendChild(sep());
   toolbar.appendChild(makeToolBtn('ocr', ICONS.scan, '识字'));
-  toolbar.appendChild(makeToolBtn('undo', ICONS.undo, '撤销 (Ctrl+Z)'));
-  toolbar.appendChild(makeToolBtn('redo', ICONS.redo, '重做 (Ctrl+Y)'));
+  toolbar.appendChild(makeToolBtn('undo', ICONS.undo, IS_MAC ? '撤销 (⌘Z)' : '撤销 (Ctrl+Z)'));
+  toolbar.appendChild(makeToolBtn('redo', ICONS.redo, IS_MAC ? '重做 (⇧⌘Z)' : '重做 (Ctrl+Y)'));
   toolbar.appendChild(makeToolBtn('clear', ICONS.trash, '清空画布', 'is-danger'));
 
   // Style popover contents
@@ -242,7 +246,7 @@ export function createEditor(container, note, ctx = {}) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'rn-sketch-width-btn';
-    btn.title = `${w.label} (${w.value}px)`;
+    btn.title = w.label;
     btn.dataset.width = String(w.value);
     const dot = document.createElement('span');
     dot.className = 'rn-sketch-width-dot';
@@ -424,7 +428,9 @@ export function createEditor(container, note, ctx = {}) {
       if (!sketchOcrPng) {
         sketchOcrPng = await renderToPng(3840, false, true);
       }
+      if (destroyed) return;
       const res = await ctx.api.ocr_recognize_data_url(sketchOcrPng, note.id, sketchOcrFmt === 'text', sketchOcrFmt);
+      if (destroyed) return;
       if (!res?.ok) {
         titleEl.textContent = '识别失败';
         textEl.value = res?.error || '识别失败';
@@ -562,9 +568,3 @@ export function createEditor(container, note, ctx = {}) {
     state.viewport.x = sx - (sx - state.viewport.x) * ratio;
     state.viewport.y = sy - (sy - state.viewport.y) * ratio;
     state.viewport.zoom = round2(clamped);
-    updateToolbarUI();
-    scheduleRender();
-  }
-
-  function zoomBy(factor) {
-    zoomAround(state.viewport.zoom * factor, viewWidth / 2, viewHeight / 2);
