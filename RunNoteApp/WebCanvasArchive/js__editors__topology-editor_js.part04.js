@@ -1,3 +1,20 @@
+      const statusBtnsHtml = STATUS_OPTIONS.map((s) => {
+        const dot = s.value !== 'none'
+          ? `<span class="rn-topo-status-dot-sm" style="background:${isDark ? s.dark : s.light}"></span>`
+          : '';
+        return `<button type="button" class="rn-topo-seg-btn ${node.status === s.value ? 'is-active' : ''}" data-status="${s.value}">${dot}${s.label}</button>`;
+      }).join('');
+
+      const swatchesHtml = PALETTE.map(
+        (c) => `<button type="button" class="rn-topo-swatch ${(node.color || '').toUpperCase() === c.hex.toUpperCase() ? 'is-active' : ''}" data-color="${c.hex}" title="${c.name}" style="background:${adaptColor(c.hex, isDark)}"></button>`
+      ).join('');
+
+      inspectorEl.innerHTML = `
+        <div class="rn-topo-insp-head">
+          <div class="rn-topo-insp-title">${getDeviceSvg(node.deviceType)}<span>设备属性</span></div>
+          <button type="button" class="rn-topo-insp-close" title="关闭面板">${UI_SVGS.close}</button>
+        </div>
+        <div class="rn-topo-insp-body">
           <div class="rn-topo-field">
             <label class="rn-topo-label">设备名称</label>
             <input type="text" class="rn-topo-input" data-field="name" value="${escapeHtml(node.name)}" placeholder="例如：主路由 / NAS" />
@@ -85,7 +102,7 @@
             </div>
           </div>
           <div class="rn-topo-toggle-row">
-            <span class="rn-topo-label">虚线连接（如无线 / VPN）</span>
+            <span class="rn-topo-label">虚线连接</span>
             <button type="button" class="rn-topo-switch ${link.dashed ? 'is-on' : ''}" data-toggle-dashed role="switch" aria-checked="${link.dashed}"></button>
           </div>
           <div class="rn-topo-field">
@@ -120,7 +137,7 @@
             <input type="text" class="rn-topo-input" data-field="title" value="${escapeHtml(grp.title)}" placeholder="例如：核心管理网段" />
           </div>
           <div class="rn-topo-field">
-            <label class="rn-topo-label">子网段 (CIDR)</label>
+            <label class="rn-topo-label">子网网段</label>
             <input type="text" class="rn-topo-input is-mono" data-field="subnet" value="${escapeHtml(grp.subnet)}" placeholder="192.168.10.0/24" />
           </div>
           <div class="rn-topo-field">
@@ -138,6 +155,7 @@
       const firstInput = inspectorEl.querySelector('input[type="text"]');
       if (firstInput) {
         requestAnimationFrame(() => {
+          if (destroyed) return;
           firstInput.focus();
           firstInput.select();
         });
@@ -550,21 +568,3 @@
                   b.y = snapVal(a.y + dir * (NODE_H + 32), true);
                 }
                 moved = true;
-              }
-            }
-          }
-          if (!moved) break;
-        }
-      }
-    }
-
-    renderAll();
-    fitToView(false);
-    emitChange();
-    ctx.onNotify?.('已对齐网格并居中适配', 'info');
-  }
-
-  // Active Interaction State Machine
-  let interaction = null;
-  let dragGhostEl = null;
-
