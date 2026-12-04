@@ -89,6 +89,8 @@ int argon2_ctx(argon2_context *context, argon2_type type) {
     result = fill_memory_blocks(&instance);
 
     if (ARGON2_OK != result) {
+        free_memory(context, (uint8_t *)instance.memory,
+                    instance.memory_blocks, sizeof(block));
         return result;
     }
     /* 5. Finalization */
@@ -257,6 +259,8 @@ int argon2_verify(const char *encoded, const void *pwd, const size_t pwdlen,
     size_t encoded_len;
     uint32_t max_field_len;
 
+    memset(&ctx, 0, sizeof(ctx));
+
     if (pwdlen > ARGON2_MAX_PWD_LENGTH) {
         return ARGON2_PWD_TOO_LONG;
     }
@@ -305,6 +309,15 @@ int argon2_verify(const char *encoded, const void *pwd, const size_t pwdlen,
     }
 
 fail:
+    if (ctx.salt) {
+        clear_internal_memory(ctx.salt, ctx.saltlen);
+    }
+    if (ctx.out) {
+        clear_internal_memory(ctx.out, ctx.outlen);
+    }
+    if (desired_result) {
+        clear_internal_memory(desired_result, ctx.outlen);
+    }
     free(ctx.salt);
     free(ctx.out);
     free(desired_result);
