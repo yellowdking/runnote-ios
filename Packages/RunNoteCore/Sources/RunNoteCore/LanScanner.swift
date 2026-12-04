@@ -589,6 +589,10 @@ public enum LanScanner {
         let n = Darwin.recv(fd, &buf, buf.count, 0)
         guard n > 0 else { return ("", "") }
         let raw = String(decoding: buf[0..<n], as: UTF8.self)
+        return parseHttpBanner(raw)
+    }
+
+    internal static func parseHttpBanner(_ raw: String) -> (title: String, vendor: String) {
         let low = raw.lowercased()
 
         var vendor = ""
@@ -603,13 +607,13 @@ public enum LanScanner {
         else if low.contains("home assistant") { vendor = "Home Assistant" }
 
         var title = ""
-        if let tStart = low.range(of: "<title>"),
-           let tEnd = low.range(of: "</title>", range: tStart.upperBound..<low.endIndex) {
-            let origRange = tStart.upperBound..<tEnd.lowerBound
-            let rawTitle = String(raw[origRange])
+        if let tStart = raw.range(of: "<title[^>]*>", options: [.regularExpression, .caseInsensitive]),
+           let tEnd = raw.range(of: "</title>", options: .caseInsensitive, range: tStart.upperBound..<raw.endIndex) {
+            let rawTitle = String(raw[tStart.upperBound..<tEnd.lowerBound])
                 .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !rawTitle.isEmpty && rawTitle.count <= 32 && !rawTitle.lowercased().contains("redirect") && !rawTitle.contains("301") && !rawTitle.contains("403") {
+            let lowTitle = rawTitle.lowercased()
+            if !rawTitle.isEmpty && rawTitle.count <= 32 && !lowTitle.contains("redirect") && !rawTitle.contains("301") && !rawTitle.contains("403") {
                 title = rawTitle
             }
         }
@@ -620,7 +624,46 @@ public enum LanScanner {
 
     private final class BonjourCollector: @unchecked Sendable {
         private let lock = NSLock()
+        private var stopped = false
+        private var seenEndpoints: Set<String> = []
+        private var activeConns: [NWConnection] = []
         private var byIp: [String: (name: String, services: Set<String>)] = [:]
+
+        func claimEndpointIfActive(_ key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !stopped else { return false }
+            return seenEndpoints.insert(key).inserted
+        }
+
+        func trackAndStart(_ conn: NWConnection, on queue: DispatchQueue) {
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                conn.cancel()
+                return
+            }
+            activeConns.append(conn)
+            lock.unlock()
+            conn.start(queue: queue)
+        }
+
+        func untrack(_ conn: NWConnection) {
+            lock.lock()
+            activeConns.removeAll { $0 === conn }
+            lock.unlock()
+        }
+
+        func stopAndCancelAll() {
+            lock.lock()
+            stopped = true
+            let conns = activeConns
+            activeConns.removeAll()
+            lock.unlock()
+            for c in conns {
+                c.cancel()
+            }
+        }
 
         func record(ip: String, name: String, service: String) {
             lock.lock()
@@ -642,8 +685,6 @@ public enum LanScanner {
         let collector = BonjourCollector()
         let queue = DispatchQueue(label: "com.yellowdking.runnote.bonjour", attributes: .concurrent)
         var browsers: [NWBrowser] = []
-        var activeConns: [NWConnection] = []
-        let connLock = NSLock()
 
         for svcType in bonjourServiceTypes {
             let params = NWParameters()
@@ -651,13 +692,13 @@ public enum LanScanner {
             let browser = NWBrowser(for: .bonjour(type: svcType, domain: "local."), using: params)
             browser.browseResultsChangedHandler = { results, _ in
                 for res in results {
-                    guard case let .service(name, type, _, _) = res.endpoint else { continue }
+                    guard case let .service(name, type, domain, _) = res.endpoint else { continue }
+                    let dedupKey = "\(name)|\(type)|\(domain)"
+                    guard collector.claimEndpointIfActive(dedupKey) else { continue }
                     let conn = NWConnection(to: res.endpoint, using: .tcp)
-                    connLock.lock()
-                    activeConns.append(conn)
-                    connLock.unlock()
                     conn.stateUpdateHandler = { st in
-                        if case .ready = st {
+                        switch st {
+                        case .ready:
                             if let remote = conn.currentPath?.remoteEndpoint,
                                case let .hostPort(host, _) = remote {
                                 let rawHost = "\(host)".split(separator: "%").first.map(String.init) ?? "\(host)"
@@ -665,12 +706,16 @@ public enum LanScanner {
                                     collector.record(ip: rawHost, name: name, service: type)
                                 }
                             }
+                            collector.untrack(conn)
                             conn.cancel()
-                        } else if case .failed = st {
+                        case .failed, .cancelled:
+                            collector.untrack(conn)
                             conn.cancel()
+                        default:
+                            break
                         }
                     }
-                    conn.start(queue: queue)
+                    collector.trackAndStart(conn, on: queue)
                 }
             }
             browser.start(queue: queue)
@@ -679,11 +724,7 @@ public enum LanScanner {
 
         try? await Task.sleep(nanoseconds: UInt64(max(0.25, durationSec) * 1_000_000_000))
         for b in browsers { b.cancel() }
-        connLock.lock()
-        let conns = activeConns
-        activeConns.removeAll()
-        connLock.unlock()
-        for c in conns { c.cancel() }
+        collector.stopAndCancelAll()
         return collector.snapshot()
     }
 
