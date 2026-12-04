@@ -69,6 +69,7 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
     private var state = PersistedVaultSyncState()
     private var masterSeed: Data?
     private var localMetaKey: Data?
+    private var minSeenAtCache: Int64?
 
     init(vault: VaultManager) {
         self.vault = vault
@@ -79,11 +80,13 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
         state = PersistedVaultSyncState()
         masterSeed = nil
         localMetaKey = nil
+        minSeenAtCache = nil
     }
 
     private func ensureLoaded() throws {
         guard !loaded else { return }
         guard vault.isUnlocked else { throw VaultError.locked }
+        minSeenAtCache = nil
         if let raw = try? vault.loadSyncState(),
            let decoded = try? JSONDecoder().decode(PersistedVaultSyncState.self, from: raw) {
             state = decoded
@@ -198,7 +201,7 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
 
     func listAllDevices() async throws -> [DeviceCard] {
         try ensureLoaded()
-        return state.devices.values.sorted { $0.pairedAt < $1.pairedAt }
+        return state.devices.values.sorted { $0.deviceId < $1.deviceId }
     }
 
     func getDevice(_ deviceId: String) async throws -> DeviceCard? {
@@ -244,20 +247,110 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
     }
 
     func markSeenMsgId(_ msgId: String, createdAt: Int64, seenAt: Int64) async throws {
+        try markSeenMsgIdInternal(msgId, createdAt: createdAt, seenAt: seenAt)
+    }
+
+    internal func markSeenMsgIdInternal(
+        _ msgId: String,
+        createdAt: Int64,
+        seenAt: Int64,
+        nowSec: Int64? = nil,
+        minEntries: Int = defaultSeenMsgMinEntries,
+        maxEntries: Int = defaultSeenMsgMaxEntries,
+        persistToDisk: Bool = true
+    ) throws {
         try ensureLoaded()
         let id = msgId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prev = state.seenMsgs[id]
         state.seenMsgs[id] = SeenMsgEntry(msgId: id, createdAt: createdAt, seenAt: seenAt)
-        if state.seenMsgs.count > defaultSeenMsgMinEntries {
-            let cutoff = Int64(Date().timeIntervalSince1970) - defaultSeenMsgRetentionDays * 86_400
-            for entry in state.seenMsgs.values.sorted(by: { $0.seenAt < $1.seenAt }) {
-                if state.seenMsgs.count <= defaultSeenMsgMinEntries { break }
-                if entry.seenAt < cutoff {
-                    state.seenMsgs.removeValue(forKey: entry.msgId)
-                    if entry.createdAt > state.replayWatermarkTs { state.replayWatermarkTs = entry.createdAt }
+        if let p = prev, let curMin = minSeenAtCache, p.seenAt == curMin, seenAt > curMin {
+            minSeenAtCache = nil
+        } else if state.seenMsgs.count == 1 {
+            minSeenAtCache = seenAt
+        } else if let curMin = minSeenAtCache, seenAt < curMin {
+            minSeenAtCache = seenAt
+        }
+
+        if state.seenMsgs.count > minEntries {
+            let effNow = nowSec ?? Int64(Date().timeIntervalSince1970)
+            let cutoff = effNow - defaultSeenMsgRetentionDays * 86_400
+            let overMax = state.seenMsgs.count - maxEntries
+            var handledFastPath = false
+
+            if overMax <= 0 {
+                if minSeenAtCache == nil {
+                    var m: Int64?
+                    for e in state.seenMsgs.values {
+                        if m == nil || e.seenAt < m! { m = e.seenAt }
+                    }
+                    minSeenAtCache = m
                 }
+                if let m = minSeenAtCache, m >= cutoff {
+                    handledFastPath = true
+                }
+            } else if overMax == 1, let m = minSeenAtCache, m >= cutoff {
+                var victim: SeenMsgEntry?
+                var secondSeenAt: Int64?
+                for e in state.seenMsgs.values {
+                    if let v = victim {
+                        let isSmaller = (e.seenAt != v.seenAt)
+                            ? (e.seenAt < v.seenAt)
+                            : ((e.createdAt != v.createdAt) ? (e.createdAt < v.createdAt) : (e.msgId < v.msgId))
+                        if isSmaller {
+                            if secondSeenAt == nil || v.seenAt < secondSeenAt! { secondSeenAt = v.seenAt }
+                            victim = e
+                        } else if secondSeenAt == nil || e.seenAt < secondSeenAt! {
+                            secondSeenAt = e.seenAt
+                        }
+                    } else {
+                        victim = e
+                    }
+                }
+                if let v = victim {
+                    state.seenMsgs.removeValue(forKey: v.msgId)
+                    if v.createdAt > state.replayWatermarkTs {
+                        state.replayWatermarkTs = v.createdAt
+                    }
+                }
+                minSeenAtCache = secondSeenAt
+                handledFastPath = true
+            }
+
+            if !handledFastPath {
+                let sorted = state.seenMsgs.values.sorted {
+                    if $0.seenAt != $1.seenAt { return $0.seenAt < $1.seenAt }
+                    if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                    return $0.msgId < $1.msgId
+                }
+                var nextMin: Int64?
+                for entry in sorted {
+                    let needCapEvict = state.seenMsgs.count > maxEntries
+                    if !needCapEvict && state.seenMsgs.count <= minEntries {
+                        nextMin = entry.seenAt
+                        break
+                    }
+                    if needCapEvict || entry.seenAt < cutoff {
+                        state.seenMsgs.removeValue(forKey: entry.msgId)
+                        if entry.createdAt > state.replayWatermarkTs {
+                            state.replayWatermarkTs = entry.createdAt
+                        }
+                    } else {
+                        nextMin = entry.seenAt
+                        break
+                    }
+                }
+                minSeenAtCache = nextMin
             }
         }
-        try persist()
+
+        if persistToDisk {
+            try persist()
+        }
+    }
+
+    internal func debugSeenMsgState() throws -> (count: Int, minSeenAtCache: Int64?, watermark: Int64) {
+        try ensureLoaded()
+        return (state.seenMsgs.count, minSeenAtCache, state.replayWatermarkTs)
     }
 
     func getReplayWatermark() async throws -> Int64 { try ensureLoaded(); return state.replayWatermarkTs }
@@ -314,10 +407,23 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
     func putCheckpoint(_ cp: TransferCheckpoint) async throws {
         try ensureLoaded()
         let mk = try ensureMetaKey()
-        let k = cp.key.isEmpty ? TransferCheckpoint.buildKey(direction: cp.direction, msgId: cp.msgId, partId: cp.partId) : cp.key
+        if state.sealedCheckpoints.count > 256 {
+            let nowSec = Int64(Date().timeIntervalSince1970)
+            for k in Array(state.sealedCheckpoints.keys) {
+                guard let sealed = state.sealedCheckpoints[k],
+                      let existing = LocalMetaCacheCodec.openCheckpoint(localMetaKey32: mk, key: k, sealedB64u: sealed),
+                      existing.expiresAt <= 0 || existing.expiresAt >= nowSec else {
+                    state.sealedCheckpoints.removeValue(forKey: k)
+                    continue
+                }
+            }
+        }
+        let k = cp.key.isEmpty ? TransferCheckpoint.buildKey(direction: cp.direction, msgId: msgIdForCheckpoint(cp), partId: cp.partId) : cp.key
         state.sealedCheckpoints[k] = try LocalMetaCacheCodec.sealCheckpoint(localMetaKey32: mk, cp: cp)
         try persist()
     }
+
+    private func msgIdForCheckpoint(_ cp: TransferCheckpoint) -> String { cp.msgId }
 
     func deleteCheckpoint(direction: String, msgId: String, partId: Int) async throws {
         try ensureLoaded()
