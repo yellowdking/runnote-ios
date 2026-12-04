@@ -1,3 +1,58 @@
+  stage.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      const rect = stage.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      if (e.ctrlKey || e.metaKey) {
+        const factor = Math.exp(-e.deltaY * 0.0018);
+        zoomAround(state.viewport.zoom * factor, sx, sy);
+      } else {
+        state.viewport.x = round1(state.viewport.x - e.deltaX);
+        state.viewport.y = round1(state.viewport.y - e.deltaY);
+        applyViewportTransform();
+      }
+    },
+    { passive: false }
+  );
+
+  function zoomAround(newZoom, sx, sy) {
+    const clamped = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
+    const ratio = clamped / state.viewport.zoom;
+    state.viewport.x = round1(sx - (sx - state.viewport.x) * ratio);
+    state.viewport.y = round1(sy - (sy - state.viewport.y) * ratio);
+    state.viewport.zoom = round2(clamped);
+    applyViewportTransform();
+  }
+
+  function zoomBy(factor) {
+    const rect = stage.getBoundingClientRect();
+    zoomAround(state.viewport.zoom * factor, rect.width / 2, rect.height / 2);
+  }
+
+  function centerOnRoot() {
+    const rect = stage.getBoundingClientRect();
+    state.viewport.x = round1(rect.width / 2);
+    state.viewport.y = round1((rect.height - 40) / 2);
+    applyViewportTransform();
+  }
+
+  function computeGraphBounds() {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const info of layoutMap.values()) {
+      minX = Math.min(minX, info.x);
+      minY = Math.min(minY, info.y);
+      maxX = Math.max(maxX, info.x + info.w);
+      maxY = Math.max(maxY, info.y + info.h);
+    }
+    if (!Number.isFinite(minX)) return { x: -100, y: -60, w: 200, h: 120 };
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }
+
   function fitToView() {
     const rect = stage.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
@@ -84,7 +139,8 @@
   }
 
   const onKeyDown = (e) => {
-    if (!container.isConnected) return;
+    if (!container.isConnected || destroyed) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (editingId) return;
     if (isExternalInputFocused()) return;
@@ -222,7 +278,7 @@
         .map((ln, idx) => `<tspan x="${round1(tx)}" y="${round1(startY + idx * info.metrics.lh)}">${escapeXml(ln)}</tspan>`)
         .join('');
       parts.push(
-        `<text fill="${textFill}" font-size="${info.metrics.fontSize}" font-weight="${fw}" text-anchor="${anchor}" font-family="Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif">${tspans}</text>`
+        `<text fill="${textFill}" font-size="${info.metrics.fontSize}" font-weight="${fw}" text-anchor="${anchor}" font-family="${SVG_FONT_SANS}">${tspans}</text>`
       );
 
       // Collapsed badge
@@ -231,7 +287,7 @@
         const by = info.cy - 10;
         parts.push(`<rect x="${round1(bx)}" y="${round1(by)}" width="24" height="20" rx="10" fill="${col}"/>`);
         parts.push(
-          `<text x="${round1(bx + 12)}" y="${round1(info.cy + 4)}" fill="#FCFBF8" font-size="11" font-weight="600" text-anchor="middle" font-family="Microsoft YaHei UI, Segoe UI, sans-serif">+${info.hiddenDescendantCount}</text>`
+          `<text x="${round1(bx + 12)}" y="${round1(info.cy + 4)}" fill="#FCFBF8" font-size="11" font-weight="600" text-anchor="middle" font-family="${SVG_FONT_SANS}">+${info.hiddenDescendantCount}</text>`
         );
       }
     }
@@ -355,7 +411,7 @@
         c.fillStyle = col;
         c.fill();
         c.fillStyle = '#FCFBF8';
-        c.font = '600 11px "Microsoft YaHei UI", "Segoe UI", sans-serif';
+        c.font = `600 11px ${CANVAS_FONT_SANS}`;
         c.textAlign = 'center';
         c.textBaseline = 'middle';
         c.fillText(`+${info.hiddenDescendantCount}`, bx + 12, info.cy + 0.5);
@@ -417,6 +473,12 @@
   /* ---------- Public Contract Methods ---------- */
 
   function getContent() {
+    const nodesOut = deepClone(state.nodes);
+    if (editingId && nodesOut[editingId]) {
+      const liveVal = editingInputEl ? editingInputEl.value : state.nodes[editingId]?.text;
+      const cleaned = String(liveVal ?? '').trim();
+      nodesOut[editingId].text = cleaned || editingPrevText || '新主题';
+    }
     return {
       layout: state.layout,
       viewport: {
@@ -425,7 +487,7 @@
         zoom: round2(state.viewport.zoom),
       },
       rootId: state.rootId,
-      nodes: deepClone(state.nodes),
+      nodes: nodesOut,
     };
   }
 
@@ -446,10 +508,16 @@
   }
 
   function destroy() {
+    if (editingId) {
+      commitInlineEdit(editingInputEl ? editingInputEl.value : editingPrevText, false, false);
+    }
+    destroyed = true;
     cleanupDrag();
     resizeObserver.disconnect();
     window.removeEventListener('pointermove', onWindowPointerMove);
     window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
+    window.removeEventListener('blur', onWindowPointerCancel);
     window.removeEventListener('keydown', onKeyDown);
     document.removeEventListener('click', onDocClick);
     container.innerHTML = '';
@@ -473,6 +541,7 @@
   rebuildAndRender();
   updateCompactLayout();
   requestAnimationFrame(() => {
+    if (destroyed) return;
     updateCompactLayout();
     if (state.viewport.x === 0 && state.viewport.y === 0 && state.viewport.zoom === 1) {
       fitToView();
