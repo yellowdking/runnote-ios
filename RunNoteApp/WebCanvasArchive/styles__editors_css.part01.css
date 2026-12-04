@@ -1,3 +1,5 @@
+  display: inline-block;
+  max-width: 100%;
   transition: border-color var(--dur-fast) var(--ease-run), box-shadow var(--dur-fast) var(--ease-run);
 }
 
@@ -25,6 +27,7 @@
   border: 2px dashed var(--accent);
   background: var(--bg-pill);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -195,6 +198,7 @@
   right: 18px;
   background: var(--bg-pill);
   backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--border-soft);
   box-shadow: var(--shadow-sm);
 }
@@ -420,6 +424,7 @@
   position: relative;
   overflow: hidden;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .ocr-crop-canvas-box {
@@ -563,8 +568,3 @@
   border-radius: var(--radius-card);
   background: var(--bg-inset);
   border: 1px solid var(--border-soft);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  user-select: none;
