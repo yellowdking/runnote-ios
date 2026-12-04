@@ -391,28 +391,39 @@ public enum PdfZoneProcessor {
                 if Task.isCancelled {
                     return MultiZoneRecognizeResult(ok: false, processedPages: completed, error: "已取消", code: "CANCELLED")
                 }
-                guard let pdfPage = doc.page(at: origPage - 1),
-                      let pageCG = renderUprightPageCGImage(pdfPage, maxEdge: 2200) else {
+                // Render upright `CGImage` and encode JPEG zone crops inside an `autoreleasepool` so
+                // full-page CoreGraphics bitmaps are immediately reclaimed before awaiting network OCR!
+                let pageCrops: (mCrop: Data?, hCrop: Data?, fCrop: Data?)? = autoreleasepool {
+                    guard let pdfPage = doc.page(at: origPage - 1),
+                          let pageCG = renderUprightPageCGImage(pdfPage, maxEdge: 2200) else {
+                        return nil
+                    }
+                    let pageSize = uprightPageSize(for: pdfPage)
+                    let isLandscapeFoldout = pageSize.width > pageSize.height * 1.05
+                    let shouldMirror = zones.mirrorEven && (origPage % 2 == 0) && !isLandscapeFoldout
+
+                    func effectiveRect(_ r: NormalizedRect?) -> NormalizedRect? {
+                        guard let r else { return nil }
+                        return shouldMirror ? r.mirroredHorizontally() : r
+                    }
+
+                    let mCrop = effectiveRect(cleanMain).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
+                    let hCrop = effectiveRect(cleanHeader).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
+                    let fCrop = effectiveRect(cleanFooter).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
+                    return (mCrop, hCrop, fCrop)
+                }
+
+                guard let crops = pageCrops else {
                     completed += 1
                     onProgress?(completed, totalSelected)
                     continue
-                }
-
-                let pageSize = uprightPageSize(for: pdfPage)
-                let isLandscapeFoldout = pageSize.width > pageSize.height * 1.05
-                let shouldMirror = zones.mirrorEven && (origPage % 2 == 0) && !isLandscapeFoldout
-
-                func effectiveRect(_ r: NormalizedRect?) -> NormalizedRect? {
-                    guard let r else { return nil }
-                    return shouldMirror ? r.mirroredHorizontally() : r
                 }
 
                 var pageMain = ZoneTextPair()
                 var pageHdr = ""
                 var pageFtr = ""
 
-                if let mRect = effectiveRect(cleanMain),
-                   let cropData = cropPageCGImageToJpeg(pageCG, rect: mRect) {
+                if let cropData = crops.mCrop {
                     let mdRes = await OcrClient.recognize(
                         imageBytes: cropData,
                         mime: "image/jpeg",
@@ -433,8 +444,7 @@ public enum PdfZoneProcessor {
                     }
                 }
 
-                if let hRect = effectiveRect(cleanHeader),
-                   let cropData = cropPageCGImageToJpeg(pageCG, rect: hRect) {
+                if let cropData = crops.hCrop {
                     let hRes = await OcrClient.recognize(
                         imageBytes: cropData,
                         mime: "image/jpeg",
@@ -450,8 +460,7 @@ public enum PdfZoneProcessor {
                     }
                 }
 
-                if let fRect = effectiveRect(cleanFooter),
-                   let cropData = cropPageCGImageToJpeg(pageCG, rect: fRect) {
+                if let cropData = crops.fCrop {
                     let fRes = await OcrClient.recognize(
                         imageBytes: cropData,
                         mime: "image/jpeg",
