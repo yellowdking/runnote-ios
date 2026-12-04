@@ -87,6 +87,8 @@ public struct SyncCenterSheet: View {
     @State private var statusHint: String = ""
     @State private var busy: Bool = false
     @State private var showScanner: Bool = false
+    @State private var sessionGeneration: UInt64 = 0
+    @State private var activeSessionTask: Task<Void, Never>?
 
     public init(initialNote: NoteSummary? = nil) {
         self.initialNote = initialNote
@@ -138,7 +140,7 @@ public struct SyncCenterSheet: View {
                 .padding(16)
             }
             .background(palette.bgApp.ignoresSafeArea())
-            .navigationTitle(initialNote != nil ? "分享 · \(initialNote?.title ?? "")" : "多端同步")
+            .navigationTitle(sheetNavigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -184,7 +186,16 @@ public struct SyncCenterSheet: View {
         return "\(digits[..<idx]) \(digits[idx...])"
     }
 
+    private var sheetNavigationTitle: String {
+        guard let initialNote else { return "多端同步" }
+        let trimmed = initialNote.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "分享" : "分享 · \(trimmed)"
+    }
+
     private func cancelCurrentSession() {
+        sessionGeneration &+= 1
+        activeSessionTask?.cancel()
+        activeSessionTask = nil
         sasCoordinator.resetSession()
         viewModel.syncBridge.cancelActiveRoom()
         activeOffer = nil
@@ -260,7 +271,7 @@ public struct SyncCenterSheet: View {
             }
 
             if relayChoice == "custom" {
-                TextField("粘贴 synctool://relay?... 中继链接", text: $customUriInput)
+                TextField("粘贴中继链接", text: $customUriInput)
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -295,7 +306,7 @@ public struct SyncCenterSheet: View {
                 .disabled(busy)
 
                 DeployCommandGuideBox(
-                    title: "自建中转部署命令（Docker，放行 TCP 54843）",
+                    title: "自建部署命令",
                     command: SyncBridge.relayDeployCommand
                 ) {
                     UIPasteboard.general.string = SyncBridge.relayDeployCommand
@@ -462,6 +473,7 @@ public struct SyncCenterSheet: View {
 
     @ViewBuilder
     private func sendNoteSection(_ note: NoteSummary) -> some View {
+        let liveNote = viewModel.notes.first(where: { $0.id == note.id }) ?? note
         VStack(alignment: .leading, spacing: 12) {
             if devices.isEmpty {
                 VStack(spacing: 10) {
@@ -490,7 +502,7 @@ public struct SyncCenterSheet: View {
                     .foregroundStyle(palette.textPrimary)
 
                 ForEach(devices) { dev in
-                    let isAutoPush = note.syncedPeers.first(where: { $0.deviceId == dev.deviceId })?.autoPush ?? false
+                    let isAutoPush = liveNote.syncedPeers.first(where: { $0.deviceId == dev.deviceId })?.autoPush ?? false
                     VStack(spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -890,6 +902,22 @@ public struct SyncCenterSheet: View {
     }
 
     private func runPing() async {
+        if relayChoice == "custom" {
+            let draftUri = customUriInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !draftUri.isEmpty {
+                pingStatusText = "测试中…"
+                let res = await viewModel.syncBridge.pingRelayDraft(rawUri: draftUri)
+                pingOk = res.ok
+                pingStatusText = res.ok
+                    ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
+                    : (res.error.isEmpty ? "连接失败" : res.error)
+                return
+            } else if relayStatus?.mode != .custom {
+                pingOk = false
+                pingStatusText = "请粘贴中继链接"
+                return
+            }
+        }
         pingStatusText = "测试中…"
         let res = await viewModel.syncBridge.ping()
         pingOk = res.ok
@@ -899,104 +927,138 @@ public struct SyncCenterSheet: View {
     }
 
     private func startPairOffer(mode: Int) {
+        activeSessionTask?.cancel()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         sasCoordinator.resetSession()
         busy = true
         offerIsOneshot = false
         incomingLivePreview = nil
         statusHint = ""
         let coordinator = sasCoordinator
-        Task {
+        activeSessionTask = Task {
             do {
                 let dev = try await viewModel.syncBridge.pairOffer(
                     mode: mode,
                     deviceLabel: deviceLabel,
                     includeRelay: true,
                     onOfferReady: { info in
-                        await MainActor.run { activeOffer = info }
+                        await MainActor.run {
+                            guard sessionGeneration == gen else { return }
+                            activeOffer = info
+                        }
                     },
                     onSasInputRequired: {
                         try await coordinator.requestInitiatorInput()
                     },
                     onSasDisplay: { sas in
-                        await MainActor.run { coordinator.showResponderCode(sas) }
+                        await MainActor.run {
+                            guard sessionGeneration == gen else { return }
+                            coordinator.showResponderCode(sas)
+                        }
                     }
                 )
+                guard sessionGeneration == gen else { return }
                 activeOffer = nil
                 coordinator.resetSession()
                 statusHint = "已配对：\(dev.label)"
                 await refreshAll()
             } catch {
+                guard sessionGeneration == gen else { return }
                 activeOffer = nil
                 coordinator.resetSession()
                 if !(error is CancellationError) {
                     statusHint = error.localizedDescription
                 }
             }
-            busy = false
+            if sessionGeneration == gen {
+                busy = false
+            }
         }
     }
 
     private func startOneshotOffer(noteId: String, mode: Int) {
+        activeSessionTask?.cancel()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         sasCoordinator.resetSession()
         busy = true
         offerIsOneshot = true
         incomingLivePreview = nil
         statusHint = ""
         let coordinator = sasCoordinator
-        Task {
+        activeSessionTask = Task {
             do {
                 _ = try await viewModel.syncBridge.sendOneShotOffer(
                     noteId: noteId,
                     mode: mode,
                     includeRelay: true,
                     onOfferReady: { info in
-                        await MainActor.run { activeOffer = info }
+                        await MainActor.run {
+                            guard sessionGeneration == gen else { return }
+                            activeOffer = info
+                        }
                     },
                     onSasInputRequired: {
                         try await coordinator.requestInitiatorInput()
                     }
                 )
+                guard sessionGeneration == gen else { return }
                 activeOffer = nil
                 coordinator.resetSession()
                 statusHint = "已发送"
             } catch {
+                guard sessionGeneration == gen else { return }
                 activeOffer = nil
                 coordinator.resetSession()
                 if !(error is CancellationError) {
                     statusHint = error.localizedDescription
                 }
             }
-            busy = false
+            if sessionGeneration == gen {
+                busy = false
+            }
         }
     }
 
     private func submitSmartAccept(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        activeSessionTask?.cancel()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         sasCoordinator.resetSession()
         busy = true
         incomingLivePreview = nil
         lastReceivedNote = nil
         statusHint = "正在连接…"
         let coordinator = sasCoordinator
-        Task {
+        activeSessionTask = Task {
             do {
                 let outcome = try await viewModel.syncBridge.acceptSmartInput(
                     rawInput: trimmed,
                     deviceLabel: deviceLabel,
                     onSasDisplay: { sas in
-                        await MainActor.run { coordinator.showResponderCode(sas) }
+                        await MainActor.run {
+                            guard sessionGeneration == gen else { return }
+                            coordinator.showResponderCode(sas)
+                        }
                     },
                     onManifestReady: { title, ntype in
                         await MainActor.run {
+                            guard sessionGeneration == gen else { return }
                             coordinator.clearResponderCode()
                             incomingLivePreview = LiveIncomingPreview(title: title, noteType: ntype)
                         }
                     },
                     onStatusHint: { hint in
-                        await MainActor.run { statusHint = hint }
+                        await MainActor.run {
+                            guard sessionGeneration == gen else { return }
+                            statusHint = hint
+                        }
                     }
                 )
+                guard sessionGeneration == gen else { return }
                 coordinator.resetSession()
                 incomingLivePreview = nil
                 smartInputText = ""
@@ -1017,13 +1079,16 @@ public struct SyncCenterSheet: View {
                 viewModel.refreshNotes()
                 await refreshAll()
             } catch {
+                guard sessionGeneration == gen else { return }
                 coordinator.resetSession()
                 incomingLivePreview = nil
                 if !(error is CancellationError) {
                     statusHint = error.localizedDescription
                 }
             }
-            busy = false
+            if sessionGeneration == gen {
+                busy = false
+            }
         }
     }
 }
