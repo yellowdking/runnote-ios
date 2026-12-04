@@ -532,7 +532,16 @@ public final class SyncBridge: @unchecked Sendable {
             let client = try await resolveClient()
             try await client.revokeDevice(deviceId: cleanId)
         } catch {
-            try? await keyStore.deleteDevice(cleanId)
+            if var card = try? await keyStore.getDevice(cleanId) {
+                if !card.inboundTokenId.isEmpty {
+                    card.revoked = true
+                    card.pendingTokenDelete = true
+                    try? await keyStore.putDevice(card)
+                    try? await keyStore.addPendingTokenDelete(card.inboundTokenId)
+                } else {
+                    try? await keyStore.deleteDevice(cleanId)
+                }
+            }
         }
         try? await keyStore.clearDeviceActivityMeta(cleanId)
         try? vault.clearAutoPushForPeer(peerId: cleanId)
