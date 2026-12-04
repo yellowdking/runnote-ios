@@ -8,6 +8,7 @@ public struct SearchSheet: View {
 
     @State private var query: String = ""
     @State private var results: [SearchResult] = []
+    @State private var searchTask: Task<Void, Never>?
 
     public init() {}
 
@@ -107,12 +108,26 @@ public struct SearchSheet: View {
                 }
             }
             .onChange(of: query) { next in
+                searchTask?.cancel()
                 let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if clean.isEmpty {
                     results = []
-                } else {
-                    results = (try? viewModel.vault.searchNotes(query: clean)) ?? []
+                    return
                 }
+                let vault = viewModel.vault
+                searchTask = Task {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled else { return }
+                    let found = await Task.detached(priority: .userInitiated) {
+                        (try? vault.searchNotes(query: clean)) ?? []
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    results = found
+                }
+            }
+            .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
             }
         }
     }
