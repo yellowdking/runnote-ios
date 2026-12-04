@@ -1,3 +1,17 @@
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0;
+  gap: 3px;
+  z-index: 40;
+  transition: width 220ms var(--topo-ease), padding 220ms var(--topo-ease), max-height 220ms var(--topo-ease), border-radius 220ms var(--topo-ease);
+}
+.rn-topo-dock.is-collapsed {
+  width: 42px;
+  max-height: 42px;
+  padding: 0;
+  justify-content: center;
+}
+.rn-topo-dock-list {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -322,6 +336,18 @@
   font-variant-numeric: tabular-nums;
   font-size: 12px;
 }
+.rn-topo-select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%235B6862' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+}
+.rn-topo-root[data-theme="dark"] .rn-topo-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%239FB0A7' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+}
 .rn-topo-textarea {
   resize: vertical;
   min-height: 58px;
@@ -542,29 +568,3 @@
   background: var(--topo-pill);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--topo-border);
-  box-shadow: var(--topo-shadow), var(--topo-glaze);
-  z-index: 46;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 180ms var(--topo-ease), transform 200ms var(--topo-ease);
-}
-.rn-topo-scan-popover.is-open {
-  opacity: 1;
-  pointer-events: auto;
-  transform: translateX(-50%) translateY(0) scale(1);
-}
-.rn-topo-scan-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 11px 14px 9px;
-  border-bottom: 1px solid var(--topo-border);
-}
-.rn-topo-scan-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  font-weight: 600;
