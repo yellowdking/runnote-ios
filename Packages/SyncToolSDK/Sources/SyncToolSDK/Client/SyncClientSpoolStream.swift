@@ -204,7 +204,12 @@ private func ensureSafeRealDir(_ dir: URL) throws {
     var st = Darwin.stat()
     if dir.path.withCString({ Darwin.lstat($0, &st) }) == 0 {
         guard (st.st_mode & S_IFMT) == S_IFDIR else { throw SyncError(code: .errStorageIo, message: "temp directory must be a real directory, not a symlink") }
-    } else if (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) == nil { throw SyncError(code: .errStorageIo, message: "create temp directory failed") }
+    } else if (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) == nil {
+        throw SyncError(code: .errStorageIo, message: "create temp directory failed")
+    }
+    #if os(iOS)
+    try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: dir.path)
+    #endif
 }
 
 private func verifyExistingFileSha256(_ url: URL, expectedSize: Int64, expectedShaHex: String) -> Bool {
