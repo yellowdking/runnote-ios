@@ -221,13 +221,38 @@ public final class SyncBridge: @unchecked Sendable {
     private var cachedClient: SyncClient?
     private var cachedRelayUri: String = ""
     private var cachedDeviceLabel: String = ""
-    private var activeRoomCancel: (@Sendable () -> Void)?
+    private var cachedEpoch: UInt64 = 0
+    private var inFlightResolve: (id: UUID, uri: String, label: String, epoch: UInt64, task: Task<SyncClient, Error>)?
+    private var activeRoomEntry: (token: UUID, cancel: @Sendable () -> Void)?
     private var lastInactivePruneEpoch: Int64 = 0
 
     public init(vault: VaultManager, tempDir: URL? = nil) {
         self.vault = vault
         self.keyStore = VaultSyncKeyStore(vault: vault)
         self.tempDir = tempDir
+        if tempDir == nil {
+            Self.sweepStaleSyncTempDirs()
+        }
+    }
+
+    internal static func sweepStaleSyncTempDirs(
+        in baseTmp: URL = FileManager.default.temporaryDirectory,
+        maxAgeSec: TimeInterval = 3600
+    ) {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-max(0, maxAgeSec))
+        guard let entries = try? fm.contentsOfDirectory(
+            at: baseTmp,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for url in entries where url.lastPathComponent.hasPrefix("synctool-tmp-") {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            guard vals?.isDirectory == true else { continue }
+            if maxAgeSec <= 0 || (vals?.contentModificationDate ?? .distantPast) <= cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     // MARK: - Sealed Built-in Relay Unsealing
@@ -334,44 +359,102 @@ public final class SyncBridge: @unchecked Sendable {
             }
         }
 
+        let curEpoch = vault.stateEpoch
         lockObj.lock()
-        if let existing = cachedClient, cachedRelayUri == targetUri, cachedDeviceLabel == effLabel {
+        if let existing = cachedClient,
+           cachedRelayUri == targetUri,
+           cachedDeviceLabel == effLabel,
+           cachedEpoch == curEpoch {
             lockObj.unlock()
             return existing
         }
+        if let inflight = inFlightResolve,
+           inflight.uri == targetUri,
+           inflight.label == effLabel,
+           inflight.epoch == curEpoch {
+            let joinedTask = inflight.task
+            lockObj.unlock()
+            return try await joinedTask.value
+        }
+
         let stale = cachedClient
         cachedClient = nil
+        cachedRelayUri = ""
+        cachedDeviceLabel = ""
+        cachedEpoch = 0
+        let prevInflight = inFlightResolve
+        let resolveId = UUID()
+        let ks = self.keyStore
+        let tmp = self.tempDir
+        let buildTask = Task<SyncClient, Error> {
+            if let s = stale { await s.close() }
+            let profile = try SyncUri.parseRelayUri(targetUri)
+            try await ks.saveRelayProfile(profile)
+            return try SyncClient(
+                relay: profile,
+                keyStore: ks,
+                appId: NoteParcelCodec.appId,
+                deviceLabel: effLabel,
+                platform: "ios",
+                tempDir: tmp
+            )
+        }
+        inFlightResolve = (resolveId, targetUri, effLabel, curEpoch, buildTask)
         lockObj.unlock()
-        if let s = stale { await s.close() }
+        prevInflight?.task.cancel()
 
-        let profile = try SyncUri.parseRelayUri(targetUri)
-        try await keyStore.saveRelayProfile(profile)
-        let fresh = try SyncClient(
-            relay: profile,
-            keyStore: keyStore,
-            appId: NoteParcelCodec.appId,
-            deviceLabel: effLabel,
-            platform: "ios",
-            tempDir: tempDir
-        )
-        lockObj.lock()
-        cachedClient = fresh
-        cachedRelayUri = targetUri
-        cachedDeviceLabel = effLabel
-        lockObj.unlock()
-        return fresh
+        do {
+            let fresh = try await buildTask.value
+            var evicted: SyncClient?
+            var accepted = false
+            lockObj.lock()
+            if inFlightResolve?.id == resolveId {
+                inFlightResolve = nil
+                if vault.isUnlocked && vault.stateEpoch == curEpoch {
+                    if let prev = cachedClient, prev !== fresh {
+                        evicted = prev
+                    }
+                    cachedClient = fresh
+                    cachedRelayUri = targetUri
+                    cachedDeviceLabel = effLabel
+                    cachedEpoch = curEpoch
+                    accepted = true
+                }
+            }
+            lockObj.unlock()
+
+            if let ev = evicted {
+                await ev.close()
+            }
+            if !accepted {
+                await fresh.close()
+                throw vault.isUnlocked ? CancellationError() : VaultError.locked
+            }
+            return fresh
+        } catch {
+            lockObj.lock()
+            if inFlightResolve?.id == resolveId {
+                inFlightResolve = nil
+            }
+            lockObj.unlock()
+            throw error
+        }
     }
 
     private func invalidateCachedClient() async {
-        let stale: SyncClient? = {
+        let (stale, inflight): (SyncClient?, Task<SyncClient, Error>?) = {
             lockObj.lock()
             defer { lockObj.unlock() }
             let c = cachedClient
+            let inf = inFlightResolve?.task
             cachedClient = nil
             cachedRelayUri = ""
             cachedDeviceLabel = ""
-            return c
+            cachedEpoch = 0
+            inFlightResolve = nil
+            return (c, inf)
         }()
+        inflight?.cancel()
         if let s = stale { await s.close() }
     }
 
@@ -507,12 +590,39 @@ public final class SyncBridge: @unchecked Sendable {
         }
     }
 
+    public func pingRelayDraft(rawUri: String) async -> RelayPingResult {
+        let extracted = Self.extractRelayUri(rawUri)
+        guard !extracted.isEmpty else {
+            return RelayPingResult(ok: false, error: "链接格式不正确")
+        }
+        do {
+            let profile = try SyncUri.parseRelayUri(extracted)
+            let tempClient = try SyncClient(
+                relay: profile,
+                keyStore: MemoryKeyStore(),
+                appId: NoteParcelCodec.appId,
+                deviceLabel: Self.defaultDeviceLabel,
+                platform: "ios",
+                tempDir: tempDir
+            )
+            defer {
+                Task { await tempClient.close() }
+            }
+            let pong = try await tempClient.ping()
+            let ms = max(1, pong.rttMs)
+            return RelayPingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
+        } catch {
+            let mapped = Self.mapError(error, fallback: "无法连接中继服务")
+            return RelayPingResult(ok: false, error: mapped.message)
+        }
+    }
+
     // MARK: - Device Management & 7-Day Inactive Auto-Prune
 
     public var hasActiveRoomSession: Bool {
         lockObj.lock()
         defer { lockObj.unlock() }
-        return activeRoomCancel != nil
+        return activeRoomEntry != nil
     }
 
     public func listDevices(pruneBeforeListing: Bool = true) async -> [PairedDevice] {
@@ -639,7 +749,8 @@ public final class SyncBridge: @unchecked Sendable {
 
         if isCtrl, let itemId = silentBurnItemId, !itemId.isEmpty, let cli = client {
             do {
-                _ = try await cli.fetchParcel(itemId: itemId, appId: NoteParcelCodec.appId, autoAck: false)
+                let ctrlParcel = try await cli.fetchParcel(itemId: itemId, appId: NoteParcelCodec.appId, autoAck: false)
+                ctrlParcel.cleanupTempFiles()
                 try? await cli.ackItem(itemId: itemId)
             } catch {
                 try? await cli.ackItem(itemId: itemId)
@@ -650,19 +761,26 @@ public final class SyncBridge: @unchecked Sendable {
 
     // MARK: - Pairing, One-Shot Send & Smart Accept
 
+    internal func runCancellableRoomForTesting<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await runCancellableRoom(operation)
+    }
+
     private func runCancellableRoom<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let roomToken = UUID()
         let task = Task<T, Error> {
             try await operation()
         }
         lockObj.lock()
-        let prevCancel = activeRoomCancel
-        activeRoomCancel = { task.cancel() }
+        let prevCancel = activeRoomEntry?.cancel
+        activeRoomEntry = (roomToken, { task.cancel() })
         lockObj.unlock()
         prevCancel?()
 
         defer {
             lockObj.lock()
-            activeRoomCancel = nil
+            if activeRoomEntry?.token == roomToken {
+                activeRoomEntry = nil
+            }
             lockObj.unlock()
         }
         do {
@@ -850,6 +968,7 @@ public final class SyncBridge: @unchecked Sendable {
                 return .paired(device: pairedDevice, pulledNotes: pulled)
 
             case .received(let parcel):
+                defer { parcel.cleanupTempFiles() }
                 _ = await self.applyAuthenticatedManifestMeta(manifest: parcel.manifest, client: nil, silentBurnItemId: nil)
                 let senderId = parcel.manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !senderId.isEmpty, let existing = try? await self.keyStore.getDevice(senderId), !existing.revoked {
@@ -998,6 +1117,7 @@ public final class SyncBridge: @unchecked Sendable {
                     appId: NoteParcelCodec.appId,
                     autoAck: false
                 )
+                defer { parcel.cleanupTempFiles() }
                 let isControl = await applyAuthenticatedManifestMeta(
                     manifest: parcel.manifest,
                     client: nil,
@@ -1039,6 +1159,7 @@ public final class SyncBridge: @unchecked Sendable {
                 appId: NoteParcelCodec.appId,
                 autoAck: false
             )
+            defer { parcel.cleanupTempFiles() }
             let isControl = await applyAuthenticatedManifestMeta(
                 manifest: parcel.manifest,
                 client: nil,
@@ -1069,10 +1190,10 @@ public final class SyncBridge: @unchecked Sendable {
 
     public func cancelActiveRoom() {
         lockObj.lock()
-        let cancel = activeRoomCancel
-        activeRoomCancel = nil
+        let entry = activeRoomEntry
+        activeRoomEntry = nil
         lockObj.unlock()
-        cancel?()
+        entry?.cancel()
     }
 
     public func handleSceneDidEnterBackground() {
@@ -1089,19 +1210,24 @@ public final class SyncBridge: @unchecked Sendable {
 
     public func lock() {
         cancelActiveRoom()
+        let lockEpoch = vault.stateEpoch
         let ks = keyStore
-        let stale: SyncClient? = {
+        let (stale, inflight): (SyncClient?, Task<SyncClient, Error>?) = {
             lockObj.lock()
             defer { lockObj.unlock() }
             let c = cachedClient
+            let inf = inFlightResolve?.task
             cachedClient = nil
             cachedRelayUri = ""
             cachedDeviceLabel = ""
-            return c
+            cachedEpoch = 0
+            inFlightResolve = nil
+            return (c, inf)
         }()
+        inflight?.cancel()
         Task {
+            await ks.wipeMemory(upToEpoch: lockEpoch)
             if let s = stale { await s.close() }
-            await ks.wipeMemory()
         }
     }
 
