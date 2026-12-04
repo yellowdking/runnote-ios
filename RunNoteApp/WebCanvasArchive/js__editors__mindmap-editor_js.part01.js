@@ -1,3 +1,6 @@
+  return Math.max(lo, Math.min(hi, v));
+}
+
 function round1(n) {
   return Math.round(n * 10) / 10;
 }
@@ -148,10 +151,10 @@ function wrapText(text, font, maxTextWidth) {
 function measureNodeBox(text, depth) {
   const cfg =
     depth === 0
-      ? { font: '600 16.5px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif', fontSize: 16.5, lh: 23.5, padX: 46, padY: 26, minW: 126, maxTextW: 214, extraDot: 0, radius: 16 }
+      ? { font: `600 16.5px ${CANVAS_FONT_SANS}`, fontSize: 16.5, lh: 23.5, padX: 46, padY: 26, minW: 126, maxTextW: 214, extraDot: 0, radius: 16 }
       : depth === 1
-      ? { font: '500 14.5px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif', fontSize: 14.5, lh: 21, padX: 34, padY: 18, minW: 92, maxTextW: 184, extraDot: 15, radius: 13 }
-      : { font: '400 13.5px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif', fontSize: 13.5, lh: 19.6, padX: 28, padY: 13, minW: 72, maxTextW: 176, extraDot: 14, radius: 12 };
+      ? { font: `500 14.5px ${CANVAS_FONT_SANS}`, fontSize: 14.5, lh: 21, padX: 34, padY: 18, minW: 92, maxTextW: 184, extraDot: 15, radius: 13 }
+      : { font: `400 13.5px ${CANVAS_FONT_SANS}`, fontSize: 13.5, lh: 19.6, padX: 28, padY: 13, minW: 72, maxTextW: 176, extraDot: 14, radius: 12 };
 
   const { lines, maxLineWidth } = wrapText(text || '新主题', cfg.font, cfg.maxTextW);
   const w = Math.ceil(Math.max(cfg.minW, maxLineWidth + cfg.padX + cfg.extraDot));
@@ -223,7 +226,10 @@ export function createEditor(container, note, ctx = {}) {
   let selectedId = state.rootId;
   let editingId = null;
   let editingPrevText = '';
+  let editingInputEl = null;
+  let editingDirty = false;
   let openPopover = null; // null | 'color' | 'help'
+  let destroyed = false;
 
   // Layout cache
   let layoutMap = new Map(); // id -> { id, node, x, y, w, h, cx, cy, depth, side, colorId, visibleChildren, totalChildren, hiddenDescendantCount, metrics }
@@ -319,7 +325,7 @@ export function createEditor(container, note, ctx = {}) {
     <div><span class="rn-mm-kbd">Enter</span>添加同级节点</div>
     <div><span class="rn-mm-kbd">Space</span>或双击编辑文字</div>
     <div><span class="rn-mm-kbd">方向键</span>在节点间导航</div>
-    <div><span class="rn-mm-kbd">Del</span>删除选中分支</div>
+    <div><span class="rn-mm-kbd">${IS_MAC ? '⌫' : 'Del'}</span>删除选中分支</div>
     <div><span class="rn-mm-kbd">拖拽节点</span>重挂父节点</div>
   `;
   root.appendChild(helpPopover);
@@ -354,11 +360,11 @@ export function createEditor(container, note, ctx = {}) {
   toolbar.appendChild(sep());
   toolbar.appendChild(makeBtn('color', ICONS.palette, '配色', '分支配色'));
   toolbar.appendChild(makeBtn('layout', ICONS.layoutBalanced, '左右均衡', '切换排版：左右均衡 / 向右树'));
-  toolbar.appendChild(makeBtn('fit', ICONS.fit, '', '居中适配视图 (Ctrl+0)'));
+  toolbar.appendChild(makeBtn('fit', ICONS.fit, '', IS_MAC ? '居中适配视图 (⌘0)' : '居中适配视图 (Ctrl+0)'));
   toolbar.appendChild(sep());
-  toolbar.appendChild(makeBtn('undo', ICONS.undo, '', '撤销 (Ctrl+Z)'));
-  toolbar.appendChild(makeBtn('redo', ICONS.redo, '', '重做 (Ctrl+Y)'));
-  toolbar.appendChild(makeBtn('delete', ICONS.trash, '', '删除选中分支 (Del)', 'is-danger'));
+  toolbar.appendChild(makeBtn('undo', ICONS.undo, '', IS_MAC ? '撤销 (⌘Z)' : '撤销 (Ctrl+Z)'));
+  toolbar.appendChild(makeBtn('redo', ICONS.redo, '', IS_MAC ? '重做 (⇧⌘Z)' : '重做 (Ctrl+Y)'));
+  toolbar.appendChild(makeBtn('delete', ICONS.trash, '', IS_MAC ? '删除选中分支 (⌫)' : '删除选中分支 (Del)', 'is-danger'));
 
   // Color popover chips
   const colorChips = [];
@@ -562,9 +568,3 @@ export function createEditor(container, note, ctx = {}) {
 
     const rootInfo = {
       id: rootNode.id,
-      node: rootNode,
-      depth: 0,
-      side: 'center',
-      colorId: rootNode.color || '#4B8B78',
-      w: rootMetrics.w,
-      h: rootMetrics.h,
