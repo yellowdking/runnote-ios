@@ -1,3 +1,68 @@
+        } else {
+          sh.x2 = round1(world.x);
+          sh.y2 = round1(world.y);
+        }
+      } else {
+        const ox = Math.min(o.x, o.x + o.w);
+        const oy = Math.min(o.y, o.y + o.h);
+        const ow = Math.abs(o.w);
+        const oh = Math.abs(o.h);
+        let x1 = ox;
+        let y1 = oy;
+        let x2 = ox + ow;
+        let y2 = oy + oh;
+        if (resizeInfo.handle.includes('w')) x1 = world.x;
+        if (resizeInfo.handle.includes('e')) x2 = world.x;
+        if (resizeInfo.handle.includes('n')) y1 = world.y;
+        if (resizeInfo.handle.includes('s')) y2 = world.y;
+        sh.x = round1(Math.min(x1, x2));
+        sh.y = round1(Math.min(y1, y2));
+        sh.w = round1(Math.max(16, Math.abs(x2 - x1)));
+        sh.h = round1(Math.max(16, Math.abs(y2 - y1)));
+      }
+      scheduleRender();
+    }
+  });
+
+  canvas.addEventListener('pointerleave', () => {
+    eraserCursor.style.display = 'none';
+  });
+
+  function finishPointerInteraction(e) {
+    if (e && typeof e.pointerId === 'number') {
+      try {
+        if (!canvas.hasPointerCapture || canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {}
+    }
+    if (isPanning) {
+      isPanning = false;
+      panStart = null;
+      root.dataset.panning = isSpaceDown ? 'ready' : '';
+      return;
+    }
+
+    if (!dragMode) return;
+    const mode = dragMode;
+    dragMode = null;
+
+    if (mode === 'draw' && activeDraftStroke) {
+      const stroke = activeDraftStroke;
+      activeDraftStroke = null;
+      state.strokes.push(stroke);
+      pushHistory(true);
+    } else if (mode === 'erase') {
+      if (hoveredEraseIds.size > 0) {
+        state.strokes = state.strokes.filter((s) => !hoveredEraseIds.has(s.id));
+        state.shapes = state.shapes.filter((sh) => !hoveredEraseIds.has(sh.id));
+        for (const id of hoveredEraseIds) selectedIds.delete(id);
+        hoveredEraseIds.clear();
+        pushHistory(true);
+      }
+    } else if (mode === 'shape' && activeDraftShape) {
+      const sh = activeDraftShape;
+      activeDraftShape = null;
       const valid =
         sh.kind === 'line' || sh.kind === 'arrow'
           ? Math.hypot(sh.x2 - sh.x1, sh.y2 - sh.y1) >= 6
@@ -50,8 +115,19 @@
     scheduleRender();
   }
 
+  const onWindowBlur = () => {
+    isSpaceDown = false;
+    eraserCursor.style.display = 'none';
+    if (isPanning || dragMode) {
+      finishPointerInteraction(null);
+    } else {
+      root.dataset.panning = '';
+    }
+  };
+
   canvas.addEventListener('pointerup', finishPointerInteraction);
   canvas.addEventListener('pointercancel', finishPointerInteraction);
+  window.addEventListener('blur', onWindowBlur);
 
   // Double-click text shape to re-edit inline
   canvas.addEventListener('dblclick', (e) => {
@@ -111,7 +187,8 @@
   }
 
   const onKeyDown = (e) => {
-    if (!container.isConnected) return;
+    if (!container.isConnected || destroyed) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (isTypingOutside()) return;
 
@@ -194,16 +271,23 @@
 
   const resizeObserver = new ResizeObserver(() => resizeCanvas());
   resizeObserver.observe(root);
+  window.addEventListener('resize', resizeCanvas);
 
   function scheduleRender() {
-    if (rafId) return;
+    if (destroyed || rafId) return;
     rafId = requestAnimationFrame(() => {
       rafId = 0;
-      render();
+      if (!destroyed) render();
     });
   }
 
   function render() {
+    const curDpr = window.devicePixelRatio || 1;
+    if (curDpr !== dpr && viewWidth >= 2 && viewHeight >= 2) {
+      dpr = curDpr;
+      canvas.width = Math.round(viewWidth * dpr);
+      canvas.height = Math.round(viewHeight * dpr);
+    }
     ctx2d.save();
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -326,7 +410,7 @@
 
     if (frame.empty) {
       octx.fillStyle = tc.textMuted;
-      octx.font = '15px "Microsoft YaHei UI", "Segoe UI Variable", sans-serif';
+      octx.font = `15px ${CANVAS_FONT_SANS}`;
       octx.textAlign = 'center';
       octx.textBaseline = 'middle';
       octx.fillText('空白涂鸦画板', frame.x + frame.w / 2, frame.y + frame.h / 2);
@@ -468,7 +552,7 @@
         const fontSize = sh.fontSize || 16;
         const lh = fontSize * 1.45;
         ctx2d.save();
-        ctx2d.font = `500 ${fontSize}px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif`;
+        ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
         const lines = wrapTextLines(ctx2d, sh.text || '', Math.max(60, sh.w || 240));
         ctx2d.restore();
         const tspans = lines
@@ -478,79 +562,9 @@
           )
           .join('');
         parts.push(
-          `<text fill="${color}" font-size="${fontSize}" font-weight="500" font-family="Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif">${tspans}</text>`
+          `<text fill="${color}" font-size="${fontSize}" font-weight="500" font-family="${SVG_FONT_SANS}">${tspans}</text>`
         );
       }
     }
 
     parts.push('</g></svg>');
-    return parts.join('');
-  }
-
-  /* ---------- Public Contract Methods ---------- */
-
-  function getContent() {
-    return {
-      background: state.background,
-      viewport: {
-        x: round1(state.viewport.x),
-        y: round1(state.viewport.y),
-        zoom: round2(state.viewport.zoom),
-      },
-      strokes: deepClone(state.strokes),
-      shapes: deepClone(state.shapes),
-    };
-  }
-
-  function setTheme(nextTheme) {
-    theme = nextTheme === 'dark' ? 'dark' : 'light';
-    root.dataset.theme = theme;
-    updateToolbarUI();
-    scheduleRender();
-  }
-
-  function undo() {
-    commitTextEditor();
-    if (historyIndex > 0) restoreHistory(historyIndex - 1);
-  }
-
-  function redo() {
-    commitTextEditor();
-    if (historyIndex < history.length - 1) restoreHistory(historyIndex + 1);
-  }
-
-  function destroy() {
-    commitTextEditor();
-    if (rafId) cancelAnimationFrame(rafId);
-    resizeObserver.disconnect();
-    document.removeEventListener('click', onDocClick);
-    window.removeEventListener('keydown', onKeyDown);
-    window.removeEventListener('keyup', onKeyUp);
-    container.innerHTML = '';
-  }
-
-  // Initialize history & first render
-  pushHistory(false);
-  resizeCanvas();
-  // Auto-fit on first mount if viewport is default (0,0,1) and content exists outside view
-  if (
-    state.viewport.x === 0 &&
-    state.viewport.y === 0 &&
-    state.viewport.zoom === 1 &&
-    (state.strokes.length > 0 || state.shapes.length > 0)
-  ) {
-    requestAnimationFrame(() => fitToContent());
-  }
-
-  return {
-    getContent,
-    setTheme,
-    exportPNG,
-    exportSVG,
-    exportMarkdown: async () => null,
-    captureSnapshot,
-    undo,
-    redo,
-    destroy,
-  };
-}
