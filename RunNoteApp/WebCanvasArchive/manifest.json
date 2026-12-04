@@ -14,8 +14,8 @@
     },
     {
       "target": "vendor/styles/editors.css",
-      "rawBytes": 26793,
-      "sha256": "9e83bc1284b78c3c2655ea355dc8b9abb0a95d52c7665c811f5f0c519f0babd8",
+      "rawBytes": 27098,
+      "sha256": "4e3dd6353ea01de4c30298f6724b7b5fec8a857c28ff7390c6a43a1eea036c5e",
       "encoding": "utf8-concat",
       "chunks": [
         "styles__editors_css.part00.css",
@@ -34,21 +34,22 @@
     },
     {
       "target": "vendor/js/editors/sketch-editor.js",
-      "rawBytes": 97655,
-      "sha256": "6481c40ab1bea4b5169fd90bef70f83862e9846a9b2a796c91b837b7c0769a8d",
+      "rawBytes": 101343,
+      "sha256": "650175874c9d33bb70b3618948dccf58034e39e7fe4f9e531c29e0b528802baa",
       "encoding": "utf8-concat",
       "chunks": [
         "js__editors__sketch-editor_js.part00.js",
         "js__editors__sketch-editor_js.part01.js",
         "js__editors__sketch-editor_js.part02.js",
         "js__editors__sketch-editor_js.part03.js",
-        "js__editors__sketch-editor_js.part04.js"
+        "js__editors__sketch-editor_js.part04.js",
+        "js__editors__sketch-editor_js.part05.js"
       ]
     },
     {
       "target": "vendor/js/editors/mindmap-editor.js",
-      "rawBytes": 73971,
-      "sha256": "5e3689f99504767e8d9212dbfcfffe29a8782ff35e62902d637616e8ca430611",
+      "rawBytes": 76666,
+      "sha256": "bc4a09b65db153a33649c3c6ddba37f8d3d69214cb73a9284c731d84811ed44b",
       "encoding": "utf8-concat",
       "chunks": [
         "js__editors__mindmap-editor_js.part00.js",
@@ -59,8 +60,8 @@
     },
     {
       "target": "vendor/js/editors/topology-editor.js",
-      "rawBytes": 139151,
-      "sha256": "7c854a53fa63b159259aed6312995a4c9cd0d66640608d696a4732d4c515966c",
+      "rawBytes": 141603,
+      "sha256": "f3f5c5c6112eafc2edf1577f09efef1ad95735ef0e579aba5ad9f8c1fdd8e7e9",
       "encoding": "utf8-concat",
       "chunks": [
         "js__editors__topology-editor_js.part00.js",
