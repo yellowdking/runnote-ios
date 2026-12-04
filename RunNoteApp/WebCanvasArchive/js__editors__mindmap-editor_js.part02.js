@@ -1,3 +1,9 @@
+      node: rootNode,
+      depth: 0,
+      side: 'center',
+      colorId: rootNode.color || '#4B8B78',
+      w: rootMetrics.w,
+      h: rootMetrics.h,
       metrics: rootMetrics,
       totalChildren: rootChildrenAll.length,
       hiddenDescendantCount: rootNode.collapsed ? countDescendants(rootNode.id) : 0,
@@ -100,6 +106,7 @@
 
     // Render HTML pill nodes
     worldLayer.innerHTML = '';
+    editingInputEl = null;
     for (const info of layoutMap.values()) {
       const el = document.createElement('div');
       const depthClass = info.depth === 0 ? 'is-root' : info.depth === 1 ? 'is-depth-1' : 'is-depth-2';
@@ -133,8 +140,31 @@
         ta.className = 'rn-mm-edit-input';
         ta.value = info.node.text;
         ta.rows = Math.max(1, info.metrics.lines.length);
+        editingInputEl = ta;
         ta.addEventListener('pointerdown', (e) => e.stopPropagation());
+        ta.addEventListener('input', (e) => {
+          if (!e.isComposing && !destroyed && editingId === info.id) {
+            editingDirty = true;
+            ctx.onChange?.(getContent());
+          }
+        });
+        ta.addEventListener('compositionend', () => {
+          if (!destroyed && editingId === info.id) {
+            editingDirty = true;
+            ctx.onChange?.(getContent());
+          }
+        });
         ta.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) {
+            e.stopPropagation();
+            return;
+          }
+          if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+            const k = e.key.toLowerCase();
+            if (k === 's' || k === 'l' || k === 'k' || k === ',' || k === 'n') {
+              return;
+            }
+          }
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             e.stopPropagation();
@@ -153,12 +183,13 @@
           }
         });
         ta.addEventListener('blur', () => {
-          if (editingId === info.id) {
+          if (editingId === info.id && !destroyed) {
             commitInlineEdit(ta.value);
           }
         });
         el.appendChild(ta);
         requestAnimationFrame(() => {
+          if (destroyed || editingId !== info.id) return;
           ta.focus();
           ta.select();
         });
@@ -218,33 +249,44 @@
     selectedId = id;
     editingId = id;
     editingPrevText = state.nodes[id].text;
+    editingDirty = false;
     setPopover(null);
     rebuildAndRender();
   }
 
-  function commitInlineEdit(newText) {
+  function commitInlineEdit(newText, emitChange = true, restoreFocus = true) {
     if (!editingId) return;
     const id = editingId;
     editingId = null;
+    editingInputEl = null;
+    editingDirty = false;
     const node = state.nodes[id];
     if (node) {
       const cleaned = String(newText ?? '').trim();
       const finalText = cleaned || editingPrevText || '新主题';
       const changed = finalText !== editingPrevText;
       node.text = finalText;
-      if (changed) pushHistory(true);
+      if (changed) pushHistory(emitChange);
     }
-    rebuildAndRender();
-    stage.focus({ preventScroll: true });
+    if (!destroyed) {
+      rebuildAndRender();
+      if (restoreFocus) stage.focus({ preventScroll: true });
+    }
   }
 
   function cancelInlineEdit() {
     if (!editingId) return;
+    const wasDirty = editingDirty;
     const node = state.nodes[editingId];
     if (node) node.text = editingPrevText;
     editingId = null;
-    rebuildAndRender();
-    stage.focus({ preventScroll: true });
+    editingInputEl = null;
+    editingDirty = false;
+    if (!destroyed) {
+      rebuildAndRender();
+      if (wasDirty) ctx.onChange?.(getContent());
+      stage.focus({ preventScroll: true });
+    }
   }
 
   function addChildNode(parentId) {
@@ -509,62 +551,20 @@
     }
   };
 
+  const onWindowPointerCancel = () => {
+    if (isPanning) {
+      isPanning = false;
+      panStart = null;
+      stage.classList.remove('is-panning');
+    }
+    if (dragNode) {
+      cleanupDrag();
+    }
+  };
+
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
+  window.addEventListener('blur', onWindowPointerCancel);
 
   // Smooth Wheel pan & Ctrl+wheel zoom
-  stage.addEventListener(
-    'wheel',
-    (e) => {
-      e.preventDefault();
-      const rect = stage.getBoundingClientRect();
-      const sx = e.clientX - rect.left;
-      const sy = e.clientY - rect.top;
-      if (e.ctrlKey || e.metaKey) {
-        const factor = Math.exp(-e.deltaY * 0.0018);
-        zoomAround(state.viewport.zoom * factor, sx, sy);
-      } else {
-        state.viewport.x = round1(state.viewport.x - e.deltaX);
-        state.viewport.y = round1(state.viewport.y - e.deltaY);
-        applyViewportTransform();
-      }
-    },
-    { passive: false }
-  );
-
-  function zoomAround(newZoom, sx, sy) {
-    const clamped = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
-    const ratio = clamped / state.viewport.zoom;
-    state.viewport.x = round1(sx - (sx - state.viewport.x) * ratio);
-    state.viewport.y = round1(sy - (sy - state.viewport.y) * ratio);
-    state.viewport.zoom = round2(clamped);
-    applyViewportTransform();
-  }
-
-  function zoomBy(factor) {
-    const rect = stage.getBoundingClientRect();
-    zoomAround(state.viewport.zoom * factor, rect.width / 2, rect.height / 2);
-  }
-
-  function centerOnRoot() {
-    const rect = stage.getBoundingClientRect();
-    state.viewport.x = round1(rect.width / 2);
-    state.viewport.y = round1((rect.height - 40) / 2);
-    applyViewportTransform();
-  }
-
-  function computeGraphBounds() {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const info of layoutMap.values()) {
-      minX = Math.min(minX, info.x);
-      minY = Math.min(minY, info.y);
-      maxX = Math.max(maxX, info.x + info.w);
-      maxY = Math.max(maxY, info.y + info.h);
-    }
-    if (!Number.isFinite(minX)) return { x: -100, y: -60, w: 200, h: 120 };
-    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-  }
-
