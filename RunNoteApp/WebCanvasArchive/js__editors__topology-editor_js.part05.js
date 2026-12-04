@@ -1,3 +1,21 @@
+              }
+            }
+          }
+          if (!moved) break;
+        }
+      }
+    }
+
+    renderAll();
+    fitToView(false);
+    emitChange();
+    ctx.onNotify?.('已对齐网格并居中适配', 'info');
+  }
+
+  // Active Interaction State Machine
+  let interaction = null;
+  let dragGhostEl = null;
+
   function findSnapPort(worldPt, excludeNodeId) {
     let best = null;
     let bestDist = 36;
@@ -550,21 +568,3 @@
     if (mode === 'merge' && (state.nodes.length > 0 || state.groups.length > 0)) {
       const existingB = getContentBounds();
       const incomingB = computeRawBounds(incoming.groups, incoming.nodes);
-      const dx = snapVal(existingB.minX - incomingB.minX, true);
-      const dy = snapVal((existingB.maxY + 64) - incomingB.minY, true);
-
-      const nodeIdMap = new Map();
-      const mergedGroups = incoming.groups.map((g) => ({
-        ...g,
-        id: uid('grp'),
-        x: g.x + dx,
-        y: g.y + dy,
-      }));
-      const mergedNodes = incoming.nodes.map((n) => {
-        const newId = uid('dev');
-        nodeIdMap.set(n.id, newId);
-        return {
-          ...n,
-          id: newId,
-          x: n.x + dx,
-          y: n.y + dy,
