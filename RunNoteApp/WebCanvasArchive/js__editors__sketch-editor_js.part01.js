@@ -1,3 +1,6 @@
+  let kind = String(raw.kind || raw.type || 'rect').toLowerCase();
+  if (kind === 'roundrect' || kind === 'roundedrect' || kind === 'rectangle') kind = 'rect';
+  if (kind === 'circle' || kind === 'oval') kind = 'ellipse';
   if (!['rect', 'ellipse', 'line', 'arrow', 'text'].includes(kind)) kind = 'rect';
 
   const base = {
@@ -515,7 +518,7 @@ function drawShape(ctx2d, shape, theme, ghostAlpha = 1) {
   } else if (shape.kind === 'text') {
     const fontSize = shape.fontSize || 16;
     const lineHeight = fontSize * 1.45;
-    ctx2d.font = `500 ${fontSize}px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif`;
+    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
     ctx2d.textBaseline = 'top';
     ctx2d.fillStyle = color;
     const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(60, shape.w || 240));
@@ -565,6 +568,3 @@ function drawBackgroundPattern(ctx2d, width, height, viewport, mode, theme) {
       const isMajor = Math.abs(wx % majorStep) < 0.001;
       ctx2d.strokeStyle = isMajor ? tc.gridMajor : tc.gridMinor;
       ctx2d.beginPath();
-      ctx2d.moveTo(sx, 0);
-      ctx2d.lineTo(sx, height);
-      ctx2d.stroke();
