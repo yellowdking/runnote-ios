@@ -97,6 +97,7 @@ struct PerspectiveCropSheet: View {
     @State private var replaceOriginal: Bool = false
     @State private var insertIntoNote: Bool = true
     @State private var isWarping: Bool = false
+    @State private var decodeFailed: Bool = false
     @State private var errorHint: String = ""
 
     private enum QuadHandle: Equatable {
@@ -125,14 +126,20 @@ struct PerspectiveCropSheet: View {
         .background(stageBg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task(id: request.id) {
+            decodeFailed = false
             let raw = request.imageData
             let loaded: (UIImage?, NormalizedQuad) = await Task.detached(priority: .userInitiated) {
                 let preview = downsampledUIImage(from: raw, maxPixelSize: 1600)
-                let detected = PerspectiveRectifier.detectQuad(imageData: raw)
+                let detected = preview != nil ? PerspectiveRectifier.detectQuad(imageData: raw) : .defaultInset
                 return (preview, detected)
             }.value
-            basePreviewImage = loaded.0
-            rotatedPreviewImage = loaded.0
+            guard let img = loaded.0 else {
+                decodeFailed = true
+                errorHint = "无法读取图片"
+                return
+            }
+            basePreviewImage = img
+            rotatedPreviewImage = img
             initialAutoQuad = loaded.1
             autoQuad = loaded.1
             quad = loaded.1
@@ -395,6 +402,15 @@ struct PerspectiveCropSheet: View {
                             finger: finger,
                             stageSize: stageSize
                         )
+                    }
+                } else if decodeFailed {
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.white.opacity(0.65))
+                        Text("无法读取图片")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.75))
                     }
                 } else {
                     ProgressView()
