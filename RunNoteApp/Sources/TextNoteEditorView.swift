@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 public struct TextNoteEditorView: View {
     public let showBackButton: Bool
+    public let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
 
@@ -17,7 +18,9 @@ public struct TextNoteEditorView: View {
     @State private var editorMode: String = "edit" // "edit" | "preview"
     @State private var saveStatus: String = "已保存"
     @State private var isDirty: Bool = false
+    @State private var isDeleted: Bool = false
     @State private var suppressNextAutoSave: Bool = false
+    @State private var flushToken = UUID()
 
     @State private var showMetaSheet: Bool = false
     @State private var showCameraSheet: Bool = false
@@ -34,8 +37,9 @@ public struct TextNoteEditorView: View {
     @State private var previewAssetId: String?
     @State private var debounceTask: Task<Void, Never>?
 
-    public init(note: Note, showBackButton: Bool = true) {
+    public init(note: Note, showBackButton: Bool = true, onToggleSidebar: (() -> Void)? = nil) {
         self.showBackButton = showBackButton
+        self.onToggleSidebar = onToggleSidebar
         let mdRaw = note.content["markdown"]?.stringValue
         let htmlRaw = note.content["html"]?.stringValue ?? ""
         let resolvedMd = (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
@@ -126,13 +130,18 @@ public struct TextNoteEditorView: View {
         .background(palette.bgApp)
         .navigationBarHidden(true)
         .onAppear {
-            viewModel.activeEditorFlushHandler = { @MainActor in
+            let tok = flushToken
+            viewModel.registerEditorFlushHandler(token: tok) { @MainActor in
                 flushSaveImmediately()
             }
         }
         .onDisappear {
-            flushSaveImmediately()
-            viewModel.activeEditorFlushHandler = nil
+            debounceTask?.cancel()
+            debounceTask = nil
+            viewModel.unregisterEditorFlushHandler(token: flushToken)
+            if !isDeleted {
+                flushSaveImmediately()
+            }
         }
         .onChange(of: viewModel.activeNote) { nextNote in
             guard let nextNote, nextNote.id == currentNote.id else { return }
@@ -326,6 +335,13 @@ public struct TextNoteEditorView: View {
                         .foregroundStyle(palette.textPrimary)
                         .frame(width: 34, height: 34)
                 }
+            } else if let onToggleSidebar {
+                Button(action: onToggleSidebar) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 34, height: 34)
+                }
             }
 
             NoteTypeBadgeView(type: "text")
@@ -337,8 +353,12 @@ public struct TextNoteEditorView: View {
             Spacer()
 
             Button {
-                currentNote.pinned.toggle()
                 flushSaveImmediately()
+                currentNote.pinned.toggle()
+                if viewModel.saveNote(buildNoteSnapshot(), skipAutoHistory: true) != nil {
+                    currentNote = (try? viewModel.vault.getNote(noteId: currentNote.id)) ?? currentNote
+                    saveStatus = "已保存"
+                }
             } label: {
                 Image(systemName: currentNote.pinned ? "pin.fill" : "pin")
                     .font(.system(size: 15))
@@ -347,8 +367,12 @@ public struct TextNoteEditorView: View {
             }
 
             Button {
-                currentNote.favorite.toggle()
                 flushSaveImmediately()
+                currentNote.favorite.toggle()
+                if viewModel.saveNote(buildNoteSnapshot(), skipAutoHistory: true) != nil {
+                    currentNote = (try? viewModel.vault.getNote(noteId: currentNote.id)) ?? currentNote
+                    saveStatus = "已保存"
+                }
             } label: {
                 Image(systemName: currentNote.favorite ? "star.fill" : "star")
                     .font(.system(size: 15))
@@ -398,6 +422,11 @@ public struct TextNoteEditorView: View {
                     }
                 } else {
                     Button(role: .destructive) {
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                        isDirty = false
+                        isDeleted = true
+                        viewModel.clearEditorFlushHandler()
                         try? viewModel.vault.deleteNote(noteId: currentNote.id, permanent: false)
                         Task { await viewModel.closeActiveNote() }
                     } label: {
@@ -626,10 +655,10 @@ public struct TextNoteEditorView: View {
     private func flushSaveImmediately() {
         debounceTask?.cancel()
         debounceTask = nil
-        guard isDirty else { return }
+        guard !isDeleted, viewModel.vaultStatus.unlocked, isDirty else { return }
         let snap = buildNoteSnapshot()
-        isDirty = false
         if viewModel.saveNote(snap) != nil {
+            isDirty = false
             currentNote = (try? viewModel.vault.getNote(noteId: snap.id)) ?? snap
             saveStatus = "已保存"
         }
@@ -1025,4 +1054,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
