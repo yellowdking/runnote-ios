@@ -1,3 +1,9 @@
+    updateToolbarUI();
+    scheduleRender();
+  }
+
+  function zoomBy(factor) {
+    zoomAround(state.viewport.zoom * factor, viewWidth / 2, viewHeight / 2);
   }
 
   function computeContentBounds() {
@@ -137,28 +143,65 @@
       ta.style.height = `${Math.max(30, ta.scrollHeight)}px`;
     };
 
-    ta.addEventListener('input', autoGrow);
+    const emitLiveDraft = () => {
+      if (destroyed || !activeTextEditor || activeTextEditor.el !== ta) return;
+      activeTextEditor.dirty = true;
+      ctx.onChange?.(getContent());
+    };
+
+    ta.addEventListener('input', (e) => {
+      autoGrow();
+      if (!e.isComposing) emitLiveDraft();
+    });
+    ta.addEventListener('compositionend', () => {
+      autoGrow();
+      emitLiveDraft();
+    });
     ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) {
+        e.stopPropagation();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 's' || k === 'l' || k === 'k' || k === ',' || k === 'n') {
+          return;
+        }
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         cancelTextEditor();
-      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        return;
+      }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        commitTextEditor();
+        e.stopPropagation();
+        commitTextEditor(true);
+        return;
       }
       e.stopPropagation();
     });
     ta.addEventListener('blur', () => {
-      // Defer slightly to avoid racing with Escape cancel
-      setTimeout(() => {
+      if (!activeTextEditor || activeTextEditor.el !== ta) return;
+      activeTextEditor.blurPending = true;
+      activeTextEditor.blurTimer = setTimeout(() => {
         if (activeTextEditor && activeTextEditor.el === ta) {
-          commitTextEditor();
+          commitTextEditor(true);
         }
       }, 0);
     });
 
     root.appendChild(ta);
-    activeTextEditor = { el: ta, shape, isNew };
+    activeTextEditor = {
+      el: ta,
+      shape,
+      isNew,
+      prevText: shape.text || '',
+      dirty: false,
+      blurPending: false,
+      blurTimer: 0,
+    };
     autoGrow();
     ta.focus();
     ta.select();
@@ -169,7 +212,7 @@
     const fontSize = shape.fontSize || 16;
     const lineHeight = fontSize * 1.45;
     ctx2d.save();
-    ctx2d.font = `500 ${fontSize}px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif`;
+    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
     const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(120, shape.w || 220));
     let maxW = 48;
     for (const line of lines) {
@@ -182,9 +225,10 @@
     };
   }
 
-  function commitTextEditor() {
+  function commitTextEditor(emitChange = true) {
     if (!activeTextEditor) return;
-    const { el, shape, isNew } = activeTextEditor;
+    const { el, shape, isNew, prevText, blurTimer } = activeTextEditor;
+    if (blurTimer) clearTimeout(blurTimer);
     activeTextEditor = null;
     const text = el.value.trimEnd();
     el.remove();
@@ -193,12 +237,15 @@
       if (!isNew) {
         state.shapes = state.shapes.filter((s) => s.id !== shape.id);
         selectedIds.delete(shape.id);
-        pushHistory(true);
+        pushHistory(emitChange);
+      } else if (emitChange) {
+        ctx.onChange?.(getContent());
       }
       scheduleRender();
       return;
     }
 
+    const changed = isNew || text !== prevText;
     shape.text = text;
     const measured = measureTextBoxBounds(shape);
     shape.w = measured.w;
@@ -208,15 +255,22 @@
       selectedIds.clear();
       selectedIds.add(shape.id);
     }
-    pushHistory(true);
+    if (changed) {
+      pushHistory(emitChange);
+    }
     scheduleRender();
   }
 
   function cancelTextEditor() {
     if (!activeTextEditor) return;
-    const { el } = activeTextEditor;
+    const { el, shape, isNew, prevText, dirty, blurTimer } = activeTextEditor;
+    if (blurTimer) clearTimeout(blurTimer);
     activeTextEditor = null;
+    if (!isNew) shape.text = prevText;
     el.remove();
+    if (dirty && !destroyed) {
+      ctx.onChange?.(getContent());
+    }
     scheduleRender();
   }
 
@@ -237,12 +291,16 @@
       isPanning = true;
       root.dataset.panning = 'active';
       panStart = { sx, sy, vx: state.viewport.x, vy: state.viewport.y };
-      canvas.setPointerCapture(e.pointerId);
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {}
       return;
     }
     if (e.button !== 0) return;
 
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {}
     dragStartWorld = world;
     lastWorldPt = world;
 
@@ -510,61 +568,3 @@
         if (resizeInfo.handle === 'p1') {
           sh.x1 = round1(world.x);
           sh.y1 = round1(world.y);
-        } else {
-          sh.x2 = round1(world.x);
-          sh.y2 = round1(world.y);
-        }
-      } else {
-        const ox = Math.min(o.x, o.x + o.w);
-        const oy = Math.min(o.y, o.y + o.h);
-        const ow = Math.abs(o.w);
-        const oh = Math.abs(o.h);
-        let x1 = ox;
-        let y1 = oy;
-        let x2 = ox + ow;
-        let y2 = oy + oh;
-        if (resizeInfo.handle.includes('w')) x1 = world.x;
-        if (resizeInfo.handle.includes('e')) x2 = world.x;
-        if (resizeInfo.handle.includes('n')) y1 = world.y;
-        if (resizeInfo.handle.includes('s')) y2 = world.y;
-        sh.x = round1(Math.min(x1, x2));
-        sh.y = round1(Math.min(y1, y2));
-        sh.w = round1(Math.max(16, Math.abs(x2 - x1)));
-        sh.h = round1(Math.max(16, Math.abs(y2 - y1)));
-      }
-      scheduleRender();
-    }
-  });
-
-  canvas.addEventListener('pointerleave', () => {
-    eraserCursor.style.display = 'none';
-  });
-
-  function finishPointerInteraction(e) {
-    if (isPanning) {
-      isPanning = false;
-      panStart = null;
-      root.dataset.panning = isSpaceDown ? 'ready' : '';
-      return;
-    }
-
-    if (!dragMode) return;
-    const mode = dragMode;
-    dragMode = null;
-
-    if (mode === 'draw' && activeDraftStroke) {
-      const stroke = activeDraftStroke;
-      activeDraftStroke = null;
-      state.strokes.push(stroke);
-      pushHistory(true);
-    } else if (mode === 'erase') {
-      if (hoveredEraseIds.size > 0) {
-        state.strokes = state.strokes.filter((s) => !hoveredEraseIds.has(s.id));
-        state.shapes = state.shapes.filter((sh) => !hoveredEraseIds.has(sh.id));
-        for (const id of hoveredEraseIds) selectedIds.delete(id);
-        hoveredEraseIds.clear();
-        pushHistory(true);
-      }
-    } else if (mode === 'shape' && activeDraftShape) {
-      const sh = activeDraftShape;
-      activeDraftShape = null;
