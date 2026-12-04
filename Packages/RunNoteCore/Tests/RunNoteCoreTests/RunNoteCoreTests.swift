@@ -20,6 +20,12 @@ private actor TestHandshakeCounter {
     func value() -> Int { count }
 }
 
+private actor TestQueueTracker {
+    private var executed: [Int] = []
+    func record(_ id: Int) { executed.append(id) }
+    func items() -> [Int] { executed }
+}
+
 final class RunNoteCoreTests: XCTestCase {
 
     // MARK: - Fixture Loader
@@ -1222,5 +1228,285 @@ final class RunNoteCoreTests: XCTestCase {
 
         XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpRedirectBlockedError(statusCode: 302)).code, "REDIRECT_BLOCKED")
         XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpResponseTooLargeError()).code, "RESPONSE_TOO_LARGE")
+    }
+
+    // MARK: - 10. v3.0.0 LTS Deep Cross-Audit Hardening Suite
+
+    func testV300LtsHardeningSuite() async throws {
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = thisFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        // 10a. Version & XcodeGen project metadata alignment (`3.0.0` / `30000`)
+        let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(verStr, "3.0.0")
+        let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.0.0""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30000""#))
+
+        // 10b. P0 `LanScanner.parseHttpBanner` Unicode case-folding `String.Index` safety (`İ` 2B -> `i\u{0307}` 3B)
+        let trickyHtml = "HTTP/1.1 200 OK\r\nX-Banner: İİİİİİ\r\n\r\n<html><head><TITLE lang=\"tr\">OpenWrt 网关 İ1</TITLE></head></html>"
+        let parsedBanner = LanScanner.parseHttpBanner(trickyHtml)
+        XCTAssertEqual(parsedBanner.title, "OpenWrt 网关 İ1")
+        XCTAssertEqual(parsedBanner.vendor, "OpenWrt")
+
+        // 10c. P0 `OcrClient` astronomical `server_time` / `Int64` overflow guard & `AutoIndexSerialQueue` cancellation
+        XCTAssertNil(OcrClient.extractServerTime(body: Data(#"{"server_time":1e30}"#.utf8), headerValue: "9e50"))
+        let validFallbackTs = OcrClient.extractServerTime(body: Data(#"{"server_time":-999}"#.utf8), headerValue: "1765500500")
+        XCTAssertEqual(validFallbackTs ?? 0, 1_765_500_500.0, accuracy: 0.01)
+        XCTAssertEqual(OcrClient.clampClockOffset(1e100), OcrClient.maxClockOffsetSec, accuracy: 0.001)
+        XCTAssertEqual(OcrClient.clampClockOffset(.infinity), 0.0, accuracy: 0.001)
+        let clampedSafeTs = OcrClient.safeTimestampInt64(nowWall: 1_765_500_000.0, offsetSec: 1e100)
+        XCTAssertEqual(clampedSafeTs, 1_765_586_400)
+
+        let serialQueue = OcrClient.AutoIndexSerialQueue()
+        let tracker = TestQueueTracker()
+        let job1 = Task {
+            await serialQueue.enqueue {
+                await tracker.record(1)
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                return OcrClient.RecognizeResult(ok: true, text: "one")
+            }
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        let job2 = Task {
+            await serialQueue.enqueue {
+                await tracker.record(2)
+                return OcrClient.RecognizeResult(ok: true, text: "two")
+            }
+        }
+        let job3 = Task {
+            await serialQueue.enqueue {
+                await tracker.record(3)
+                return OcrClient.RecognizeResult(ok: true, text: "three")
+            }
+        }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        job2.cancel()
+
+        let r1 = await job1.value
+        let r2 = await job2.value
+        let r3 = await job3.value
+        let ranOrder = await tracker.items()
+        XCTAssertTrue(r1.ok)
+        XCTAssertFalse(r2.ok)
+        XCTAssertEqual(r2.code, "CANCELLED")
+        XCTAssertTrue(r3.ok)
+        XCTAssertEqual(ranOrder, [1, 3])
+
+        // 10d. P1 `ReceivedParcel` cleartext temp cleanup + note-first validation (zero orphan `.rna` on bad parcel)
+        let rootTmp = try makeTempDir("v300-suite")
+        defer { try? FileManager.default.removeItem(at: rootTmp) }
+
+        let vaultDir = rootTmp.appendingPathComponent("vaultA", isDirectory: true)
+        let vault = VaultManager(dataDir: vaultDir, argon2MemoryCost: 8192, argon2Iterations: 1, argon2Lanes: 1)
+        _ = try vault.initVault(mode: "local")
+
+        let badMsgDir = rootTmp.appendingPathComponent("synctool-tmp-test/badmsg00112233445566778899aabbcc", isDirectory: true)
+        try FileManager.default.createDirectory(at: badMsgDir, withIntermediateDirectories: true)
+        let badJsonBytes = Data("{broken-json".utf8)
+        let badJsonFile = badMsgDir.appendingPathComponent("part_1.verified")
+        try badJsonBytes.write(to: badJsonFile)
+        let attachmentBytes = Data("orphan-candidate-bytes".utf8)
+        let attachmentFile = badMsgDir.appendingPathComponent("part_2.verified")
+        try attachmentBytes.write(to: attachmentFile)
+
+        let badDesc1 = BlobDescriptor(
+            partId: 1,
+            role: "note",
+            name: "note.json",
+            mime: "application/json",
+            size: Int64(badJsonBytes.count),
+            sha256: VaultCrypto.sha256Hex(badJsonBytes),
+            key: String(repeating: "A", count: 43)
+        )
+        let badDesc2 = BlobDescriptor(
+            partId: 2,
+            role: "asset",
+            name: "asset_0.png",
+            mime: "image/png",
+            size: Int64(attachmentBytes.count),
+            sha256: VaultCrypto.sha256Hex(attachmentBytes),
+            key: String(repeating: "B", count: 43)
+        )
+        let badManifest = Manifest(
+            msgId: "badmsg00112233445566778899aabbcc",
+            appId: "com.yellowdking.runnote",
+            schema: "runnote.note.v2",
+            createdAt: 1_765_500_000,
+            sender: SenderInfo(deviceId: "11111111111111111111111111111111", label: "Peer", platform: "windows"),
+            blobs: [badDesc1, badDesc2]
+        )
+        let badParcel = ReceivedParcel(
+            itemId: "it-bad",
+            manifest: badManifest,
+            blobs: [
+                ReceivedBlob(descriptor: badDesc1, safeFileURL: badJsonFile, safeName: "note.json"),
+                ReceivedBlob(descriptor: badDesc2, safeFileURL: attachmentFile, safeName: "asset_0.png"),
+            ]
+        )
+        let assetsBefore = (try? FileManager.default.contentsOfDirectory(atPath: vault.assetsDir.path)) ?? []
+        let badImported = try NoteParcelCodec.importReceivedParcel(badParcel, into: vault)
+        XCTAssertNil(badImported)
+        let assetsAfterBad = (try? FileManager.default.contentsOfDirectory(atPath: vault.assetsDir.path)) ?? []
+        XCTAssertEqual(assetsAfterBad.count, assetsBefore.count)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badJsonFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: attachmentFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badMsgDir.path))
+
+        // Valid parcel imports note + asset AND immediately deletes `part_*.verified` and `<msgId>` dir
+        let goodMsgDir = rootTmp.appendingPathComponent("synctool-tmp-test/00112233445566778899aabbccddeeff", isDirectory: true)
+        try FileManager.default.createDirectory(at: goodMsgDir, withIntermediateDirectories: true)
+        let goodAssetId = VaultCrypto.sha256Hex(attachmentBytes)
+        let incomingNote = Note(
+            id: "synced-v300-note",
+            type: "text",
+            title: "跨端安全清理测试",
+            content: [
+                "markdown": .string("正文 ![图](asset://\(goodAssetId))"),
+                "html": .string("<p>正文</p>"),
+                "embeds": .array([]),
+            ]
+        )
+        let goodJsonBytes = Data(try incomingNote.toJSONValue().toJSONString().utf8)
+        let goodJsonFile = goodMsgDir.appendingPathComponent("part_1.verified")
+        let goodAttFile = goodMsgDir.appendingPathComponent("part_2.verified")
+        try goodJsonBytes.write(to: goodJsonFile)
+        try attachmentBytes.write(to: goodAttFile)
+
+        let goodDesc1 = BlobDescriptor(
+            partId: 1,
+            role: "note",
+            name: "note.json",
+            mime: "application/json",
+            size: Int64(goodJsonBytes.count),
+            sha256: VaultCrypto.sha256Hex(goodJsonBytes),
+            key: String(repeating: "A", count: 43)
+        )
+        let goodDesc2 = BlobDescriptor(
+            partId: 2,
+            role: "asset",
+            name: "asset_0.png",
+            mime: "image/png",
+            size: Int64(attachmentBytes.count),
+            sha256: goodAssetId,
+            key: String(repeating: "B", count: 43)
+        )
+        let goodManifest = Manifest(
+            msgId: "00112233445566778899aabbccddeeff",
+            appId: "com.yellowdking.runnote",
+            schema: "runnote.note.v2",
+            createdAt: 1_765_500_010,
+            sender: SenderInfo(deviceId: "11111111111111111111111111111111", label: "Peer", platform: "windows"),
+            blobs: [goodDesc1, goodDesc2]
+        )
+        let goodParcel = ReceivedParcel(
+            itemId: "it-good",
+            manifest: goodManifest,
+            blobs: [
+                ReceivedBlob(descriptor: goodDesc1, safeFileURL: goodJsonFile, safeName: "note.json"),
+                ReceivedBlob(descriptor: goodDesc2, safeFileURL: goodAttFile, safeName: "asset_0.png"),
+            ]
+        )
+        let goodImported = try NoteParcelCodec.importReceivedParcel(goodParcel, into: vault)
+        XCTAssertNotNil(goodImported)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: goodJsonFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: goodAttFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: goodMsgDir.path))
+        XCTAssertEqual(try vault.getAssetBytes(assetId: goodAssetId).data, attachmentBytes)
+
+        // 10e. P1 `SyncBridge.runCancellableRoom` token guard + `pingRelayDraft` + `VaultSyncKeyStore` `stateEpoch`
+        let bridge = SyncBridge(vault: vault, tempDir: rootTmp.appendingPathComponent("bridge-tmp", isDirectory: true))
+        let invalidDraftPing = await bridge.pingRelayDraft(rawUri: "https://not-a-synctool-uri.example")
+        XCTAssertFalse(invalidDraftPing.ok)
+        XCTAssertEqual(invalidDraftPing.error, "链接格式不正确")
+
+        let roomA = Task<String, Error> {
+            try await bridge.runCancellableRoomForTesting {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return "A"
+            }
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(bridge.hasActiveRoomSession)
+
+        let roomB = Task<String, Error> {
+            try await bridge.runCancellableRoomForTesting {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return "B"
+            }
+        }
+        // Wait for Room A cancellation & `defer` exit — Room B's `hasActiveRoomSession` MUST remain `true`!
+        var roomACancelled = false
+        do {
+            _ = try await roomA.value
+        } catch is CancellationError {
+            roomACancelled = true
+        }
+        XCTAssertTrue(roomACancelled)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertTrue(bridge.hasActiveRoomSession)
+
+        bridge.cancelActiveRoom()
+        var roomBCancelled = false
+        do {
+            _ = try await roomB.value
+        } catch is CancellationError {
+            roomBCancelled = true
+        }
+        XCTAssertTrue(roomBCancelled)
+        XCTAssertFalse(bridge.hasActiveRoomSession)
+
+        // Verify `VaultSyncKeyStore` `stateEpoch` reload & `wipeMemory(upToEpoch:)` race protection
+        let ks = VaultSyncKeyStore(vault: vault)
+        let epochBefore = vault.stateEpoch
+        try await ks.setLocalLabel("初始设备名")
+        let lbl1 = try await ks.getLocalLabel()
+        XCTAssertEqual(lbl1, "初始设备名")
+
+        // Simulate stale `wipeMemory` from an earlier epoch arriving after a newer unlock epoch
+        if epochBefore > 1 {
+            await ks.wipeMemory(upToEpoch: epochBefore - 1)
+            let lblStill = try await ks.getLocalLabel()
+            XCTAssertEqual(lblStill, "初始设备名")
+        }
+
+        // Streaming `.rnbak` file export + atomic rollback-safe `restoreBackupData` + Unicode snippet + `.tmp` sweep
+        let staleTmp = vault.notesDir.appendingPathComponent(".orphan.deadbeef.tmp")
+        try Data("stale".utf8).write(to: staleTmp)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleTmp.path))
+        VaultCrypto.sweepStaleTempFiles(in: [vault.dataDir], maxAgeSec: 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleTmp.path))
+
+        let snip = vault.extractSnippet(source: "前缀 İİİİİ 关键命中词RunNote 后缀文本", term: "runnote", fallback: "fallback")
+        XCTAssertTrue(snip.contains("关键命中词RunNote"))
+
+        let bakFile = rootTmp.appendingPathComponent("streamed.rnbak")
+        let exportedCount = try vault.exportBackup(to: bakFile)
+        XCTAssertGreaterThanOrEqual(exportedCount, 4)
+
+        // Attempting to restore a corrupt `.rnbak` into `vault` MUST roll back cleanly and preserve all existing notes!
+        let countBeforeCorrupt = try vault.listNotes().count
+        XCTAssertThrowsError(try vault.restoreBackupData(Data("not-a-valid-zip-archive".utf8)))
+        XCTAssertEqual(try vault.listNotes().count, countBeforeCorrupt)
+        XCTAssertEqual(try vault.getNote(noteId: "synced-v300-note").title, "跨端安全清理测试")
+
+        // Cumulative uncompressed cap (`extractAll`) blocks zip-bomb amplification
+        let validArchiveBytes = try Data(contentsOf: bakFile)
+        XCTAssertThrowsError(try MinimalZipArchive.extractAll(from: validArchiveBytes, maxTotalUncompressedBytes: 32))
+
+        // Restore streamed `.rnbak` into a fresh vault and verify full fidelity + `stateEpoch` bump
+        let restoredDir = rootTmp.appendingPathComponent("vaultRestored", isDirectory: true)
+        let restoredVault = VaultManager(dataDir: restoredDir)
+        let epoch0 = restoredVault.stateEpoch
+        let restoreRes = try restoredVault.restoreBackup(from: bakFile)
+        XCTAssertFalse(restoreRes.needsUnlock)
+        XCTAssertGreaterThan(restoredVault.stateEpoch, epoch0)
+        XCTAssertEqual(try restoredVault.getNote(noteId: "synced-v300-note").title, "跨端安全清理测试")
     }
 }
