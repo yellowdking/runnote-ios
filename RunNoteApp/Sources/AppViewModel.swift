@@ -34,9 +34,15 @@ public final class AppViewModel: ObservableObject {
     @Published public var syncShareNote: NoteSummary?
     @Published public var historyTargetNoteId: String?
     @Published public var shareSheetPayload: ActivityShareItem?
+    @Published public var isPrivacyCurtainVisible: Bool = false
 
-    public var activeEditorFlushHandler: (() async -> Void)?
-    private var backgroundedAt: Date?
+    private var activeEditorFlushToken: UUID?
+    private var activeEditorFlushHandler: (() async -> Void)?
+    private var bootstrapTask: Task<Void, Never>?
+    private var backgroundedUptime: TimeInterval?
+    private var lastUserActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var foregroundIdleTask: Task<Void, Never>?
+    private var openNoteGeneration: UInt64 = 0
     private var lastTrashPurgeAt: Date?
     private var toastTask: Task<Void, Never>?
 
@@ -45,10 +51,41 @@ public final class AppViewModel: ObservableObject {
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
+        Self.cleanupTemporaryExports()
 
-        Task {
+        bootstrapTask = Task {
             await bootstrap()
         }
+    }
+
+    public func registerEditorFlushHandler(token: UUID, handler: @escaping () async -> Void) {
+        activeEditorFlushToken = token
+        activeEditorFlushHandler = handler
+    }
+
+    public func unregisterEditorFlushHandler(token: UUID) {
+        if activeEditorFlushToken == token {
+            activeEditorFlushToken = nil
+            activeEditorFlushHandler = nil
+        }
+    }
+
+    public func clearEditorFlushHandler() {
+        activeEditorFlushToken = nil
+        activeEditorFlushHandler = nil
+    }
+
+    public func recordUserActivity() {
+        lastUserActivityUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    public static var exportsTempDir: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("runnote-exports", isDirectory: true)
+    }
+
+    public static func cleanupTemporaryExports() {
+        let dir = exportsTempDir
+        try? FileManager.default.removeItem(at: dir)
     }
 
     public func showToast(_ message: String) {
@@ -148,7 +185,17 @@ public final class AppViewModel: ObservableObject {
             showSettingsSheet = true
             return
         }
+        foregroundIdleTask?.cancel()
+        foregroundIdleTask = nil
         await flushActiveEditorIfNeeded()
+        performImmediateVaultLock()
+    }
+
+    private func performImmediateVaultLock() {
+        foregroundIdleTask?.cancel()
+        foregroundIdleTask = nil
+        backgroundedUptime = nil
+        clearEditorFlushHandler()
         syncBridge.lock()
         if let st = try? vault.lock() {
             vaultStatus = st
@@ -158,6 +205,8 @@ public final class AppViewModel: ObservableObject {
         activeNote = nil
         selectedNoteId = nil
         notes = []
+        shareSheetPayload = nil
+        Self.cleanupTemporaryExports()
     }
 
     public func setOrChangePassword(current: String, next: String) throws {
@@ -167,6 +216,8 @@ public final class AppViewModel: ObservableObject {
         if config.biometricEnabled, let dek = try? vault.exportCurrentDekForBiometrics() {
             BiometricDekStore.save(dek)
         }
+        recordUserActivity()
+        restartForegroundIdleTimer()
     }
 
     public func removePassword(current: String) throws {
@@ -177,6 +228,15 @@ public final class AppViewModel: ObservableObject {
             cfg.idleLockMin = 0
             cfg.biometricEnabled = false
         }) ?? config
+        restartForegroundIdleTimer()
+    }
+
+    public func updateIdleLockMinutes(_ minutes: Int) {
+        if let updated = try? vault.saveConfig({ $0.idleLockMin = minutes }) {
+            config = updated
+            recordUserActivity()
+            restartForegroundIdleTimer()
+        }
     }
 
     public func setBiometricEnabled(_ enabled: Bool) {
@@ -200,10 +260,41 @@ public final class AppViewModel: ObservableObject {
         if let cfg = try? vault.getConfig() {
             config = cfg
         }
+        isPrivacyCurtainVisible = false
+        recordUserActivity()
+        restartForegroundIdleTimer()
         purgeExpiredTrashIfNeeded(force: true)
         refreshNotes()
         _ = await syncBridge.pruneInactiveDevices(force: false)
         await refreshInboxSilently()
+    }
+
+    private func restartForegroundIdleTimer() {
+        foregroundIdleTask?.cancel()
+        foregroundIdleTask = nil
+        guard vaultStatus.unlocked,
+              vaultStatus.authMode == "password",
+              config.idleLockMin > 0 else {
+            return
+        }
+        let timeoutSec = TimeInterval(config.idleLockMin * 60)
+        foregroundIdleTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                guard self.vaultStatus.unlocked,
+                      self.vaultStatus.authMode == "password",
+                      self.config.idleLockMin > 0 else {
+                    break
+                }
+                let elapsed = ProcessInfo.processInfo.systemUptime - self.lastUserActivityUptime
+                let remaining = timeoutSec - elapsed
+                if remaining <= 0 {
+                    await self.lockVaultNow()
+                    break
+                }
+                let sleepSec = min(max(1.0, remaining), 15.0)
+                try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
+            }
+        }
     }
 
     public func purgeExpiredTrashIfNeeded(force: Bool = false) {
@@ -228,26 +319,36 @@ public final class AppViewModel: ObservableObject {
     public func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
-            backgroundedAt = Date()
-            let bgId = UIApplication.shared.beginBackgroundTask(withName: "RunNoteFlush")
+            if vaultStatus.unlocked && vaultStatus.authMode == "password" {
+                isPrivacyCurtainVisible = true
+            }
+            backgroundedUptime = ProcessInfo.processInfo.systemUptime
+            foregroundIdleTask?.cancel()
+            foregroundIdleTask = nil
+            let bgToken = BackgroundTaskToken(name: "RunNoteFlush")
             Task { @MainActor in
                 await flushActiveEditorIfNeeded()
                 syncBridge.handleSceneDidEnterBackground()
-                if bgId != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgId)
-                }
+                bgToken.end()
             }
         case .active:
-            let prevBg = backgroundedAt
-            backgroundedAt = nil
-            guard vaultStatus.unlocked else { return }
+            let prevBg = backgroundedUptime
+            backgroundedUptime = nil
+            guard vaultStatus.unlocked else {
+                isPrivacyCurtainVisible = false
+                return
+            }
             if vaultStatus.authMode == "password",
                config.idleLockMin > 0,
                let prevBg,
-               Date().timeIntervalSince(prevBg) >= Double(config.idleLockMin * 60) {
-                Task { await lockVaultNow() }
+               (ProcessInfo.processInfo.systemUptime - prevBg) >= Double(config.idleLockMin * 60) {
+                performImmediateVaultLock()
+                isPrivacyCurtainVisible = false
                 return
             }
+            isPrivacyCurtainVisible = false
+            recordUserActivity()
+            restartForegroundIdleTimer()
             Task {
                 purgeExpiredTrashIfNeeded(force: false)
                 let pulled = await syncBridge.handleSceneDidBecomeActive()
@@ -261,6 +362,9 @@ public final class AppViewModel: ObservableObject {
                 await refreshInboxSilently()
             }
         case .inactive:
+            if vaultStatus.unlocked && vaultStatus.authMode == "password" {
+                isPrivacyCurtainVisible = true
+            }
             Task { await flushActiveEditorIfNeeded() }
         @unknown default:
             break
@@ -290,7 +394,11 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func openNote(id: String) async {
+        recordUserActivity()
+        openNoteGeneration &+= 1
+        let gen = openNoteGeneration
         await flushActiveEditorIfNeeded()
+        guard openNoteGeneration == gen, vaultStatus.unlocked else { return }
         guard let full = try? vault.getNote(noteId: id) else { return }
         activeNote = full
         selectedNoteId = full.id
@@ -298,6 +406,8 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func closeActiveNote() async {
+        recordUserActivity()
+        openNoteGeneration &+= 1
         await flushActiveEditorIfNeeded()
         activeNote = nil
         selectedNoteId = nil
@@ -305,6 +415,8 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func createNewNote(type: String) async {
+        recordUserActivity()
+        openNoteGeneration &+= 1
         await flushActiveEditorIfNeeded()
         let nbId = selectedNotebookId ?? config.notebooks.first?.id
         guard let created = try? vault.createNote(type: type, notebookId: nbId) else {
@@ -320,6 +432,7 @@ public final class AppViewModel: ObservableObject {
     @discardableResult
     public func saveNote(_ updated: Note, skipAutoHistory: Bool = false) -> NoteSummary? {
         guard vaultStatus.unlocked else { return nil }
+        recordUserActivity()
         guard let summary = try? vault.saveNote(updated, skipAutoHistory: skipAutoHistory) else {
             return nil
         }
@@ -330,13 +443,11 @@ public final class AppViewModel: ObservableObject {
 
         if summary.autoPush {
             let noteId = updated.id
-            let bgId = UIApplication.shared.beginBackgroundTask(withName: "RunNoteAutoPush")
+            let bgToken = BackgroundTaskToken(name: "RunNoteAutoPush")
             Task.detached(priority: .utility) { [syncBridge] in
                 _ = await syncBridge.pushNoteToAutoPeers(noteId: noteId)
                 await MainActor.run {
-                    if bgId != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgId)
-                    }
+                    bgToken.end()
                 }
             }
         }
@@ -368,11 +479,13 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func deleteNote(_ summary: NoteSummary, permanent: Bool) {
-        try? vault.deleteNote(noteId: summary.id, permanent: permanent)
+        recordUserActivity()
         if activeNote?.id == summary.id {
+            clearEditorFlushHandler()
             activeNote = nil
             selectedNoteId = nil
         }
+        try? vault.deleteNote(noteId: summary.id, permanent: permanent)
         refreshNotes()
         showToast(permanent ? "已彻底删除" : "已移入废纸篓")
     }
@@ -386,6 +499,7 @@ public final class AppViewModel: ObservableObject {
     public func emptyTrash() {
         let count = (try? vault.emptyTrash()) ?? 0
         if let active = activeNote, active.trashed {
+            clearEditorFlushHandler()
             activeNote = nil
             selectedNoteId = nil
         }
@@ -450,13 +564,11 @@ public final class AppViewModel: ObservableObject {
         selectedNoteId = restored.id
         refreshNotes()
         if notes.first(where: { $0.id == noteId })?.autoPush == true {
-            let bgId = UIApplication.shared.beginBackgroundTask(withName: "RunNoteRestoreAutoPush")
+            let bgToken = BackgroundTaskToken(name: "RunNoteRestoreAutoPush")
             Task.detached(priority: .utility) { [syncBridge] in
                 _ = await syncBridge.pushNoteToAutoPeers(noteId: noteId)
                 await MainActor.run {
-                    if bgId != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgId)
-                    }
+                    bgToken.end()
                 }
             }
         }
@@ -468,26 +580,57 @@ public final class AppViewModel: ObservableObject {
         await flushActiveEditorIfNeeded()
         let latest = (try? vault.getNote(noteId: note.id)) ?? note
         let md = NoteCodec.exportNoteAsMarkdown(latest)
-        let safeTitle = latest.title
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let fileName = (safeTitle.isEmpty ? "笔记" : safeTitle) + ".md"
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        let safeTitle = Self.sanitizeExportFilename(latest.title, fallback: "笔记")
+        let fileName = "\(safeTitle).md"
+        Self.cleanupTemporaryExports()
+        try? FileManager.default.createDirectory(at: Self.exportsTempDir, withIntermediateDirectories: true)
+        let tempURL = Self.exportsTempDir.appendingPathComponent(fileName)
         try? md.data(using: .utf8)?.write(to: tempURL, options: .atomic)
         shareSheetPayload = ActivityShareItem(items: [tempURL])
     }
 
+    public static func sanitizeExportFilename(_ raw: String, fallback: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return fallback
+        }
+        return cleaned
+    }
+
+    public func exportBackupDataAsync() async throws -> Data {
+        let v = vault
+        return try await Task.detached(priority: .userInitiated) {
+            try v.exportBackupData()
+        }.value
+    }
+
     public func handleImportedBackupURL(_ url: URL) async {
+        if let task = bootstrapTask {
+            await task.value
+        }
         await flushActiveEditorIfNeeded()
+        clearEditorFlushHandler()
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let v = vault
         do {
-            let res = try vault.restoreBackup(from: url)
+            let res = try await Task.detached(priority: .userInitiated) {
+                try v.restoreBackup(from: url)
+            }.value
+            foregroundIdleTask?.cancel()
+            foregroundIdleTask = nil
+            backgroundedUptime = nil
+            isPrivacyCurtainVisible = false
             vaultStatus = res.status
             BiometricDekStore.clear()
             activeNote = nil
             selectedNoteId = nil
+            Self.cleanupTemporaryExports()
             if res.needsUnlock || !res.status.unlocked {
                 notes = []
                 showToast("已导入备份，请解锁")
@@ -498,6 +641,26 @@ public final class AppViewModel: ObservableObject {
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+}
+
+@MainActor
+private final class BackgroundTaskToken {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        self.id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        let cur = id
+        id = .invalid
+        UIApplication.shared.endBackgroundTask(cur)
     }
 }
 
