@@ -654,7 +654,7 @@ internal enum NoteParcelCodec {
         var copy = note
         copy.schemaVersion = 2
         if copy.type == "text" {
-            var content = copy.content
+            var content = NoteCodec.sanitizeTextNoteContent(copy.content)
             let htmlVal = content["html"]?.stringValue ?? ""
             let mdVal = content["markdown"]?.stringValue ?? ""
             if htmlVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !mdVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -796,7 +796,7 @@ internal enum NoteParcelCodec {
             savedAssets[aid] = (resolvedMime, fname)
         }
         if finalNote.type == "text" {
-            finalNote = backfillTextEmbeds(note: finalNote, savedAssets: savedAssets, parcelAssets: inlineMeta.assets)
+            finalNote.content = NoteCodec.sanitizeTextNoteContent(finalNote.content)
         }
 
         let sender = received.manifest.sender
@@ -821,43 +821,5 @@ internal enum NoteParcelCodec {
             incomingOcrText: inlineMeta.ocrText,
             incomingOcrAssetIds: inlineMeta.ocrAssetIds
         )
-    }
-
-    private static func backfillTextEmbeds(
-        note: Note,
-        savedAssets: [String: (mime: String, fileName: String)],
-        parcelAssets: [ParcelAssetMeta]
-    ) -> Note {
-        let referencedIds = collectNoteAssetIds(note)
-        guard !referencedIds.isEmpty else { return note }
-
-        var embeds = note.content["embeds"]?.arrayValue ?? []
-        var existingIds = Set<String>()
-        for el in embeds {
-            if let aid = el["assetId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
-                existingIds.insert(aid)
-            }
-        }
-
-        var changed = false
-        for aid in referencedIds where !existingIds.contains(aid) {
-            let saved = savedAssets[aid]
-            let meta = parcelAssets.first { $0.assetId.caseInsensitiveCompare(aid) == .orderedSame }
-            let mime = saved?.mime ?? meta?.mime ?? "image/png"
-            let name = (meta?.fileName.isEmpty == false ? meta!.fileName : nil)
-                ?? (saved?.fileName.isEmpty == false ? saved!.fileName : nil)
-                ?? "image"
-            embeds.append(.object([
-                "assetId": .string(aid),
-                "mime": .string(mime),
-                "name": .string(name)
-            ]))
-            existingIds.insert(aid)
-            changed = true
-        }
-        guard changed else { return note }
-        var updated = note
-        updated.content["embeds"] = .array(embeds)
-        return updated
     }
 }

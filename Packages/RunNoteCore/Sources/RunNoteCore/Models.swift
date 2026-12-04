@@ -672,6 +672,31 @@ public struct TextEmbedItem: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct LinkedDiagramEmbed: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var sourceNoteId: String
+    public var type: String
+    public var title: String
+    public var assetId: String
+    public var updatedAt: String
+
+    public init(
+        id: String = "",
+        sourceNoteId: String,
+        type: String = "sketch",
+        title: String = "未命名图示",
+        assetId: String = "",
+        updatedAt: String = ""
+    ) {
+        self.id = id.isEmpty ? "emb-\(sourceNoteId)" : id
+        self.sourceNoteId = sourceNoteId
+        self.type = type
+        self.title = title
+        self.assetId = assetId
+        self.updatedAt = updatedAt
+    }
+}
+
 // MARK: - Internal Vault Manifest (Dual KDF: Argon2id + PBKDF2-SHA256)
 
 internal struct KdfParams: Codable, Sendable, Equatable {

@@ -425,6 +425,7 @@ extension VaultManager {
 
             var normContent = incomingNote.content
             if ntype == "text" {
+                normContent = NoteCodec.sanitizeTextNoteContent(normContent)
                 let htmlVal = normContent["html"]?.stringValue ?? ""
                 let mdVal = normContent["markdown"]?.stringValue ?? ""
                 if htmlVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !mdVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

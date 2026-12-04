@@ -9,6 +9,15 @@ public enum NoteCodec {
     private static let textAssetRefRegex = try! NSRegularExpression(pattern: #"(?:data-asset-id=["']|asset://)([a-f0-9]{64})"#, options: [.caseInsensitive])
     private static let mdAssetLineRegex = try! NSRegularExpression(pattern: "^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
     private static let mdInlineAssetImgRegex = try! NSRegularExpression(pattern: "!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", options: [.caseInsensitive])
+    private static let mdLinkedDiagramFooterRegex = try! NSRegularExpression(
+        pattern: "(?:^|\\n+)(?:---\\s*\\n+)?##\\s*关联图示\\s*\\n+(?:-\\s*\\[[^\\]]*\\]\\(runnote://note/[^\\)]*\\)(?:\\s*\\([^\\)]*\\))?\\s*\\n*)+",
+        options: [.anchorsMatchLines]
+    )
+    private static let htmlLinkedDiagramFooterRegex = try! NSRegularExpression(
+        pattern: "(?:<hr\\s*/?>\\s*)?<h2[^>]*>\\s*关联图示\\s*</h2>\\s*<ul>(?:\\s*<li[^>]*>.*?runnote://note/.*?\\s*</li>)+\\s*</ul>",
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+    public static let validDiagramEmbedTypes: Set<String> = ["sketch", "mindmap", "topology"]
     private static let mdHeadingRegex = try! NSRegularExpression(pattern: "^(#{1,3})\\s+(.*)$")
     private static let mdChecklistRegex = try! NSRegularExpression(pattern: "^[-*]\\s+\\[([ xX])\\]\\s*(.*)$")
     private static let mdUlRegex = try! NSRegularExpression(pattern: "^[-*+]\\s+(.*)$")
@@ -643,16 +652,16 @@ public enum NoteCodec {
 
         switch note.type {
         case "text":
-            let htmlStr = content["html"]?.stringValue ?? ""
-            let mdStr = content["markdown"]?.stringValue ?? ""
+            let sanitized = sanitizeTextNoteContent(content)
+            let htmlStr = sanitized["html"]?.stringValue ?? ""
+            let mdStr = sanitized["markdown"]?.stringValue ?? ""
             let rawPlain = stripHtml(htmlStr).isEmpty ? stripHtml(markdownToHtml(mdStr)) : stripHtml(htmlStr)
             let plain = regexReplace(wsRegex, in: regexReplace(mdInlineAssetImgRegex, in: rawPlain, with: " "), with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !plain.isEmpty { parts.append(plain) }
-            if let embeds = content["embeds"]?.arrayValue {
-                for emb in embeds {
-                    if let t = emb["title"]?.stringValue, !t.isEmpty { parts.append(t) }
-                }
+            let diagrams = extractLinkedDiagrams(content: sanitized)
+            for emb in diagrams where !emb.title.isEmpty {
+                parts.append(emb.title)
             }
             let combined = "\(htmlStr)\n\(mdStr)"
             let matches = textAssetRefRegex.matches(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined))
@@ -662,11 +671,13 @@ public enum NoteCodec {
                     uniqueAssets.insert(combined[r].lowercased())
                 }
             }
-            let imgCount = max(uniqueAssets.count, content["embeds"]?.arrayValue?.count ?? 0)
+            let imgCount = uniqueAssets.count
             if !plain.isEmpty {
                 excerpt = String(plain.prefix(96))
             } else if imgCount > 0 {
                 excerpt = "[图片 · \(imgCount)张]"
+            } else if !diagrams.isEmpty {
+                excerpt = "[关联图示 · \(diagrams.count)]"
             }
         case "mindmap":
             var labels: [String] = []
@@ -763,12 +774,106 @@ public enum NoteCodec {
         )
     }
 
+    public static func stripLegacyDiagramFooterMarkdown(_ markdown: String) -> String {
+        guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        return regexReplace(mdLinkedDiagramFooterRegex, in: markdown, with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func extractLinkedDiagrams(content: [String: JSONValue]) -> [LinkedDiagramEmbed] {
+        guard let arr = content["embeds"]?.arrayValue else { return [] }
+        var out: [LinkedDiagramEmbed] = []
+        for (idx, item) in arr.enumerated() {
+            guard let obj = item.objectValue else { continue }
+            let srcId = (obj["sourceNoteId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !srcId.isEmpty, srcId.lowercased() != "undefined", isValidSafeId(srcId) else { continue }
+            let rawType = (obj["type"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let dtype = validDiagramEmbedTypes.contains(rawType) ? rawType : "sketch"
+            let eid = (obj["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (obj["title"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawAid = (obj["assetId"]?.stringValue ?? obj["snapshotAssetId"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanAid = isValidAssetId(rawAid) ? rawAid : ""
+            let updatedAt = (obj["updatedAt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            out.append(
+                LinkedDiagramEmbed(
+                    id: eid.isEmpty ? "emb-\(idx)-\(srcId)" : eid,
+                    sourceNoteId: srcId,
+                    type: dtype,
+                    title: title.isEmpty ? "未命名图示" : title,
+                    assetId: cleanAid,
+                    updatedAt: updatedAt
+                )
+            )
+        }
+        return out
+    }
+
+    public static func sanitizeTextNoteContent(_ content: [String: JSONValue]) -> [String: JSONValue] {
+        let rawMd = content["markdown"]?.stringValue ?? ""
+        let rawHtml = content["html"]?.stringValue ?? ""
+        var cleanMd = stripLegacyDiagramFooterMarkdown(rawMd)
+        var cleanHtml = rawHtml.isEmpty ? "" : regexReplace(htmlLinkedDiagramFooterRegex, in: rawHtml, with: "")
+
+        var hadInvalidEmbed = false
+        var validDiagrams: [JSONValue] = []
+        if let embeds = content["embeds"]?.arrayValue {
+            var combinedLc = "\(cleanHtml)\n\(cleanMd)".lowercased()
+            for item in embeds {
+                guard var obj = item.objectValue else {
+                    hadInvalidEmbed = true
+                    continue
+                }
+                let srcId = (obj["sourceNoteId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !srcId.isEmpty, srcId.lowercased() != "undefined", isValidSafeId(srcId) {
+                    let rawType = (obj["type"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    obj["sourceNoteId"] = .string(srcId)
+                    obj["type"] = .string(validDiagramEmbedTypes.contains(rawType) ? rawType : "sketch")
+                    validDiagrams.append(.object(obj))
+                } else {
+                    hadInvalidEmbed = true
+                    let aid = (obj["assetId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if isValidAssetId(aid), !combinedLc.contains(aid) {
+                        cleanMd = cleanMd.isEmpty ? "![图片](asset://\(aid))" : "\(cleanMd)\n\n![图片](asset://\(aid))"
+                        let fig = "<figure class=\"rn-image-block\" contenteditable=\"false\" data-asset-id=\"\(aid)\" data-width=\"100\"><img data-asset-id=\"\(aid)\" alt=\"图片\" /></figure>"
+                        cleanHtml = cleanHtml.isEmpty ? fig : "\(cleanHtml)\(fig)"
+                        combinedLc += "\n\(aid)"
+                    }
+                }
+            }
+        }
+
+        let rawMdTrimmed = rawMd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mdChanged = (!rawMd.isEmpty && cleanMd != rawMdTrimmed) || (rawMd.isEmpty && !cleanMd.isEmpty)
+        let htmlChanged = cleanHtml != rawHtml
+        if !hadInvalidEmbed && !mdChanged && !htmlChanged {
+            return content
+        }
+
+        var out = content
+        if mdChanged {
+            out["markdown"] = .string((rawMd.hasSuffix("\n") && !cleanMd.isEmpty) ? "\(cleanMd)\n" : cleanMd)
+        }
+        if htmlChanged {
+            let fallbackHtml = cleanMd.isEmpty ? "<p></p>" : markdownToHtml(cleanMd)
+            out["html"] = .string(cleanHtml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallbackHtml : cleanHtml)
+        }
+        if hadInvalidEmbed {
+            out["embeds"] = .array(validDiagrams)
+        }
+        return out
+    }
+
     public static func extractTextEmbeds(content: [String: JSONValue], markdown: String) -> [TextEmbedItem] {
         var result: [TextEmbedItem] = []
         var seen = Set<String>()
 
         if let embeds = content["embeds"]?.arrayValue {
             for emb in embeds {
+                let srcId = (emb["sourceNoteId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !srcId.isEmpty && srcId.lowercased() != "undefined" {
+                    continue
+                }
                 if let aid = emb["assetId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                    isValidAssetId(aid), seen.insert(aid).inserted {
                     let mime = emb["mime"]?.stringValue ?? "image/jpeg"
