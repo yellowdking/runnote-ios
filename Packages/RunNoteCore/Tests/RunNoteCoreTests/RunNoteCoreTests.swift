@@ -26,6 +26,37 @@ private actor TestQueueTracker {
     func items() -> [Int] { executed }
 }
 
+private actor TestQueueGate {
+    private var started = false
+    private var released = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markStarted() {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func waitStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func waitRelease() async {
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+}
+
 final class RunNoteCoreTests: XCTestCase {
 
     // MARK: - Fixture Loader
@@ -1266,28 +1297,32 @@ final class RunNoteCoreTests: XCTestCase {
 
         let serialQueue = OcrClient.AutoIndexSerialQueue()
         let tracker = TestQueueTracker()
+        let gate = TestQueueGate()
         let job1 = Task {
             await serialQueue.enqueue {
                 await tracker.record(1)
-                try? await Task.sleep(nanoseconds: 70_000_000)
+                await gate.markStarted()
+                await gate.waitRelease()
                 return OcrClient.RecognizeResult(ok: true, text: "one")
             }
         }
-        try await Task.sleep(nanoseconds: 15_000_000)
+        await gate.waitStarted()
         let job2 = Task {
             await serialQueue.enqueue {
                 await tracker.record(2)
                 return OcrClient.RecognizeResult(ok: true, text: "two")
             }
         }
+        try await Task.sleep(nanoseconds: 25_000_000)
         let job3 = Task {
             await serialQueue.enqueue {
                 await tracker.record(3)
                 return OcrClient.RecognizeResult(ok: true, text: "three")
             }
         }
-        try await Task.sleep(nanoseconds: 10_000_000)
+        try await Task.sleep(nanoseconds: 25_000_000)
         job2.cancel()
+        await gate.release()
 
         let r1 = await job1.value
         let r2 = await job2.value
