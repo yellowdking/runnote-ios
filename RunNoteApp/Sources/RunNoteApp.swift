@@ -14,7 +14,7 @@ public struct RunNoteApp: App {
                     .environmentObject(viewModel)
                     .onOpenURL { url in
                         if url.pathExtension.lowercased() == "rnbak" {
-                            Task {
+                            Task { @MainActor in
                                 await viewModel.handleImportedBackupURL(url)
                             }
                         }
