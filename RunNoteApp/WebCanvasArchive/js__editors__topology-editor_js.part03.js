@@ -1,3 +1,29 @@
+    const d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${c1.x.toFixed(1)} ${c1.y.toFixed(1)} ${c2.x.toFixed(1)} ${c2.y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+    // Cubic Bezier midpoint at t = 0.5
+    const mid = {
+      x: 0.125 * p1.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p2.x,
+      y: 0.125 * p1.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p2.y,
+    };
+    return { d, mid, p1, p2 };
+  }
+  const pts = buildOrthogonalWaypoints(p1, fp, p2, tp);
+  const d = polylineToRoundedPath(pts, CORNER_RADIUS);
+  const mid = polylineMidpoint(pts);
+  return { d, mid, p1, p2 };
+}
+
+function extractSvgInner(svgMarkup) {
+  const str = String(svgMarkup || '');
+  const vbMatch = str.match(/viewBox\s*=\s*["']([^"']+)["']/i);
+  const viewBox = vbMatch ? vbMatch[1] : '0 0 24 24';
+  const openEnd = str.indexOf('>');
+  const closeStart = str.lastIndexOf('</svg>');
+  const inner = openEnd >= 0 && closeStart > openEnd ? str.slice(openEnd + 1, closeStart) : '';
+  return { viewBox, inner };
+}
+
+// Main Editor Factory
+export function createEditor(container, note, ctx = {}) {
   injectStyles();
 
   let theme = ctx.theme === 'dark' ? 'dark' : 'light';
@@ -110,7 +136,6 @@
       </div>
       <div class="rn-topo-empty" style="display:none">
         <div class="rn-topo-empty-title">开始绘制设备与网络拓扑</div>
-        <div class="rn-topo-empty-sub">从左侧胶囊坞点击或拖拽设备到画布，悬停设备卡片边缘圆点即可磁吸连线</div>
       </div>
     </div>
 
@@ -126,13 +151,13 @@
       <button type="button" class="rn-topo-tool-btn" data-action="add-group" title="添加子网分组框 (G)">${UI_SVGS.subnet}</button>
       <div class="rn-topo-tool-sep"></div>
       <button type="button" class="rn-topo-tool-btn" data-action="toggle-style" title="切换连线样式：折线 / 曲线">${UI_SVGS.ortho}<span>折线</span></button>
-      <button type="button" class="rn-topo-tool-btn" data-action="toggle-snap" title="16px 网格吸附">${UI_SVGS.snap}</button>
+      <button type="button" class="rn-topo-tool-btn" data-action="toggle-snap" title="网格吸附">${UI_SVGS.snap}</button>
       <button type="button" class="rn-topo-tool-btn" data-action="auto-tidy" title="自动整理对齐并居中">${UI_SVGS.tidy}</button>
       <button type="button" class="rn-topo-tool-btn" data-action="lan-scan" title="局域网扫描">${getRadarSvg()}<span>局域网扫描</span></button>
       <div class="rn-topo-tool-sep"></div>
-      <button type="button" class="rn-topo-tool-btn" data-action="undo" title="撤销 (Ctrl+Z)">${UI_SVGS.undo}</button>
-      <button type="button" class="rn-topo-tool-btn" data-action="redo" title="重做 (Ctrl+Y)">${UI_SVGS.redo}</button>
-      <button type="button" class="rn-topo-tool-btn is-danger" data-action="delete" title="删除选中项 (Delete)">${UI_SVGS.trash}</button>
+      <button type="button" class="rn-topo-tool-btn" data-action="undo" title="${IS_MAC ? '撤销 (⌘Z)' : '撤销 (Ctrl+Z)'}">${UI_SVGS.undo}</button>
+      <button type="button" class="rn-topo-tool-btn" data-action="redo" title="${IS_MAC ? '重做 (⇧⌘Z)' : '重做 (Ctrl+Y)'}">${UI_SVGS.redo}</button>
+      <button type="button" class="rn-topo-tool-btn is-danger" data-action="delete" title="${IS_MAC ? '删除选中项 (⌫)' : '删除选中项 (Delete)'}">${UI_SVGS.trash}</button>
     </div>
 
     <div class="rn-topo-viewport-pill" aria-label="画布视图控制">
@@ -532,20 +557,3 @@
         (d) => `<option value="${d.type}" ${d.type === node.deviceType ? 'selected' : ''}>${escapeHtml(d.label)}</option>`
       ).join('');
 
-      const statusBtnsHtml = STATUS_OPTIONS.map((s) => {
-        const dot = s.value !== 'none'
-          ? `<span class="rn-topo-status-dot-sm" style="background:${isDark ? s.dark : s.light}"></span>`
-          : '';
-        return `<button type="button" class="rn-topo-seg-btn ${node.status === s.value ? 'is-active' : ''}" data-status="${s.value}">${dot}${s.label}</button>`;
-      }).join('');
-
-      const swatchesHtml = PALETTE.map(
-        (c) => `<button type="button" class="rn-topo-swatch ${(node.color || '').toUpperCase() === c.hex.toUpperCase() ? 'is-active' : ''}" data-color="${c.hex}" title="${c.name}" style="background:${adaptColor(c.hex, isDark)}"></button>`
-      ).join('');
-
-      inspectorEl.innerHTML = `
-        <div class="rn-topo-insp-head">
-          <div class="rn-topo-insp-title">${getDeviceSvg(node.deviceType)}<span>设备属性</span></div>
-          <button type="button" class="rn-topo-insp-close" title="关闭面板">${UI_SVGS.close}</button>
-        </div>
-        <div class="rn-topo-insp-body">
