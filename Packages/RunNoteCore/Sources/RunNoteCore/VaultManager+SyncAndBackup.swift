@@ -40,14 +40,16 @@ extension VaultManager {
                 let matchSource: String
                 if inOcr && !(inTitle || inTags || inBody) {
                     matchSource = "ocr"
-                    snippet = extractSnippet(source: entry.ocrText, lower: ocrL, term: firstTerm, fallback: entry.excerpt)
+                    let hitTerm = terms.first(where: { ocrL.contains($0) }) ?? firstTerm
+                    snippet = extractSnippet(source: entry.ocrText, term: hitTerm, fallback: entry.excerpt)
                 } else if inTitle {
                     matchSource = "title"
                 } else if inTags {
                     matchSource = "tag"
                 } else {
                     matchSource = "content"
-                    snippet = extractSnippet(source: entry.searchText, lower: bodyL, term: firstTerm, fallback: entry.excerpt)
+                    let hitTerm = terms.first(where: { bodyL.contains($0) }) ?? firstTerm
+                    snippet = extractSnippet(source: entry.searchText, term: hitTerm, fallback: entry.excerpt)
                 }
                 scored.append((score, SearchResult(summary: entry, snippet: snippet, matchSource: matchSource)))
             }
@@ -60,15 +62,15 @@ extension VaultManager {
         }
     }
 
-    private func extractSnippet(source: String, lower: String, term: String, fallback: String) -> String {
-        guard let r = lower.range(of: term), source.count == lower.count else { return fallback }
-        let dist = lower.distance(from: lower.startIndex, to: r.lowerBound)
-        let startOffset = max(0, dist - 20)
-        let endOffset = min(source.count, dist + term.count + 60)
-        let sIdx = source.index(source.startIndex, offsetBy: startOffset)
-        let eIdx = source.index(source.startIndex, offsetBy: endOffset)
-        let pfx = startOffset > 0 ? "…" : ""
-        let sfx = endOffset < source.count ? "…" : ""
+    internal func extractSnippet(source: String, term: String, fallback: String) -> String {
+        guard !term.isEmpty,
+              let r = source.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return fallback
+        }
+        let sIdx = source.index(r.lowerBound, offsetBy: -20, limitedBy: source.startIndex) ?? source.startIndex
+        let eIdx = source.index(r.upperBound, offsetBy: 60, limitedBy: source.endIndex) ?? source.endIndex
+        let pfx = sIdx > source.startIndex ? "…" : ""
+        let sfx = eIdx < source.endIndex ? "…" : ""
         return "\(pfx)\(source[sIdx..<eIdx])\(sfx)"
     }
 
@@ -638,51 +640,63 @@ extension VaultManager {
 
     // MARK: - Encrypted `.rnbak` Backup & Sync-Identity-Isolated Restore
 
+    private func collectBackupFileEntriesUnlocked() -> [(name: String, fileURL: URL)] {
+        let fm = FileManager.default
+        var fileEntries: [(name: String, fileURL: URL)] = []
+
+        for rel in ["vault.json", "config.enc", "index.enc"] {
+            let p = dataDir.appendingPathComponent(rel)
+            if fm.fileExists(atPath: p.path) {
+                fileEntries.append((rel, p))
+            }
+        }
+        for (folder, ext, dirURL) in [("notes", "rn", notesDir), ("assets", "rna", assetsDir)] {
+            let items = ((try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension == ext }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for f in items {
+                fileEntries.append(("\(folder)/\(f.lastPathComponent)", f))
+            }
+        }
+        let hDirs = ((try? fm.contentsOfDirectory(at: historyDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { NoteCodec.isValidSafeId($0.lastPathComponent) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for hd in hDirs {
+            let rnhs = ((try? fm.contentsOfDirectory(at: hd, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension == "rnh" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for f in rnhs {
+                fileEntries.append(("history/\(hd.lastPathComponent)/\(f.lastPathComponent)", f))
+            }
+        }
+        return fileEntries
+    }
+
     public func exportBackupData() throws -> Data {
         try synchronized {
             guard exists else { throw VaultError.notFound("尚未初始化保险库") }
-            let fm = FileManager.default
+            let fileEntries = collectBackupFileEntriesUnlocked()
+            guard fileEntries.count <= MinimalZipArchive.maxStandardZipEntries else {
+                throw VaultError.ioError("备份文件数量超出上限")
+            }
             var entries: [(name: String, data: Data)] = []
-
-            for rel in ["vault.json", "config.enc", "index.enc"] {
-                let p = dataDir.appendingPathComponent(rel)
-                if fm.fileExists(atPath: p.path), let d = try? Data(contentsOf: p) {
-                    entries.append((rel, d))
+            entries.reserveCapacity(fileEntries.count)
+            for item in fileEntries {
+                if let d = try? Data(contentsOf: item.fileURL) {
+                    entries.append((item.name, d))
                 }
             }
-            for (folder, ext, dirURL) in [("notes", "rn", notesDir), ("assets", "rna", assetsDir)] {
-                let items = ((try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil)) ?? [])
-                    .filter { $0.pathExtension == ext }
-                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                for f in items {
-                    if let d = try? Data(contentsOf: f) {
-                        entries.append(("\(folder)/\(f.lastPathComponent)", d))
-                    }
-                }
-            }
-            let hDirs = ((try? fm.contentsOfDirectory(at: historyDir, includingPropertiesForKeys: nil)) ?? [])
-                .filter { NoteCodec.isValidSafeId($0.lastPathComponent) }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            for hd in hDirs {
-                let rnhs = ((try? fm.contentsOfDirectory(at: hd, includingPropertiesForKeys: nil)) ?? [])
-                    .filter { $0.pathExtension == "rnh" }
-                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                for f in rnhs {
-                    if let d = try? Data(contentsOf: f) {
-                        entries.append(("history/\(hd.lastPathComponent)/\(f.lastPathComponent)", d))
-                    }
-                }
-            }
-            return MinimalZipArchive.createStoredZip(entries: entries)
+            return try MinimalZipArchive.createStoredZip(entries: entries)
         }
     }
 
     @discardableResult
     public func exportBackup(to destURL: URL) throws -> Int {
-        let zipData = try exportBackupData()
-        try VaultCrypto.atomicWriteBytes(to: destURL, data: zipData, excludeBackup: false)
-        let parsed = try MinimalZipArchive.extractAll(from: zipData)
-        return parsed.count
+        try synchronized {
+            guard exists else { throw VaultError.notFound("尚未初始化保险库") }
+            let fileEntries = collectBackupFileEntriesUnlocked()
+            return try MinimalZipArchive.writeStoredZip(fileEntries: fileEntries, to: destURL, excludeBackup: false)
+        }
     }
 
     public func restoreBackup(from srcURL: URL) throws -> RestoreResult {
@@ -695,16 +709,28 @@ extension VaultManager {
         return try restoreBackupData(data)
     }
 
-    /// Validates `.rnbak` archive and stages restore while intentionally skipping any foreign `sync_state.enc`
-    /// inside the archive (preventing cross-device sync identity cloning / split-brain). If this device already
-    /// had a local sync identity unlocked prior to restore, re-wraps it under the restored vault's DEK on unlock.
+    /// Validates `.rnbak` archive and stages restore into a sibling staging directory before atomic swap
+    /// while intentionally skipping any foreign `sync_state.enc` inside the archive (preventing cross-device
+    /// sync identity cloning / split-brain). If this device already had a local sync identity unlocked prior
+    /// to restore, re-wraps it under the restored vault's DEK on unlock.
     public func restoreBackupData(_ archiveData: Data) throws -> RestoreResult {
         try synchronized {
-            let rawEntries = try MinimalZipArchive.extractAll(from: archiveData)
-            var staged: [(rel: String, data: Data)] = []
-            var manifestBytes: Data?
+            try ensureDirs()
+            let fm = FileManager.default
+            let tok = VaultCrypto.randomBytes(6).map { String(format: "%02x", $0) }.joined()
+            let stageDir = dataDir.appendingPathComponent(".restore_stage_\(tok)", isDirectory: true)
+            let rollbackDir = dataDir.appendingPathComponent(".restore_prev_\(tok)", isDirectory: true)
+            defer {
+                try? fm.removeItem(at: stageDir)
+                try? fm.removeItem(at: rollbackDir)
+            }
 
-            for (name, bytes) in rawEntries {
+            for sub in ["notes", "assets", "history"] {
+                try fm.createDirectory(at: stageDir.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
+            }
+
+            var manifestBytes: Data?
+            try MinimalZipArchive.extractToHandler(from: archiveData) { name, bytes in
                 if name.contains("\\") || name.contains(":") || name.hasPrefix("/") {
                     throw VaultError.corrupt("备份包包含非法路径")
                 }
@@ -715,7 +741,7 @@ extension VaultManager {
 
                 // Strictly skip foreign `sync_state.enc` from the backup archive!
                 if name == "sync_state.enc" {
-                    continue
+                    return
                 }
 
                 let allowed = (name == "vault.json" || name == "config.enc" || name == "index.enc")
@@ -723,9 +749,10 @@ extension VaultManager {
                     || (parts.count == 2 && parts[0] == "assets" && parts[1].hasSuffix(".rna") && NoteCodec.isValidAssetId(String(parts[1].dropLast(4))))
                     || (parts.count == 3 && parts[0] == "history" && NoteCodec.isValidSafeId(parts[1]) && parts[2].hasSuffix(".rnh") && NoteCodec.isValidSafeId(String(parts[2].dropLast(4))))
 
-                guard allowed else { continue }
+                guard allowed else { return }
                 if name == "vault.json" { manifestBytes = bytes }
-                staged.append((name, bytes))
+                let stagedTarget = stageDir.appendingPathComponent(name)
+                try VaultCrypto.atomicWriteBytes(to: stagedTarget, data: bytes)
             }
 
             guard let mfBytes = manifestBytes,
@@ -737,20 +764,39 @@ extension VaultManager {
 
             let preservedLocalSync: Data? = (dek != nil) ? (try? loadSyncState()) : nil
 
-            try ensureDirs()
-            let fm = FileManager.default
-            for dir in [notesDir, assetsDir, historyDir] {
-                if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                    for c in children { try? fm.removeItem(at: c) }
-                }
-            }
-            for f in [configFile, indexFile, manifestFile, syncStateFile] {
-                try? fm.removeItem(at: f)
-            }
+            // Atomic two-phase directory & root-file swap with rollback if any move fails
+            try fm.createDirectory(at: rollbackDir, withIntermediateDirectories: true)
+            let swapItems = ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "sync_state.enc"]
+            var movedToRollback: [String] = []
+            var movedFromStage: [String] = []
 
-            for (rel, bytes) in staged {
-                let target = dataDir.appendingPathComponent(rel)
-                try VaultCrypto.atomicWriteBytes(to: target, data: bytes)
+            do {
+                for item in swapItems {
+                    let liveURL = dataDir.appendingPathComponent(item)
+                    if fm.fileExists(atPath: liveURL.path) {
+                        try fm.moveItem(at: liveURL, to: rollbackDir.appendingPathComponent(item))
+                        movedToRollback.append(item)
+                    }
+                }
+                for item in ["notes", "assets", "history", "vault.json", "config.enc", "index.enc"] {
+                    let stagedURL = stageDir.appendingPathComponent(item)
+                    if fm.fileExists(atPath: stagedURL.path) {
+                        try fm.moveItem(at: stagedURL, to: dataDir.appendingPathComponent(item))
+                        movedFromStage.append(item)
+                    }
+                }
+                try ensureDirs()
+            } catch {
+                for item in movedFromStage {
+                    try? fm.removeItem(at: dataDir.appendingPathComponent(item))
+                }
+                for item in movedToRollback {
+                    let rbURL = rollbackDir.appendingPathComponent(item)
+                    let liveURL = dataDir.appendingPathComponent(item)
+                    try? fm.removeItem(at: liveURL)
+                    try? fm.moveItem(at: rbURL, to: liveURL)
+                }
+                throw VaultError.ioError("恢复备份失败")
             }
 
             forceClearMemory()
