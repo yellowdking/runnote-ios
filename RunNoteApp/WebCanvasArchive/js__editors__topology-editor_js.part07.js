@@ -1,3 +1,62 @@
+          reject(err);
+        }
+      };
+      img.onerror = (err) => reject(err);
+      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
+    });
+  }
+
+  async function exportPNG() {
+    return rasterizeSvgToPng(3600, 2);
+  }
+
+  async function captureSnapshot() {
+    return rasterizeSvgToPng(1200, 2);
+  }
+
+  function escMd(s) {
+    return String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim() || '-';
+  }
+
+  function exportMarkdown() {
+    const lines = [];
+    lines.push(`# ${note?.title || '网络与设备拓扑'}`);
+    lines.push('');
+
+    if (state.groups.length) {
+      lines.push('## 子网 / VLAN 分组');
+      lines.push('');
+      lines.push('| 分组名称 | 网段 (CIDR) | 包含设备数 |');
+      lines.push('| --- | --- | --- |');
+      for (const g of state.groups) {
+        const inside = state.nodes.filter((n) => {
+          const cx = n.x + NODE_W / 2;
+          const cy = n.y + NODE_H / 2;
+          return cx >= g.x && cx <= g.x + g.w && cy >= g.y && cy <= g.y + g.h;
+        }).length;
+        lines.push(`| ${escMd(g.title)} | \`${escMd(g.subnet)}\` | ${inside} |`);
+      }
+      lines.push('');
+    }
+
+    lines.push('## 设备清单');
+    lines.push('');
+    if (state.nodes.length) {
+      lines.push('| 设备名称 | 类型 | IP 地址 | MAC 地址 | 角色 | 状态 | 备注 |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+      const statusLabel = Object.fromEntries(STATUS_OPTIONS.map((s) => [s.value, s.label]));
+      for (const n of state.nodes) {
+        const typeName = DEVICE_MAP[n.deviceType]?.label || n.deviceType;
+        const ipCell = n.ip?.trim() ? `\`${escMd(n.ip)}\`` : '-';
+        const macCell = n.mac?.trim() ? `\`${escMd(n.mac)}\`` : '-';
+        lines.push(
+          `| ${escMd(n.name)} | ${escMd(typeName)} | ${ipCell} | ${macCell} | ${escMd(n.role)} | ${escMd(statusLabel[n.status] || n.status)} | ${escMd(n.notes)} |`
+        );
+      }
+    } else {
+      lines.push('_暂无设备_');
+    }
+    lines.push('');
 
     lines.push('## 网络连接关系');
     lines.push('');
@@ -37,6 +96,8 @@
     dockListEl.removeEventListener('pointerdown', onDockPointerDown);
     window.removeEventListener('pointermove', onWindowPointerMove);
     window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
+    window.removeEventListener('blur', onWindowPointerCancel);
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
     if (dragGhostEl) {
