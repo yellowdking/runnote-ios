@@ -51,6 +51,8 @@ public struct SettingsSheet: View {
     @State private var exportDocument: BackupArchiveDocument?
     @State private var showExporter: Bool = false
     @State private var showImporter: Bool = false
+    @State private var exportingBackup: Bool = false
+    @State private var suppressOcrAutoIndexSave: Bool = false
 
     public init() {}
 
@@ -188,9 +190,7 @@ public struct SettingsSheet: View {
                         return
                     }
                     let mins = Int(raw) ?? 0
-                    if let updated = try? viewModel.vault.saveConfig({ $0.idleLockMin = mins }) {
-                        viewModel.config = updated
-                    }
+                    viewModel.updateIdleLockMinutes(mins)
                 }
                 .opacity(isProtected ? 1.0 : 0.55)
             }
@@ -323,7 +323,7 @@ public struct SettingsSheet: View {
                 }
 
                 DeployCommandGuideBox(
-                    title: "自建中继部署命令（Docker，放行 TCP 18620）",
+                    title: "自建部署命令",
                     command: OcrClient.deployCommand
                 ) {
                     UIPasteboard.general.string = OcrClient.deployCommand
@@ -338,6 +338,10 @@ public struct SettingsSheet: View {
             }
             .tint(palette.accent)
             .onChange(of: ocrAutoIndex) { nextVal in
+                if suppressOcrAutoIndexSave {
+                    suppressOcrAutoIndexSave = false
+                    return
+                }
                 let effMode = (viewModel.config.ocr.mode == "custom" && !viewModel.config.ocr.host.isEmpty) ? "custom" : "builtin"
                 let effHost = effMode == "custom" ? viewModel.config.ocr.host : ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 let effPort = effMode == "custom" ? viewModel.config.ocr.port : (Int(ocrPortDraft) ?? 18620)
@@ -390,6 +394,20 @@ public struct SettingsSheet: View {
                 Spacer()
                 Button("测试") {
                     Task {
+                        if relayChoice == "custom" {
+                            let draftUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !draftUri.isEmpty {
+                                relayPingText = "测试中…"
+                                let res = await viewModel.syncBridge.pingRelayDraft(rawUri: draftUri)
+                                relayPingOk = res.ok
+                                relayPingText = res.ok ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText) : (res.error.isEmpty ? "连接失败" : res.error)
+                                return
+                            } else if !isCustomSaved {
+                                relayPingOk = false
+                                relayPingText = "请粘贴中继链接"
+                                return
+                            }
+                        }
                         relayPingText = "测试中…"
                         let res = await viewModel.syncBridge.ping()
                         relayPingOk = res.ok
@@ -428,7 +446,7 @@ public struct SettingsSheet: View {
             }
 
             if relayChoice == "custom" {
-                TextField("粘贴 synctool://relay?... 中继链接", text: $customRelayUriDraft)
+                TextField("粘贴中继链接", text: $customRelayUriDraft)
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -490,7 +508,7 @@ public struct SettingsSheet: View {
                 }
 
                 DeployCommandGuideBox(
-                    title: "自建中转部署命令（Docker，放行 TCP 54843）",
+                    title: "自建部署命令",
                     command: SyncBridge.relayDeployCommand
                 ) {
                     UIPasteboard.general.string = SyncBridge.relayDeployCommand
@@ -504,23 +522,27 @@ public struct SettingsSheet: View {
         settingsCard(title: "备份与存储") {
             HStack(spacing: 10) {
                 Button {
+                    guard !exportingBackup else { return }
+                    exportingBackup = true
                     Task {
                         await viewModel.flushActiveEditorIfNeeded()
-                        if let data = try? viewModel.vault.exportBackupData() {
+                        if let data = try? await viewModel.exportBackupDataAsync() {
                             exportDocument = BackupArchiveDocument(data: data)
                             showExporter = true
                         } else {
                             viewModel.showToast("导出失败")
                         }
+                        exportingBackup = false
                     }
                 } label: {
-                    Text("导出备份")
+                    Text(exportingBackup ? "导出中…" : "导出备份")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(palette.textPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .background(palette.bgInset, in: Capsule())
                 }
+                .disabled(exportingBackup)
 
                 Button {
                     showImporter = true
@@ -554,7 +576,10 @@ public struct SettingsSheet: View {
         ocrChoice = ocr.mode == "custom" ? "custom" : "builtin"
         ocrHostDraft = ocr.host
         ocrPortDraft = "\(ocr.port)"
-        ocrAutoIndex = ocr.autoIndex
+        if ocrAutoIndex != ocr.autoIndex {
+            suppressOcrAutoIndexSave = true
+            ocrAutoIndex = ocr.autoIndex
+        }
         ocrStatusLabel = ocrChoice == "builtin" ? "官方中继" : (ocr.host.isEmpty ? "未配置自定义中继" : "自定义中继")
 
         Task {
