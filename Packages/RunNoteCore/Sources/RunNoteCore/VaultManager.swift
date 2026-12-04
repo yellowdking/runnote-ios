@@ -54,6 +54,7 @@ public final class VaultManager: @unchecked Sendable {
     internal var index: [String: NoteSummary] = [:]
     internal var lastSnapshotMeta: [String: (ts: TimeInterval, hash: String)] = [:]
     internal var pendingMigratedSyncState: Data?
+    internal var stateEpochInternal: UInt64 = 1
 
     public init(
         dataDir: URL = VaultManager.defaultDataDirectory(),
@@ -93,6 +94,14 @@ public final class VaultManager: @unchecked Sendable {
 
     public var isUnlocked: Bool {
         synchronized { dek != nil }
+    }
+
+    public var stateEpoch: UInt64 {
+        synchronized { stateEpochInternal }
+    }
+
+    internal func bumpStateEpochUnlocked() {
+        stateEpochInternal &+= 1
     }
 
     public var exists: Bool {
@@ -261,6 +270,7 @@ public final class VaultManager: @unchecked Sendable {
             try writeManifest(newManifest)
             manifest = newManifest
             dek = freshDek
+            bumpStateEpochUnlocked()
             config = AppConfig()
             index.removeAll()
             lastSnapshotMeta.removeAll()
@@ -326,9 +336,11 @@ public final class VaultManager: @unchecked Sendable {
 
     internal func finishUnlockWithDek(_ unwrapped: Data, manifest mf: VaultManifest) throws -> VaultStatus {
         try ensureDirs()
+        VaultCrypto.sweepStaleTempFiles(in: [dataDir, notesDir, assetsDir, historyDir, backupsDir])
         manifest = mf
         VaultCrypto.zeroData(&dek)
         dek = unwrapped
+        bumpStateEpochUnlocked()
         lastSnapshotMeta.removeAll()
 
         if let migratedSync = pendingMigratedSyncState {
@@ -398,6 +410,7 @@ public final class VaultManager: @unchecked Sendable {
                 throw VaultError.invalidArgument("尚未设置密码")
             }
             VaultCrypto.zeroData(&dek)
+            bumpStateEpochUnlocked()
             index.removeAll()
             config = AppConfig()
             lastSnapshotMeta.removeAll()
@@ -409,6 +422,7 @@ public final class VaultManager: @unchecked Sendable {
         synchronized {
             VaultCrypto.zeroData(&dek)
             VaultCrypto.zeroData(&pendingMigratedSyncState)
+            bumpStateEpochUnlocked()
             index.removeAll()
             config = AppConfig()
             manifest = nil
