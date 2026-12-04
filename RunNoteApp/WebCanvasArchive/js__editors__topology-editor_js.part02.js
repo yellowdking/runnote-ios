@@ -1,3 +1,29 @@
+  border: 1px solid var(--topo-border);
+  box-shadow: var(--topo-shadow), var(--topo-glaze);
+  z-index: 46;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--topo-ease), transform 200ms var(--topo-ease);
+}
+.rn-topo-scan-popover.is-open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+.rn-topo-scan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 14px 9px;
+  border-bottom: 1px solid var(--topo-border);
+}
+.rn-topo-scan-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--topo-text);
 }
 .rn-topo-scan-title svg {
@@ -542,29 +568,3 @@ function computeLinkGeometry(p1, fp, p2, tp, style) {
     const ctrl = clamp(dist * 0.42, 42, 160);
     const c1 = { x: p1.x + n1.x * ctrl, y: p1.y + n1.y * ctrl };
     const c2 = { x: p2.x + n2.x * ctrl, y: p2.y + n2.y * ctrl };
-    const d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${c1.x.toFixed(1)} ${c1.y.toFixed(1)} ${c2.x.toFixed(1)} ${c2.y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
-    // Cubic Bezier midpoint at t = 0.5
-    const mid = {
-      x: 0.125 * p1.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p2.x,
-      y: 0.125 * p1.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p2.y,
-    };
-    return { d, mid, p1, p2 };
-  }
-  const pts = buildOrthogonalWaypoints(p1, fp, p2, tp);
-  const d = polylineToRoundedPath(pts, CORNER_RADIUS);
-  const mid = polylineMidpoint(pts);
-  return { d, mid, p1, p2 };
-}
-
-function extractSvgInner(svgMarkup) {
-  const str = String(svgMarkup || '');
-  const vbMatch = str.match(/viewBox\s*=\s*["']([^"']+)["']/i);
-  const viewBox = vbMatch ? vbMatch[1] : '0 0 24 24';
-  const openEnd = str.indexOf('>');
-  const closeStart = str.lastIndexOf('</svg>');
-  const inner = openEnd >= 0 && closeStart > openEnd ? str.slice(openEnd + 1, closeStart) : '';
-  return { viewBox, inner };
-}
-
-// Main Editor Factory
-export function createEditor(container, note, ctx = {}) {
