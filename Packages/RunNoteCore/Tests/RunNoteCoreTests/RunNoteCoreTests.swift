@@ -11,6 +11,15 @@ import UniformTypeIdentifiers
 
 private typealias JSONValue = RunNoteCore.JSONValue
 
+private actor TestHandshakeCounter {
+    private var count = 0
+    func next() -> Int {
+        count += 1
+        return count
+    }
+    func value() -> Int { count }
+}
+
 final class RunNoteCoreTests: XCTestCase {
 
     // MARK: - Fixture Loader
@@ -1009,5 +1018,209 @@ final class RunNoteCoreTests: XCTestCase {
         )
         XCTAssertEqual(recvOpts.appId, "com.yellowdking.runnote")
         XCTAssertNotNil(recvOpts.onManifestReady)
+    }
+
+    // MARK: - 9. v2.1.1 SyncToolSDK v0.5.0 KeyStore (`listAllDevices`, `O(1)` `markSeenMsgId`) & OcrClient v0.7.0 Hardening
+
+    func testV211SyncToolV050AndOcrClientV070Hardening() async throws {
+        let vaultDir = try makeTempDir("v211-vault")
+        defer { try? FileManager.default.removeItem(at: vaultDir) }
+
+        let vault = VaultManager(dataDir: vaultDir)
+        _ = try vault.initVault(mode: "local")
+        let ks = VaultSyncKeyStore(vault: vault)
+
+        // 9a. `listAllDevices()` returns all devices (including `revoked == true`) sorted by `deviceId`,
+        // while `listDevices()` returns only `!revoked`.
+        let devC = "cccccccccccccccccccccccccccccccc"
+        let devA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let devB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        try await ks.putDevice(DeviceCard(deviceId: devC, label: "C", platform: "windows", signPk: "sc", kemPk: "kc", issuedAt: 100, cardSig: "sigc", pairedAt: 30, revoked: false))
+        try await ks.putDevice(DeviceCard(deviceId: devA, label: "A", platform: "macos", signPk: "sa", kemPk: "ka", issuedAt: 100, cardSig: "siga", pairedAt: 10, revoked: false))
+        try await ks.putDevice(DeviceCard(deviceId: devB, label: "B", platform: "android", signPk: "sb", kemPk: "kb", issuedAt: 100, cardSig: "sigb", pairedAt: 20, revoked: true))
+
+        let allDevs = try await ks.listAllDevices()
+        let activeDevs = try await ks.listDevices()
+        XCTAssertEqual(allDevs.map(\.deviceId), [devA, devB, devC])
+        XCTAssertEqual(activeDevs.map(\.deviceId), [devA, devC])
+
+        // 9b. `markSeenMsgId` / `markSeenMsgIdInternal` amortized `O(1)` `minSeenAtCache` & `defaultSeenMsgMaxEntries`
+        XCTAssertEqual(defaultSeenMsgMaxEntries, 65_536)
+        let nowBase: Int64 = 1_765_500_000
+
+        // Seed 8 fresh entries (`minEntries: 4, maxEntries: 8`)
+        for idx in 1...8 {
+            let mid = String(format: "%032x", idx)
+            try await ks.markSeenMsgIdInternal(
+                mid,
+                createdAt: nowBase + Int64(idx * 10),
+                seenAt: nowBase + Int64(idx * 100),
+                nowSec: nowBase + 1_000,
+                minEntries: 4,
+                maxEntries: 8,
+                persistToDisk: false
+            )
+        }
+        let st8 = try await ks.debugSeenMsgState()
+        XCTAssertEqual(st8.count, 8)
+        XCTAssertEqual(st8.minSeenAtCache, nowBase + 100)
+
+        // Updating the current minimum entry to a newer `seenAt` invalidates and recomputes `minSeenAtCache`
+        try await ks.markSeenMsgIdInternal(
+            String(format: "%032x", 1),
+            createdAt: nowBase + 10,
+            seenAt: nowBase + 950,
+            nowSec: nowBase + 1_000,
+            minEntries: 4,
+            maxEntries: 8,
+            persistToDisk: false
+        )
+        let stRecomputed = try await ks.debugSeenMsgState()
+        XCTAssertEqual(stRecomputed.count, 8)
+        XCTAssertEqual(stRecomputed.minSeenAtCache, nowBase + 200)
+
+        // Inserting a 9th fresh entry (`overMax == 1`) triggers O(1) single-victim eviction of idx=2 (`seenAt = nowBase + 200`, `createdAt = nowBase + 20`)
+        try await ks.markSeenMsgIdInternal(
+            String(format: "%032x", 9),
+            createdAt: nowBase + 90,
+            seenAt: nowBase + 900,
+            nowSec: nowBase + 1_000,
+            minEntries: 4,
+            maxEntries: 8,
+            persistToDisk: true
+        )
+        let stAfterSingleEvict = try await ks.debugSeenMsgState()
+        XCTAssertEqual(stAfterSingleEvict.count, 8)
+        XCTAssertEqual(stAfterSingleEvict.minSeenAtCache, nowBase + 300)
+        XCTAssertEqual(stAfterSingleEvict.watermark, nowBase + 20)
+        let seen2 = try await ks.hasSeenMsgId(String(format: "%032x", 2))
+        let seen9 = try await ks.hasSeenMsgId(String(format: "%032x", 9))
+        XCTAssertFalse(seen2)
+        XCTAssertTrue(seen9)
+
+        // Advancing clock past 30d retention evicts expired entries down to `minEntries` (4)
+        let farFuture = nowBase + 31 * 86_400
+        try await ks.markSeenMsgIdInternal(
+            String(format: "%032x", 10),
+            createdAt: farFuture,
+            seenAt: farFuture,
+            nowSec: farFuture,
+            minEntries: 4,
+            maxEntries: 8,
+            persistToDisk: true
+        )
+        let stAfterTtl = try await ks.debugSeenMsgState()
+        XCTAssertEqual(stAfterTtl.count, 4)
+        XCTAssertGreaterThanOrEqual(stAfterTtl.watermark, nowBase + 50)
+
+        // 9c. `OcrClient` v0.7.0 hardening: adaptive margin, dual-clock freshness, single-flight coalescing,
+        // `X-OCR-Server-Time` fallback, `3xx`/`64 MiB` guards, and FastAPI `422` `loc: msg` formatting
+        XCTAssertEqual(OcrClient.maxResponseBytes, 64 * 1024 * 1024)
+        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 10.0), 5.0, accuracy: 0.001)
+        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 100.0), 20.0, accuracy: 0.001)
+        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 600.0), 60.0, accuracy: 0.001)
+
+        let mono0: TimeInterval = 1_000.0
+        let wall0: TimeInterval = 1_765_500_000.0
+        let sess = OcrClient.CachedSession(
+            ticket: "tkt-1",
+            sessionKey: "sk-1",
+            expiresAtUptime: mono0 + 600.0,
+            expiresAtWall: wall0 + 600.0,
+            refreshMarginSec: 60.0,
+            clockOffsetSec: 0.0
+        )
+        XCTAssertTrue(OcrClient.isSessionFresh(sess, failedTicket: nil, nowUptime: mono0 + 100.0, nowWall: wall0 + 100.0))
+        XCTAssertFalse(OcrClient.isSessionFresh(sess, failedTicket: "tkt-1", nowUptime: mono0 + 10.0, nowWall: wall0 + 10.0))
+        XCTAssertTrue(OcrClient.isSessionFresh(sess, failedTicket: "tkt-old", nowUptime: mono0 + 10.0, nowWall: wall0 + 10.0))
+        // Simulated background deep sleep: monotonic uptime barely advanced (+5s), wall clock advanced +550s -> stale!
+        XCTAssertFalse(OcrClient.isSessionFresh(sess, failedTicket: nil, nowUptime: mono0 + 5.0, nowWall: wall0 + 550.0))
+
+        // Single-flight handshake coalescing + `failedTicket` race protection
+        let counter = TestHandshakeCounter()
+        let testStore = OcrClient.SessionStore()
+        let coordinator = OcrClient.HandshakeCoordinator()
+        let testEp = try OcrClient.parseEndpoint(hostOrUrl: "127.0.0.1", port: 18620)
+
+        try await withThrowingTaskGroup(of: String.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    let s = try await coordinator.ensureSession(
+                        endpoint: testEp,
+                        failedTicket: nil,
+                        force: false,
+                        timeout: 5.0,
+                        store: testStore
+                    ) { ep, _ in
+                        let idx = await counter.next()
+                        try await Task.sleep(nanoseconds: 25_000_000)
+                        let nowM = ProcessInfo.processInfo.systemUptime
+                        let nowW = Date().timeIntervalSince1970
+                        let minted = OcrClient.CachedSession(
+                            ticket: "coalesced-\(idx)",
+                            sessionKey: "sk-\(idx)",
+                            expiresAtUptime: nowM + 600.0,
+                            expiresAtWall: nowW + 600.0,
+                            refreshMarginSec: 60.0,
+                            clockOffsetSec: 0.0
+                        )
+                        testStore.put(baseUrl: ep.baseUrl, session: minted)
+                        return minted
+                    }
+                    return s.ticket
+                }
+            }
+            for try await tkt in group {
+                XCTAssertEqual(tkt, "coalesced-1")
+            }
+        }
+        let firstCount = await counter.value()
+        XCTAssertEqual(firstCount, 1)
+
+        // When a sibling already rotated ticket to `coalesced-2`, retrying with `failedTicket: "coalesced-1"` reuses `coalesced-2` without extra handshake
+        let rotated = OcrClient.CachedSession(
+            ticket: "coalesced-2",
+            sessionKey: "sk-2",
+            expiresAtUptime: ProcessInfo.processInfo.systemUptime + 600.0,
+            expiresAtWall: Date().timeIntervalSince1970 + 600.0,
+            refreshMarginSec: 60.0,
+            clockOffsetSec: 3.5
+        )
+        testStore.put(baseUrl: testEp.baseUrl, session: rotated)
+        let reusedAfterSibling = try await coordinator.ensureSession(
+            endpoint: testEp,
+            failedTicket: "coalesced-1",
+            force: false,
+            timeout: 5.0,
+            store: testStore
+        ) { _, _ in
+            _ = await counter.next()
+            throw URLError(.cannotConnectToHost)
+        }
+        let secondCount = await counter.value()
+        XCTAssertEqual(reusedAfterSibling.ticket, "coalesced-2")
+        XCTAssertEqual(secondCount, 1)
+
+        // `X-OCR-Server-Time` header fallback & JSON body extraction
+        let bodyTime = OcrClient.extractServerTime(body: Data(#"{"server_time":1765500123.5}"#.utf8), headerValue: "1765500999")
+        XCTAssertEqual(bodyTime ?? 0, 1_765_500_123.5, accuracy: 0.01)
+        let hdrFallback = OcrClient.extractServerTime(body: Data(#"{"detail":"unauthorized"}"#.utf8), headerValue: " 1765500456.25 ")
+        XCTAssertEqual(hdrFallback ?? 0, 1_765_500_456.25, accuracy: 0.01)
+        XCTAssertNil(OcrClient.extractServerTime(body: Data(), headerValue: "invalid"))
+
+        // Request path normalization & FastAPI 422 `detail` array formatting + built-in host redaction
+        XCTAssertEqual(OcrClient.normalizeRequestPath("v1/ocr?format=text&model=a b#frag"), "/v1/ocr?format=text&model=a%20b")
+        XCTAssertEqual(OcrClient.normalizeRequestPath("/v1/models?#anchor"), "/v1/models")
+
+        let builtinHost = OcrClient.unsealBuiltinEndpoint().host
+        let err422Raw = Data(#"{"detail":[{"loc":["query","roi"],"msg":"invalid roi box"},{"loc":["body",0],"msg":"upstream \#(builtinHost) rejected"}]}"#.utf8)
+        let mapped422 = OcrClient.mapHttpError(422, body: err422Raw)
+        XCTAssertEqual(mapped422.code, "BAD_REQUEST")
+        XCTAssertTrue(mapped422.error.contains("query.roi: invalid roi box"))
+        XCTAssertTrue(mapped422.error.contains("body.0:"))
+        XCTAssertFalse(mapped422.error.contains(builtinHost))
+
+        XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpRedirectBlockedError(statusCode: 302)).code, "REDIRECT_BLOCKED")
+        XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpResponseTooLargeError()).code, "RESPONSE_TOO_LARGE")
     }
 }
