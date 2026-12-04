@@ -23,6 +23,48 @@ const EDITOR_MODULES = {
 const MAX_CANVAS_EDGE = 3840;
 const MAX_CANVAS_AREA = 12_000_000;
 
+/* ---------- 0. Safe PointerCapture & IME Guard for WebKit ---------- */
+(function installPointerCaptureSafetyGuard() {
+  const origSet = Element.prototype.setPointerCapture;
+  if (typeof origSet === 'function') {
+    Element.prototype.setPointerCapture = function safeSetPointerCapture(pointerId) {
+      try {
+        return origSet.call(this, pointerId);
+      } catch (err) {
+        if (err && err.name === 'NotFoundError') return;
+        throw err;
+      }
+    };
+  }
+  const origRel = Element.prototype.releasePointerCapture;
+  if (typeof origRel === 'function') {
+    Element.prototype.releasePointerCapture = function safeReleasePointerCapture(pointerId) {
+      try {
+        return origRel.call(this, pointerId);
+      } catch (err) {
+        if (err && err.name === 'NotFoundError') return;
+        throw err;
+      }
+    };
+  }
+})();
+
+window.addEventListener(
+  'keydown',
+  (e) => {
+    if (!(e.isComposing || e.keyCode === 229)) return;
+    const t = e.target;
+    const isField =
+      t &&
+      (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+    if (!isField) return;
+    if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab') {
+      e.stopImmediatePropagation();
+    }
+  },
+  { capture: true }
+);
+
 /* ---------- 1. WebKit Offscreen Canvas Area Guard (<= 4096px / 12MP) ---------- */
 (function installOffscreenCanvasGuard() {
   const origGetContext = HTMLCanvasElement.prototype.getContext;
@@ -145,6 +187,7 @@ function emitChangeDebounced() {
 }
 
 /* ---------- 5. Touch Pinch/Pan, 80ms Tentative Stroke & <280ms Double-Tap ---------- */
+let resetGestureOrchestrator = () => {};
 (function installTouchGestureOrchestrator() {
   const activePointers = new Map(); // pointerId -> { x, y, startX, startY, downTs, type }
   let gestureMode = 'idle'; // 'idle' | 'tentative' | 'single' | 'multitouch'
@@ -157,6 +200,16 @@ function emitChangeDebounced() {
   let topoZoomAccum = 1;
 
   let lastTap = { ts: 0, x: 0, y: 0, target: null };
+
+  resetGestureOrchestrator = () => {
+    discardTentativeBuffer();
+    activePointers.clear();
+    gestureMode = 'idle';
+    lastCentroid = null;
+    lastSpan = 0;
+    topoZoomAccum = 1;
+    lastTap = { ts: 0, x: 0, y: 0, target: null };
+  };
 
   function isInteractiveUiControl(el) {
     if (!el || !(el instanceof Element)) return false;
@@ -231,15 +284,16 @@ function emitChangeDebounced() {
     tentativeBuffer = [];
   }
 
-  function cancelDownstreamActivePointers() {
+  function cancelDownstreamActivePointers(excludePointerId = null) {
     const stage = findZoomStageTarget();
     if (!stage) return;
     isReplaying = true;
     try {
       for (const [pid, info] of activePointers.entries()) {
-        // Note: on mindmap/topology pointerup cleanly ends pan/drag without committing strokes
+        if (excludePointerId !== null && pid === excludePointerId) continue;
+        // Dispatch pointercancel so mindmap/topology abort drag cleanly without committing node moves
         stage.dispatchEvent(
-          new PointerEvent('pointerup', {
+          new PointerEvent('pointercancel', {
             bubbles: true,
             cancelable: true,
             pointerId: pid,
@@ -380,7 +434,7 @@ function emitChangeDebounced() {
         if (gestureMode === 'tentative') {
           discardTentativeBuffer();
         } else if (gestureMode === 'single' && currentType !== 'sketch') {
-          cancelDownstreamActivePointers();
+          cancelDownstreamActivePointers(e.pointerId);
         }
         gestureMode = 'multitouch';
         const m = computeMultiMetrics();
@@ -536,6 +590,7 @@ function emitChangeDebounced() {
 
 /* ---------- 6. Global Entry Points Called by Swift `WebCanvasView` ---------- */
 window.__runnoteMountNote = async function mountNote(notePayload, theme = 'light', opts = {}) {
+  resetGestureOrchestrator();
   currentTheme = theme === 'dark' ? 'dark' : 'light';
   currentReadOnly = Boolean(opts && opts.readOnly);
   document.documentElement.setAttribute('data-theme', currentTheme);
@@ -596,7 +651,7 @@ window.__runnoteFitView = function fitView() {
   return Boolean(fitBtn);
 };
 
-window.__runnoteFlushNow = function flushNow() {
+window.__runnoteFlushNow = async function flushNow() {
   if (changeDebounceTimer) {
     clearTimeout(changeDebounceTimer);
     changeDebounceTimer = null;
@@ -604,9 +659,15 @@ window.__runnoteFlushNow = function flushNow() {
   if (!editorInstance || !currentNote) return null;
   try {
     const activeEl = document.activeElement;
-    if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) {
+    if (
+      activeEl &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
+    ) {
       activeEl.blur();
+      // Allow sketch-editor's setTimeout(..., 0) blur commit to settle before reading getContent()
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
+    if (!dirtyFlag) return null;
     const content = editorInstance.getContent();
     dirtyFlag = false;
     return JSON.stringify({ noteId: currentNote.id, content });
@@ -623,6 +684,17 @@ window.__runnoteRedo = function redo() {
   editorInstance?.redo?.();
 };
 
+window.__runnoteCapturePng = async function capturePng() {
+  if (!editorInstance || !editorInstance.exportPNG) return null;
+  try {
+    const pngDataUrl = await editorInstance.exportPNG();
+    if (!pngDataUrl || pngDataUrl === 'data:,') return null;
+    return String(pngDataUrl);
+  } catch {
+    return null;
+  }
+};
+
 window.__runnoteExport = async function exportNote(format = 'png') {
   if (!editorInstance) return { ok: false, error: '画布未就绪' };
   try {
@@ -633,7 +705,10 @@ window.__runnoteExport = async function exportNote(format = 'png') {
     }
     if (format === 'md' && editorInstance.exportMarkdown) {
       const md = await editorInstance.exportMarkdown();
-      await postNative('shareExport', { format: 'md', data: String(md || '') });
+      if (md == null) {
+        return { ok: false, error: '当前画布不支持导出 Markdown' };
+      }
+      await postNative('shareExport', { format: 'md', data: String(md) });
       return { ok: true };
     }
     const pngDataUrl = await editorInstance.exportPNG?.();
