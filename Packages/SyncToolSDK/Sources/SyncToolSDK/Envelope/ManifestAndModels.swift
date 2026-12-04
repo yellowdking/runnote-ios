@@ -333,4 +333,19 @@ public struct ReceivedParcel: Sendable {
     public init(itemId: String = "", manifest: Manifest, blobs: [ReceivedBlob] = []) {
         self.itemId = itemId; self.manifest = manifest; self.blobs = blobs
     }
+
+    public func cleanupTempFiles() {
+        let fm = FileManager.default
+        var parentDirs = Set<URL>()
+        for blob in blobs {
+            let url = blob.safeFileURL
+            parentDirs.insert(url.deletingLastPathComponent())
+            try? fm.removeItem(at: url)
+        }
+        for dir in parentDirs {
+            if let items = try? fm.contentsOfDirectory(atPath: dir.path), items.isEmpty {
+                try? fm.removeItem(at: dir)
+            }
+        }
+    }
 }
