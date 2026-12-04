@@ -213,8 +213,12 @@ public actor SyncClient {
 
     public func close() {
         guard !isClosed else { return }
+        let ownedTmp = (config.tempDir == nil) ? initializedState?.tempDir : nil
         isClosed = true; initTask?.cancel(); initTask = nil; initializedState = nil; pendingAckItems.removeAll()
         transport.close()
         tempDirTracker.cleanupAll()
+        if let dir = ownedTmp {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 }
