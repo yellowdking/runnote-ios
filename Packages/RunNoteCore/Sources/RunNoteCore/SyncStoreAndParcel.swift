@@ -66,6 +66,7 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
 internal actor VaultSyncKeyStore: SyncKeyStore {
     private let vault: VaultManager
     private var loaded = false
+    private var loadedEpoch: UInt64 = 0
     private var state = PersistedVaultSyncState()
     private var masterSeed: Data?
     private var localMetaKey: Data?
@@ -75,8 +76,12 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
         self.vault = vault
     }
 
-    func wipeMemory() {
+    func wipeMemory(upToEpoch: UInt64? = nil) {
+        if let maxEpoch = upToEpoch, loaded, loadedEpoch > maxEpoch {
+            return
+        }
         loaded = false
+        loadedEpoch = 0
         state = PersistedVaultSyncState()
         masterSeed = nil
         localMetaKey = nil
@@ -84,8 +89,17 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
     }
 
     private func ensureLoaded() throws {
-        guard !loaded else { return }
-        guard vault.isUnlocked else { throw VaultError.locked }
+        let curEpoch = vault.stateEpoch
+        if loaded && loadedEpoch == curEpoch && vault.isUnlocked {
+            return
+        }
+        guard vault.isUnlocked else {
+            wipeMemory()
+            throw VaultError.locked
+        }
+        state = PersistedVaultSyncState()
+        masterSeed = nil
+        localMetaKey = nil
         minSeenAtCache = nil
         if let raw = try? vault.loadSyncState(),
            let decoded = try? JSONDecoder().decode(PersistedVaultSyncState.self, from: raw) {
@@ -96,10 +110,9 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
                 masterSeed = seed
                 localMetaKey = (try? DeviceKeys.fromMasterSeed(seed))?.localMetaKey
             }
-        } else {
-            state = PersistedVaultSyncState()
         }
         loaded = true
+        loadedEpoch = curEpoch
     }
 
     private func persist() throws {
@@ -707,6 +720,7 @@ internal enum NoteParcelCodec {
     }
 
     static func importReceivedParcel(_ received: ReceivedParcel, into vault: VaultManager) throws -> IncomingMergeResult? {
+        defer { received.cleanupTempFiles() }
         if isProfileControlSchema(received.manifest.schema) {
             return nil
         }
@@ -726,22 +740,21 @@ internal enum NoteParcelCodec {
         }
 
         var decodedNote: Note?
-        var savedAssets: [String: (mime: String, fileName: String)] = [:]
+        var noteBlobIndex: Int?
 
-        for blob in received.blobs {
+        // Pass 1: Validate and decode the note JSON BEFORE writing any `.rna` assets into the vault
+        for (idx, blob) in received.blobs.enumerated() {
             let fname = blob.safeName
-            let raw = try blob.readBytesVerified()
-            if decodedNote == nil && (fname == "note.json" || (fname.hasPrefix("note_") && fname.hasSuffix(".json"))) {
+            if fname == "note.json" || (fname.hasPrefix("note_") && fname.hasSuffix(".json")) {
+                let raw = try blob.readBytesVerified()
                 if let text = String(data: raw, encoding: .utf8),
                    let jv = try? JSONValue.parseJSONString(text),
                    let parsed = try? Note.fromJSONValue(jv) {
                     decodedNote = parsed
-                    continue
+                    noteBlobIndex = idx
+                    break
                 }
             }
-            let mime = mimeByName[fname] ?? (blob.descriptor.mime.isEmpty ? extToMime(fname) : blob.descriptor.mime)
-            let (aid, resolvedMime) = try vault.saveAsset(rawBytes: raw, mime: mime, transcodeIfNeeded: false)
-            savedAssets[aid] = (resolvedMime, fname)
         }
 
         if decodedNote == nil, let inlineObj = received.manifest.inlinePayload {
@@ -772,6 +785,16 @@ internal enum NoteParcelCodec {
         }
 
         guard var finalNote = decodedNote else { return nil }
+
+        // Pass 2: Persist verified attachment blobs only after `finalNote` is confirmed valid
+        var savedAssets: [String: (mime: String, fileName: String)] = [:]
+        for (idx, blob) in received.blobs.enumerated() where idx != noteBlobIndex {
+            let fname = blob.safeName
+            let raw = try blob.readBytesVerified()
+            let mime = mimeByName[fname] ?? (blob.descriptor.mime.isEmpty ? extToMime(fname) : blob.descriptor.mime)
+            let (aid, resolvedMime) = try vault.saveAsset(rawBytes: raw, mime: mime, transcodeIfNeeded: false)
+            savedAssets[aid] = (resolvedMime, fname)
+        }
         if finalNote.type == "text" {
             finalNote = backfillTextEmbeds(note: finalNote, savedAssets: savedAssets, parcelAssets: inlineMeta.assets)
         }
