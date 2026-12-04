@@ -142,7 +142,14 @@ extension SyncClient {
             try await self.fetchPipeChunkData(pipeId: pipeId, recvToken: recvToken, partId: partId, txIdx: txIdx)
         }
         let parcel = ReceivedParcel(manifest: manifest, blobs: blobs)
-        if let h = handler { try await h(parcel) }
+        if let h = handler {
+            defer {
+                let msgDir = st.tempDir.appendingPathComponent(manifest.msgId, isDirectory: true)
+                try? FileManager.default.removeItem(at: msgDir)
+                tempDirTracker.untrack(msgDir)
+            }
+            try await h(parcel)
+        }
         return parcel
     }
 }
