@@ -14,6 +14,9 @@ const MAX_HISTORY = 60;
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 4.0;
 const GRID_STEP = 24;
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif';
+const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif';
 
 export const MORANDI_PALETTE = [
   { id: 'ink', name: '墨玉', light: '#2B3530', dark: '#E7EFEA' },
@@ -83,7 +86,7 @@ function injectStyles() {
   -webkit-user-select: none;
   background: var(--bg-surface, #FCFBF8);
   border-radius: var(--radius-canvas, 18px);
-  font-family: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
   color: var(--text-primary, #232B27);
   touch-action: none;
 }
@@ -131,7 +134,7 @@ function injectStyles() {
   resize: none;
   overflow: hidden;
   line-height: 1.45;
-  font-family: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -565,6 +568,3 @@ function normalizePoints(rawPoints) {
 
 function normalizeShape(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  let kind = String(raw.kind || raw.type || 'rect').toLowerCase();
-  if (kind === 'roundrect' || kind === 'roundedrect' || kind === 'rectangle') kind = 'rect';
-  if (kind === 'circle' || kind === 'oval') kind = 'ellipse';
