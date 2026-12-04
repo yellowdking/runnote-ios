@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import Photos
 import RunNoteCore
 import SwiftUI
 import UIKit
@@ -678,8 +679,7 @@ struct FullscreenAssetImageViewer: View {
                         }
                     }
                     Button {
-                        UIImageWriteToSavedPhotosAlbum(uiImage, nil, nil, nil)
-                        onToast("已保存到相册")
+                        saveImageToPhotos(fallbackImage: uiImage)
                     } label: {
                         Image(systemName: "arrow.down.to.line")
                             .font(.system(size: 16, weight: .semibold))
@@ -710,6 +710,34 @@ struct FullscreenAssetImageViewer: View {
                 guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
                 return downsampledUIImage(from: data, maxPixelSize: 4096)
             }.value
+        }
+    }
+
+    private func saveImageToPhotos(fallbackImage: UIImage) {
+        let aid = assetId
+        let v = vault
+        Task { @MainActor in
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                onToast("请在系统设置开启相册权限")
+                return
+            }
+            let rawBytes: Data? = await Task.detached(priority: .userInitiated) {
+                try? v.getAssetBytes(assetId: aid).0
+            }.value
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    if let rawBytes, !rawBytes.isEmpty {
+                        let req = PHAssetCreationRequest.forAsset()
+                        req.addResource(with: .photo, data: rawBytes, options: nil)
+                    } else {
+                        PHAssetChangeRequest.creationRequestForAsset(from: fallbackImage)
+                    }
+                }
+                onToast("已保存到相册")
+            } catch {
+                onToast("保存失败")
+            }
         }
     }
 }
@@ -994,7 +1022,7 @@ struct TextMarkdownPreviewPane: View {
                 }
             }
 
-            ForEach(assetIds, id: \.self) { aid in
+            ForEach(Array(assetIds.enumerated()), id: \.offset) { _, aid in
                 InlineVaultImageView(assetId: aid, vault: vault) {
                     onPreviewAsset(aid)
                 }
