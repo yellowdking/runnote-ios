@@ -22,7 +22,7 @@ def unpack_web_canvas(archive_dir: Path, web_canvas_dir: Path, *, verify_only: b
     if not files:
         raise ValueError("WebCanvasArchive manifest contains zero files")
 
-    restored_count = 0
+    restored_entries: list[tuple[str, bytes]] = []
     for item in files:
         rel_target = str(item["target"]).lstrip("/")
         if ".." in rel_target.split("/"):
@@ -52,14 +52,18 @@ def unpack_web_canvas(archive_dir: Path, web_canvas_dir: Path, *, verify_only: b
                 f"got ({actual_len} B, {actual_sha})"
             )
 
-        if not verify_only:
+        restored_entries.append((rel_target, raw))
+
+    if not verify_only:
+        vendor_dir = web_canvas_dir / "vendor"
+        if vendor_dir.exists():
+            shutil.rmtree(vendor_dir)
+        for rel_target, raw in restored_entries:
             dest = web_canvas_dir / rel_target
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
 
-        restored_count += 1
-
-    return restored_count
+    return len(restored_entries)
 
 
 def main() -> None:
