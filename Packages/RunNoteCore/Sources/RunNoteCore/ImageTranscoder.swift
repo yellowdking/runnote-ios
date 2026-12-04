@@ -107,109 +107,111 @@ public enum ImageTranscoder {
             return (rawData, hintMime)
         }
 
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            let fallback = hintMime.isEmpty ? "image/png" : hintMime
-            return (rawData, fallback)
-        }
-
-        let uti = (CGImageSourceGetType(source) as String?)?.lowercased() ?? ""
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-
-        let srcW = cgImage.width
-        let srcH = cgImage.height
-        let orientedSwap = (5...8).contains(orientation)
-        let orientedW = orientedSwap ? srcH : srcW
-        let orientedH = orientedSwap ? srcW : srcH
-        let curLong = max(orientedW, orientedH)
-        let curShort = max(1, min(orientedW, orientedH))
-
-        let isLongShot = enableLongScreenshotPolicy && isUltraLongDimensions(width: orientedW, height: orientedH)
-        let effMaxLong = isLongShot ? longScreenshotMaxLongEdge : max(1, standardMaxLongEdge)
-        let effMaxShort: Int? = isLongShot ? (maxShortEdge ?? longScreenshotMaxShortEdge) : maxShortEdge
-        let effMaxBytes = isLongShot ? longScreenshotMaxBytes : max(1024, standardMaxBytes)
-
-        var scale = 1.0
-        if curLong > effMaxLong {
-            scale = min(scale, Double(effMaxLong) / Double(curLong))
-        }
-        if let capShort = effMaxShort, curShort > capShort {
-            scale = min(scale, Double(capShort) / Double(curShort))
-        }
-
-        let isStandardJpegOrPng = (uti == UTType.jpeg.identifier.lowercased() || uti == UTType.png.identifier.lowercased())
-            && !hintMime.contains("heic") && !hintMime.contains("heif")
-
-        if isStandardJpegOrPng && orientation == 1 && scale >= 0.999999 && rawData.count <= effMaxBytes {
-            let cleanMime = uti == UTType.png.identifier.lowercased() ? "image/png" : "image/jpeg"
-            return (rawData, cleanMime)
-        }
-
-        let dstW = max(1, Int((Double(orientedW) * scale).rounded()))
-        let dstH = max(1, Int((Double(orientedH) * scale).rounded()))
-
-        let hasAlpha: Bool = {
-            switch cgImage.alphaInfo {
-            case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
-                return true
-            default:
-                return false
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                let fallback = hintMime.isEmpty ? "image/png" : hintMime
+                return (rawData, fallback)
             }
-        }()
 
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
-        }
-        let bitmapInfo: UInt32 = hasAlpha
-            ? CGImageAlphaInfo.premultipliedLast.rawValue
-            : CGImageAlphaInfo.noneSkipLast.rawValue
+            let uti = (CGImageSourceGetType(source) as String?)?.lowercased() ?? ""
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
 
-        guard let ctx = CGContext(
-            data: nil,
-            width: dstW,
-            height: dstH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
-        }
+            let srcW = cgImage.width
+            let srcH = cgImage.height
+            let orientedSwap = (5...8).contains(orientation)
+            let orientedW = orientedSwap ? srcH : srcW
+            let orientedH = orientedSwap ? srcW : srcH
+            let curLong = max(orientedW, orientedH)
+            let curShort = max(1, min(orientedW, orientedH))
 
-        if !hasAlpha {
-            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
-        }
-        ctx.interpolationQuality = .high
-        applyExifTransform(ctx: ctx, orientation: orientation, dstW: CGFloat(dstW), dstH: CGFloat(dstH))
+            let isLongShot = enableLongScreenshotPolicy && isUltraLongDimensions(width: orientedW, height: orientedH)
+            let effMaxLong = isLongShot ? longScreenshotMaxLongEdge : max(1, standardMaxLongEdge)
+            let effMaxShort: Int? = isLongShot ? (maxShortEdge ?? longScreenshotMaxShortEdge) : maxShortEdge
+            let effMaxBytes = isLongShot ? longScreenshotMaxBytes : max(1024, standardMaxBytes)
 
-        let drawRect = orientedSwap
-            ? CGRect(x: 0, y: 0, width: CGFloat(dstH), height: CGFloat(dstW))
-            : CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH))
-        ctx.draw(cgImage, in: drawRect)
-
-        guard let rendered = ctx.makeImage() else {
-            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
-        }
-
-        if hasAlpha && (hintMime.contains("png") || uti == UTType.png.identifier.lowercased()) {
-            if let pngData = encodeCGImage(rendered, type: UTType.png.identifier as CFString, quality: nil),
-               pngData.count <= effMaxBytes {
-                return (pngData, "image/png")
+            var scale = 1.0
+            if curLong > effMaxLong {
+                scale = min(scale, Double(effMaxLong) / Double(curLong))
             }
-        }
+            if let capShort = effMaxShort, curShort > capShort {
+                scale = min(scale, Double(capShort) / Double(curShort))
+            }
 
-        var quality: Double = 0.88
-        while quality >= 0.48 {
-            if let jpgData = encodeCGImage(rendered, type: UTType.jpeg.identifier as CFString, quality: quality) {
-                if jpgData.count <= effMaxBytes || quality <= 0.50 {
-                    return (jpgData, "image/jpeg")
+            let isStandardJpegOrPng = (uti == UTType.jpeg.identifier.lowercased() || uti == UTType.png.identifier.lowercased())
+                && !hintMime.contains("heic") && !hintMime.contains("heif")
+
+            if isStandardJpegOrPng && orientation == 1 && scale >= 0.999999 && rawData.count <= effMaxBytes {
+                let cleanMime = uti == UTType.png.identifier.lowercased() ? "image/png" : "image/jpeg"
+                return (rawData, cleanMime)
+            }
+
+            let dstW = max(1, Int((Double(orientedW) * scale).rounded()))
+            let dstH = max(1, Int((Double(orientedH) * scale).rounded()))
+
+            let hasAlpha: Bool = {
+                switch cgImage.alphaInfo {
+                case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+                    return true
+                default:
+                    return false
+                }
+            }()
+
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+                return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
+            }
+            let bitmapInfo: UInt32 = hasAlpha
+                ? CGImageAlphaInfo.premultipliedLast.rawValue
+                : CGImageAlphaInfo.noneSkipLast.rawValue
+
+            guard let ctx = CGContext(
+                data: nil,
+                width: dstW,
+                height: dstH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else {
+                return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
+            }
+
+            if !hasAlpha {
+                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            }
+            ctx.interpolationQuality = .high
+            applyExifTransform(ctx: ctx, orientation: orientation, dstW: CGFloat(dstW), dstH: CGFloat(dstH))
+
+            let drawRect = orientedSwap
+                ? CGRect(x: 0, y: 0, width: CGFloat(dstH), height: CGFloat(dstW))
+                : CGRect(x: 0, y: 0, width: CGFloat(dstW), height: CGFloat(dstH))
+            ctx.draw(cgImage, in: drawRect)
+
+            guard let rendered = ctx.makeImage() else {
+                return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
+            }
+
+            if hasAlpha && (hintMime.contains("png") || uti == UTType.png.identifier.lowercased()) {
+                if let pngData = autoreleasepool(invoking: { encodeCGImage(rendered, type: UTType.png.identifier as CFString, quality: nil) }),
+                   pngData.count <= effMaxBytes {
+                    return (pngData, "image/png")
                 }
             }
-            quality -= 0.12
+
+            var quality: Double = 0.88
+            while quality >= 0.48 {
+                if let jpgData = autoreleasepool(invoking: { encodeCGImage(rendered, type: UTType.jpeg.identifier as CFString, quality: quality) }) {
+                    if jpgData.count <= effMaxBytes || quality <= 0.50 {
+                        return (jpgData, "image/jpeg")
+                    }
+                }
+                quality -= 0.12
+            }
+            return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
         }
-        return (rawData, hintMime.isEmpty ? "image/jpeg" : hintMime)
     }
 
     private static func encodeCGImage(_ image: CGImage, type: CFString, quality: Double?) -> Data? {
