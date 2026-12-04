@@ -114,14 +114,19 @@ struct PerspectiveCropSheet: View {
         VStack(spacing: 0) {
             topBar
             stageArea
-            if !errorHint.isEmpty {
-                Text(errorHint)
-                    .font(.system(size: 12))
-                    .foregroundStyle(amber)
-                    .padding(.vertical, 4)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if !errorHint.isEmpty {
+                    Text(errorHint)
+                        .font(.system(size: 12))
+                        .foregroundStyle(amber)
+                        .padding(.vertical, 4)
+                }
+                aspectPresetBar
+                bottomBar
             }
-            aspectPresetBar
-            bottomBar
+            .background(stageBg)
         }
         .background(stageBg.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -223,66 +228,102 @@ struct PerspectiveCropSheet: View {
 
     private var bottomBar: some View {
         let isValidQuad = quad.isConvex
-        return HStack(spacing: 12) {
-            Button {
-                rotateDetectTask?.cancel()
-                quarterTurns = 0
-                rotatedPreviewImage = basePreviewImage
-                autoQuad = initialAutoQuad
-                quad = initialAutoQuad
-                hasManualQuadEdit = false
-                errorHint = ""
-            } label: {
-                Text("重置")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(.white.opacity(0.12), in: Capsule())
-            }
-            .disabled(isWarping)
+        return HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        rotateDetectTask?.cancel()
+                        quarterTurns = 0
+                        rotatedPreviewImage = basePreviewImage
+                        autoQuad = initialAutoQuad
+                        quad = initialAutoQuad
+                        hasManualQuadEdit = false
+                        errorHint = ""
+                    } label: {
+                        Text("重置")
+                            .font(.system(size: 14, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.white.opacity(0.10), in: Capsule())
+                    }
+                    .disabled(isWarping)
 
-            Button {
-                rotateDetectTask?.cancel()
-                hasManualQuadEdit = true
-                quad = .fullFrame
-                errorHint = ""
-            } label: {
-                Text("铺满")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(.white.opacity(0.12), in: Capsule())
+                    Button {
+                        rotateDetectTask?.cancel()
+                        hasManualQuadEdit = true
+                        quad = .fullFrame
+                        errorHint = ""
+                    } label: {
+                        Text("铺满")
+                            .font(.system(size: 14, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.white.opacity(0.10), in: Capsule())
+                    }
+                    .disabled(isWarping)
+
+                    switch request.mode {
+                    case .existingAsset:
+                        Button {
+                            replaceOriginal.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if replaceOriginal {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                }
+                                Text("替换原图")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .foregroundStyle(replaceOriginal ? celadon : .white.opacity(0.82))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(replaceOriginal ? celadon.opacity(0.22) : Color.clear, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(replaceOriginal ? celadon : .white.opacity(0.22), lineWidth: 1)
+                            )
+                        }
+                        .disabled(isWarping)
+                    case .cameraCapture:
+                        Button {
+                            insertIntoNote.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if insertIntoNote {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                }
+                                Text("插入笔记")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .foregroundStyle(insertIntoNote ? celadon : .white.opacity(0.82))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(insertIntoNote ? celadon.opacity(0.22) : Color.clear, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(insertIntoNote ? celadon : .white.opacity(0.22), lineWidth: 1)
+                            )
+                        }
+                        .disabled(isWarping)
+                    case .externalOnly:
+                        EmptyView()
+                    }
+                }
             }
-            .disabled(isWarping)
 
             Spacer(minLength: 4)
-
-            switch request.mode {
-            case .existingAsset:
-                Toggle("替换原图", isOn: $replaceOriginal)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .tint(celadon)
-                    .scaleEffect(0.82)
-                Text("替换原图")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .onTapGesture { replaceOriginal.toggle() }
-            case .cameraCapture:
-                Toggle("插入笔记", isOn: $insertIntoNote)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .tint(celadon)
-                    .scaleEffect(0.82)
-                Text("插入笔记")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .onTapGesture { insertIntoNote.toggle() }
-            case .externalOnly:
-                EmptyView()
-            }
 
             Button {
                 confirmWarp()
@@ -295,6 +336,8 @@ struct PerspectiveCropSheet: View {
                     }
                     Text("确认")
                         .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .foregroundStyle(isValidQuad ? Color.black : .white.opacity(0.45))
                 .padding(.horizontal, 18)
@@ -303,8 +346,8 @@ struct PerspectiveCropSheet: View {
             }
             .disabled(!isValidQuad || isWarping || basePreviewImage == nil)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     // MARK: - Interactive 4-Corner + 4-Mid-Edge Stage & Loupe

@@ -593,6 +593,119 @@ struct InlineVaultImageView: View {
     }
 }
 
+struct InlineEditableImageCard: View {
+    let assetId: String
+    let vault: VaultManager
+    let ocrBusy: Bool
+    let onTapPreview: () -> Void
+    let onTapOcr: () -> Void
+    let onTapRectify: () -> Void
+    let onTapDelete: () -> Void
+
+    @Environment(\.runPalette) private var palette
+    @State private var uiImage: UIImage?
+
+    var body: some View {
+        ZStack {
+            if let uiImage {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 320)
+            } else {
+                RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                    .fill(palette.bgInset)
+                    .frame(height: 128)
+                    .overlay {
+                        Text("图片")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.textMuted)
+                    }
+            }
+
+            VStack {
+                HStack {
+                    Spacer()
+                    Button(action: onTapDelete) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(palette.textPrimary)
+                            .frame(width: 26, height: 26)
+                            .background(palette.bgSurface.opacity(0.90), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Button(action: onTapOcr) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "text.viewfinder")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.accent)
+                            Text(ocrBusy ? "识别中" : "识图")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ocrBusy)
+
+                    Button(action: onTapRectify) {
+                        Text("区域矫正")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ocrBusy)
+
+                    Spacer()
+                }
+                .padding(8)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 128)
+        .background(palette.bgInset)
+        .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTapPreview)
+        .contextMenu {
+            Button(action: onTapPreview) {
+                Label("预览", systemImage: "eye")
+            }
+            Button(action: onTapOcr) {
+                Label("识图", systemImage: "text.viewfinder")
+            }
+            Button(action: onTapRectify) {
+                Label("区域矫正", systemImage: "crop")
+            }
+            Divider()
+            Button(role: .destructive, action: onTapDelete) {
+                Label("移除", systemImage: "trash")
+            }
+        }
+        .task(id: assetId) {
+            let v = vault
+            uiImage = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
+                return downsampledUIImage(from: data, maxPixelSize: 2048)
+            }.value
+        }
+    }
+}
+
 struct FullscreenAssetImageViewer: View {
     let assetId: String
     let vault: VaultManager

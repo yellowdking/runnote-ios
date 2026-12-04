@@ -11,9 +11,49 @@ public struct TextNoteEditorView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
 
+    private enum EditableSegmentItem: Identifiable, Equatable {
+        case text(id: UUID, content: String)
+        case image(id: UUID, assetId: String, alt: String)
+
+        var id: UUID {
+            switch self {
+            case .text(let id, _): return id
+            case .image(let id, _, _): return id
+            }
+        }
+    }
+
+    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
+
+    private static func makeEditableSegments(markdown: String, embeds: [TextEmbedItem]) -> [EditableSegmentItem] {
+        let blocks = NoteCodec.parseBodyBlocks(markdown: markdown, knownAssetIds: embeds.map(\.assetId))
+        return blocks.map { block in
+            switch block {
+            case .text(let t):
+                return .text(id: UUID(), content: t)
+            case .image(let aid, let alt):
+                return .image(id: UUID(), assetId: aid, alt: alt)
+            }
+        }
+    }
+
+    private static func blocksFromSegments(_ segments: [EditableSegmentItem]) -> [NoteBodyBlock] {
+        segments.map { seg in
+            switch seg {
+            case .text(_, let t):
+                return .text(t)
+            case .image(_, let aid, let alt):
+                return .image(assetId: aid, alt: alt)
+            }
+        }
+    }
+
     @State private var currentNote: Note
     @State private var title: String
     @State private var markdownBody: String
+    @State private var editSegments: [EditableSegmentItem]
+    @State private var focusedSegmentId: UUID?
+    @State private var focusedCursorOffset: Int = 0
     @State private var embeds: [TextEmbedItem]
     @State private var linkedDiagrams: [LinkedDiagramEmbed]
     @State private var editorMode: String = "edit" // "edit" | "preview"
@@ -46,10 +86,18 @@ public struct TextNoteEditorView: View {
         let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
             (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
         )
+        let initialEmbeds = NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd)
+        let initialSegments = Self.makeEditableSegments(markdown: resolvedMd, embeds: initialEmbeds)
+        let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(initialSegments))
         self._currentNote = State(initialValue: note)
         self._title = State(initialValue: note.title)
-        self._markdownBody = State(initialValue: resolvedMd)
-        self._embeds = State(initialValue: NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd))
+        self._markdownBody = State(initialValue: canonicalMd)
+        self._editSegments = State(initialValue: initialSegments)
+        self._focusedSegmentId = State(initialValue: initialSegments.last(where: {
+            if case .text = $0 { return true }
+            return false
+        })?.id)
+        self._embeds = State(initialValue: initialEmbeds)
         self._linkedDiagrams = State(initialValue: NoteCodec.extractLinkedDiagrams(content: note.content))
     }
 
@@ -79,63 +127,83 @@ public struct TextNoteEditorView: View {
             .padding(.vertical, 10)
             .background(palette.bgApp)
 
-            if !embeds.isEmpty && editorMode == "edit" {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(embeds) { item in
-                            TextEmbedThumbCard(
-                                assetId: item.assetId,
+            // Main Body Editor (Interleaved Inline Visual Blocks) or Rich Markdown Preview
+            if editorMode == "edit" {
+                let hasAnyImage = editSegments.contains {
+                    if case .image = $0 { return true }
+                    return false
+                }
+                let allTextEmpty = editSegments.allSatisfy { seg in
+                    if case .text(_, let t) = seg { return t.isEmpty }
+                    return true
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(editSegments.enumerated()), id: \.element.id) { segIdx, seg in
+                            switch seg {
+                            case .text(let segId, _):
+                                let isLast = (segIdx == editSegments.count - 1)
+                                let minH: CGFloat = !hasAnyImage ? 300 : (isLast ? 180 : 28)
+                                let placeholderText: String = (isLast && allTextEmpty)
+                                    ? (hasAnyImage ? "输入内容…" : "开始记录…")
+                                    : ""
+                                InlineSegmentTextView(
+                                    text: segmentTextBinding(for: segId),
+                                    placeholder: placeholderText,
+                                    minHeight: minH,
+                                    isDark: palette.isDark,
+                                    onFocus: {
+                                        focusedSegmentId = segId
+                                    },
+                                    onSelectionChange: { offset in
+                                        focusedSegmentId = segId
+                                        focusedCursorOffset = offset
+                                    },
+                                    onPasteImage: { image in
+                                        focusedSegmentId = segId
+                                        if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                                            insertImageData(jpeg, mime: "image/jpeg")
+                                        }
+                                    }
+                                )
+                            case .image(let segId, let aid, _):
+                                InlineEditableImageCard(
+                                    assetId: aid,
+                                    vault: viewModel.vault,
+                                    ocrBusy: ocrBusy,
+                                    onTapPreview: { previewAssetId = aid },
+                                    onTapOcr: { runOcr(assetIds: [aid]) },
+                                    onTapRectify: { openRectifierForAsset(aid) },
+                                    onTapDelete: { removeImageSegment(segmentId: segId) }
+                                )
+                            }
+                        }
+
+                        if !linkedDiagrams.isEmpty {
+                            Divider().overlay(palette.borderSubtle).padding(.top, 6)
+                            TextLinkedDiagramsSection(
+                                diagrams: linkedDiagrams,
                                 vault: viewModel.vault,
-                                ocrBusy: ocrBusy,
-                                onTapPreview: { previewAssetId = item.assetId },
-                                onTapOcr: { runOcr(assetIds: [item.assetId]) },
-                                onTapRectify: { openRectifierForAsset(item.assetId) },
-                                onTapDelete: { removeEmbed(item.assetId) }
+                                editable: true,
+                                onOpenDiagram: { targetNoteId in
+                                    flushSaveImmediately()
+                                    Task { await viewModel.openNote(id: targetNoteId) }
+                                },
+                                onRemoveDiagram: { diag in
+                                    linkedDiagrams.removeAll { $0.id == diag.id }
+                                    isDirty = true
+                                    flushSaveImmediately()
+                                }
                             )
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
                 }
-            }
-
-            // Main Body Editor or Rich Markdown Preview
-            if editorMode == "edit" {
-                VStack(spacing: 0) {
-                    MarkdownAccessoryTextView(
-                        text: $markdownBody,
-                        isDark: palette.isDark,
-                        onPasteImage: { image in
-                            if let jpeg = image.jpegData(compressionQuality: 0.9) {
-                                insertImageData(jpeg, mime: "image/jpeg")
-                            }
-                        }
-                    )
-                    .onChange(of: markdownBody) { _ in scheduleAutoSave() }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.bgSurface)
-
-                    if !linkedDiagrams.isEmpty {
-                        Divider().overlay(palette.borderSubtle)
-                        TextLinkedDiagramsSection(
-                            diagrams: linkedDiagrams,
-                            vault: viewModel.vault,
-                            editable: true,
-                            onOpenDiagram: { targetNoteId in
-                                flushSaveImmediately()
-                                Task { await viewModel.openNote(id: targetNoteId) }
-                            },
-                            onRemoveDiagram: { diag in
-                                linkedDiagrams.removeAll { $0.id == diag.id }
-                                isDirty = true
-                                flushSaveImmediately()
-                            }
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(palette.bgApp)
-                    }
-                }
+                .scrollDismissesKeyboard(.interactively)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.bgSurface)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -198,16 +266,21 @@ public struct TextNoteEditorView: View {
                 let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
                     (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
                 )
+                let nextEmbeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
+                let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds)
+                let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
                 currentNote = nextNote
                 if title != nextNote.title {
                     suppressNextAutoSave = true
                     title = nextNote.title
                 }
-                if markdownBody != resolvedMd {
-                    suppressNextAutoSave = true
-                    markdownBody = resolvedMd
-                }
-                embeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
+                markdownBody = canonicalMd
+                editSegments = rebuiltSegs
+                focusedSegmentId = rebuiltSegs.last(where: {
+                    if case .text = $0 { return true }
+                    return false
+                })?.id
+                embeds = nextEmbeds
                 linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
                 saveStatus = "已保存"
             }
@@ -336,9 +409,7 @@ public struct TextNoteEditorView: View {
                     if clean != alreadyAutoIndexedDraftText {
                         saveOcrToIndex(text: clean, assetIds: activeDraftAssetIds)
                     }
-                    markdownBody = markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? txt
-                        : "\(markdownBody)\n\n\(txt)"
+                    appendOcrTextIntoFocusedSegment(txt)
                     flushSaveImmediately()
                     viewModel.showToast("已插入正文")
                 }
@@ -491,7 +562,7 @@ public struct TextNoteEditorView: View {
     }
 
     private var bottomMediaBar: some View {
-        let charCount = markdownBody.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression).count
+        let charCount = NoteCodec.countVisibleBodyChars(Self.blocksFromSegments(editSegments))
         return HStack(spacing: 14) {
             Button {
                 requestCameraAndOpen(forRectify: false)
@@ -721,18 +792,168 @@ public struct TextNoteEditorView: View {
         }
     }
 
+    private func segmentTextBinding(for segId: UUID) -> Binding<String> {
+        Binding(
+            get: {
+                guard let idx = editSegments.firstIndex(where: { $0.id == segId }),
+                      case .text(_, let t) = editSegments[idx] else {
+                    return ""
+                }
+                return t
+            },
+            set: { nextVal in
+                guard let idx = editSegments.firstIndex(where: { $0.id == segId }),
+                      case .text(_, let prevVal) = editSegments[idx],
+                      nextVal != prevVal else {
+                    return
+                }
+                if let regex = Self.inlinePasteAssetRegex {
+                    let ns = nextVal as NSString
+                    if regex.firstMatch(in: nextVal, range: NSRange(location: 0, length: ns.length)) != nil {
+                        let expandedBlocks = NoteCodec.parseBodyBlocks(markdown: nextVal)
+                        let expandedItems: [EditableSegmentItem] = expandedBlocks.map { b in
+                            switch b {
+                            case .text(let s): return .text(id: UUID(), content: s)
+                            case .image(let aid, let alt):
+                                if !embeds.contains(where: { $0.assetId.caseInsensitiveCompare(aid) == .orderedSame }) {
+                                    embeds.append(TextEmbedItem(assetId: aid, mime: "image/jpeg", name: "image"))
+                                }
+                                return .image(id: UUID(), assetId: aid, alt: alt)
+                            }
+                        }
+                        editSegments.replaceSubrange(idx...idx, with: expandedItems)
+                        focusedSegmentId = expandedItems.last(where: {
+                            if case .text = $0 { return true }
+                            return false
+                        })?.id ?? focusedSegmentId
+                        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+                        scheduleAutoSave()
+                        return
+                    }
+                }
+                editSegments[idx] = .text(id: segId, content: nextVal)
+                markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+                scheduleAutoSave()
+            }
+        )
+    }
+
+    private func insertImageSegmentInline(item: TextEmbedItem) {
+        if !embeds.contains(where: { $0.assetId.caseInsensitiveCompare(item.assetId) == .orderedSame }) {
+            embeds.append(item)
+        }
+        let targetIdx: Int? = {
+            if let fid = focusedSegmentId,
+               let exact = editSegments.firstIndex(where: { $0.id == fid }),
+               case .text = editSegments[exact] {
+                return exact
+            }
+            return editSegments.lastIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            })
+        }()
+
+        let afterId = UUID()
+        if let idx = targetIdx, case .text(let segId, let rawText) = editSegments[idx] {
+            let ns = rawText as NSString
+            let clampedOffset = min(max(0, focusedCursorOffset), ns.length)
+            var before = ns.substring(to: clampedOffset)
+            if before.hasSuffix("\n") { before.removeLast() }
+            var after = ns.substring(from: clampedOffset)
+            if after.hasPrefix("\n") { after.removeFirst() }
+            editSegments[idx] = .text(id: segId, content: before)
+            editSegments.insert(.image(id: UUID(), assetId: item.assetId, alt: "图片"), at: idx + 1)
+            editSegments.insert(.text(id: afterId, content: after), at: idx + 2)
+        } else {
+            editSegments.append(.image(id: UUID(), assetId: item.assetId, alt: "图片"))
+            editSegments.append(.text(id: afterId, content: ""))
+        }
+        focusedSegmentId = afterId
+        focusedCursorOffset = 0
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func appendOcrTextIntoFocusedSegment(_ txt: String) {
+        let targetIdx: Int? = {
+            if let fid = focusedSegmentId,
+               let exact = editSegments.firstIndex(where: { $0.id == fid }),
+               case .text = editSegments[exact] {
+                return exact
+            }
+            return editSegments.lastIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            })
+        }()
+        if let idx = targetIdx, case .text(let segId, let curText) = editSegments[idx] {
+            let nextText = curText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? txt
+                : "\(curText)\n\n\(txt)"
+            editSegments[idx] = .text(id: segId, content: nextText)
+            focusedSegmentId = segId
+            focusedCursorOffset = (nextText as NSString).length
+        } else {
+            let newId = UUID()
+            editSegments.append(.text(id: newId, content: txt))
+            focusedSegmentId = newId
+            focusedCursorOffset = (txt as NSString).length
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+    }
+
+    private func removeImageSegment(segmentId: UUID) {
+        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .image(_, let removedAssetId, _) = editSegments[idx] else {
+            return
+        }
+        editSegments.remove(at: idx)
+        if idx > 0 && idx < editSegments.count,
+           case .text(let prevId, let prevStr) = editSegments[idx - 1],
+           case .text(_, let nextStr) = editSegments[idx] {
+            let merged: String
+            if prevStr.isEmpty {
+                merged = nextStr
+            } else if nextStr.isEmpty {
+                merged = prevStr
+            } else {
+                merged = "\(prevStr)\n\(nextStr)"
+            }
+            editSegments[idx - 1] = .text(id: prevId, content: merged)
+            editSegments.remove(at: idx)
+            focusedSegmentId = prevId
+        }
+        if !editSegments.contains(where: {
+            if case .text = $0 { return true }
+            return false
+        }) {
+            let fallbackId = UUID()
+            editSegments.append(.text(id: fallbackId, content: ""))
+            focusedSegmentId = fallbackId
+        }
+        let stillUsed = editSegments.contains {
+            if case .image(_, let aid, _) = $0 {
+                return aid.caseInsensitiveCompare(removedAssetId) == .orderedSame
+            }
+            return false
+        }
+        if !stillUsed {
+            embeds.removeAll { $0.assetId.caseInsensitiveCompare(removedAssetId) == .orderedSame }
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
     private func insertImageData(_ rawData: Data, mime: String) {
         guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) || !rawData.isEmpty else { return }
         do {
             let saved = try viewModel.vault.saveAsset(rawBytes: rawData, mime: mime, transcodeIfNeeded: true)
             let item = TextEmbedItem(assetId: saved.assetId, mime: saved.mime, name: "image")
-            if !embeds.contains(where: { $0.assetId == item.assetId }) {
-                embeds.append(item)
-            }
-            let tag = "![图片](asset://\(saved.assetId))"
-            markdownBody = markdownBody.isEmpty ? tag : "\(markdownBody)\n\(tag)\n"
-            isDirty = true
-            flushSaveImmediately()
+            insertImageSegmentInline(item: item)
 
             let ocrCfg = viewModel.config.ocr
             if ocrCfg.autoIndex && ocrCfg.configured {
@@ -761,13 +982,7 @@ public struct TextNoteEditorView: View {
             return nil
         }
         let item = TextEmbedItem(assetId: saved.assetId, mime: saved.mime, name: "image")
-        if !embeds.contains(where: { $0.assetId == item.assetId }) {
-            embeds.append(item)
-        }
-        let tag = "![图片](asset://\(saved.assetId))"
-        markdownBody = markdownBody.isEmpty ? tag : "\(markdownBody)\n\(tag)\n"
-        isDirty = true
-        flushSaveImmediately()
+        insertImageSegmentInline(item: item)
         return saved.assetId
     }
 
@@ -791,12 +1006,13 @@ public struct TextNoteEditorView: View {
         let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
             (nextMdRaw?.isEmpty == false) ? nextMdRaw! : NoteCodec.htmlToMarkdown(nextHtmlRaw)
         )
-        if resolvedMd != markdownBody {
-            suppressNextAutoSave = true
-            markdownBody = resolvedMd
-        }
+        let nextEmbeds = NoteCodec.extractTextEmbeds(content: updatedNote.content, markdown: resolvedMd)
+        let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds)
+        let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
+        markdownBody = canonicalMd
+        editSegments = rebuiltSegs
         currentNote = updatedNote
-        embeds = NoteCodec.extractTextEmbeds(content: updatedNote.content, markdown: resolvedMd)
+        embeds = nextEmbeds
         linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: updatedNote.content)
         isDirty = false
         saveStatus = "已保存"
@@ -887,17 +1103,6 @@ public struct TextNoteEditorView: View {
                 viewModel.showToast(res.error.isEmpty ? "未识别到文字" : res.error)
             }
         }
-    }
-
-    private func removeEmbed(_ assetId: String) {
-        embeds.removeAll { $0.assetId == assetId }
-        let pattern = "!\\[[^\\]]*\\]\\(asset://\(NSRegularExpression.escapedPattern(for: assetId))\\)\\n?"
-        if let regex = try? NSRegularExpression(pattern: pattern) {
-            let range = NSRange(markdownBody.startIndex..<markdownBody.endIndex, in: markdownBody)
-            markdownBody = regex.stringByReplacingMatches(in: markdownBody, range: range, withTemplate: "")
-        }
-        isDirty = true
-        flushSaveImmediately()
     }
 
     private func requestCameraAndOpen(forRectify: Bool) {
@@ -1105,7 +1310,9 @@ public struct TextNoteEditorView: View {
                 lines[index].replaceSubrange(r, with: "- [ ] ")
             }
         }
-        markdownBody = lines.joined(separator: "\n")
+        let nextMd = lines.joined(separator: "\n")
+        markdownBody = nextMd
+        editSegments = Self.makeEditableSegments(markdown: nextMd, embeds: embeds)
         isDirty = true
         flushSaveImmediately()
     }
@@ -1114,4 +1321,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
