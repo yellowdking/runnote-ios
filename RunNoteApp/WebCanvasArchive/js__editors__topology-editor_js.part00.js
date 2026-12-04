@@ -8,6 +8,9 @@ const CORNER_RADIUS = 12;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
 const MAX_HISTORY = 60;
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const SVG_FONT_SANS = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', sans-serif";
+const SVG_FONT_MONO = "'SF Mono', Menlo, 'Cascadia Mono', 'Consolas', monospace";
 
 // 8-color Morandi Jade Canvas Palette (#10)
 const PALETTE = [
@@ -104,8 +107,8 @@ function injectStyles() {
   --topo-shadow-card: 0 4px 14px rgba(35, 43, 39, 0.06), 0 1px 2px rgba(35, 43, 39, 0.04);
   --topo-glaze: inset 0 1px 0 rgba(255, 255, 255, 0.78);
   --topo-ease: var(--ease-run, cubic-bezier(0.22, 1, 0.36, 1));
-  --topo-sans: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
-  --topo-mono: var(--font-mono, 'Cascadia Mono', 'Consolas', monospace);
+  --topo-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  --topo-mono: var(--font-mono, 'SF Mono', Menlo, 'Cascadia Mono', 'Consolas', monospace);
 
   position: relative;
   width: 100%;
@@ -500,17 +503,3 @@ function injectStyles() {
   border: 1px solid var(--topo-border);
   box-shadow: var(--topo-shadow), var(--topo-glaze);
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 6px 0;
-  gap: 3px;
-  z-index: 40;
-  transition: width 220ms var(--topo-ease), padding 220ms var(--topo-ease), max-height 220ms var(--topo-ease), border-radius 220ms var(--topo-ease);
-}
-.rn-topo-dock.is-collapsed {
-  width: 42px;
-  max-height: 42px;
-  padding: 0;
-  justify-content: center;
-}
-.rn-topo-dock-list {
