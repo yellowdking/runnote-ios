@@ -32,6 +32,8 @@ struct MarkdownAccessoryTextView: UIViewRepresentable {
         uiView.onPasteImage = onPasteImage
         uiView.textColor = isDark ? UIColor(red: 0.906, green: 0.937, blue: 0.918, alpha: 1) : UIColor(red: 0.137, green: 0.169, blue: 0.153, alpha: 1)
         uiView.tintColor = isDark ? UIColor(red: 0.420, green: 0.702, blue: 0.608, alpha: 1) : UIColor(red: 0.294, green: 0.545, blue: 0.471, alpha: 1)
+        // Preserve active IME composition (`markedTextRange`) so external state refreshes never drop Pinyin input
+        guard uiView.markedTextRange == nil else { return }
         if uiView.text != text {
             let sel = uiView.selectedRange
             uiView.text = text
@@ -69,12 +71,14 @@ struct MarkdownAccessoryTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            guard textView.markedTextRange == nil else { return }
             parent.text = textView.text ?? ""
         }
 
         func buildFormattingAccessory(for tv: UITextView) -> UIView {
             self.textView = tv
             let bar = UIScrollView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
+            bar.autoresizingMask = [.flexibleWidth]
             bar.showsHorizontalScrollIndicator = false
             bar.backgroundColor = UIColor.secondarySystemBackground
 
