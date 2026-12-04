@@ -15,6 +15,9 @@ const STYLE_ID = 'runnote-mindmap-editor-styles';
 const MAX_HISTORY = 60;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 3.0;
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif';
+const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif';
 
 const MORANDI_BRANCH_COLORS = [
   { id: '#4B8B78', name: '青瓷', light: '#4B8B78', dark: '#6BB39B' },
@@ -61,7 +64,7 @@ function injectStyles() {
   background-image: radial-gradient(rgba(45, 58, 52, 0.09) 1px, transparent 1px);
   background-size: 24px 24px;
   border-radius: var(--radius-canvas, 18px);
-  font-family: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
   color: var(--text-primary, #232B27);
   outline: none;
 }
@@ -501,7 +504,7 @@ function injectStyles() {
   padding: 1px 6px;
   border-radius: 6px;
   font-size: 11px;
-  font-family: var(--font-mono, 'Cascadia Mono', Consolas, monospace);
+  font-family: var(--font-mono, 'SF Mono', Menlo, 'Cascadia Mono', Consolas, monospace);
   background: var(--bg-inset, #F0EFE9);
   color: var(--text-primary, #232B27);
   margin-right: 4px;
@@ -565,6 +568,3 @@ function uid(prefix = 'n') {
 }
 
 function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
-}
-
