@@ -297,7 +297,7 @@ extension OcrClient {
             let decodedText = String(decoding: respBytes, as: UTF8.self)
             return parseZonesResponseJSON(decodedText)
         } catch let httpErr as OhpHttpError {
-            let mapped = mapHttpError(httpErr.statusCode)
+            let mapped = mapHttpError(httpErr.statusCode, body: httpErr.body)
             return RawZoneBatchResponse(ok: false, error: mapped.error, code: mapped.code)
         } catch {
             let mapped = mapNetworkError(error)
