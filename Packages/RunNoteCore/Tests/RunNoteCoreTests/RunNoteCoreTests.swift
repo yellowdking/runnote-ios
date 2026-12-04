@@ -1272,13 +1272,46 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.0.0` / `30000`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.0.1` / `30001`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.0.0")
+        XCTAssertEqual(verStr, "3.0.1")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.0.0""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30000""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.0.1""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30001""#))
+
+        // 10a-2. Linked diagrams separation & legacy `runnote://note/undefined` auto-cleanup
+        let sampleAid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
+        let pollutedContent: [String: JSONValue] = [
+            "markdown": .string("![图片](asset://\(sampleAid))\n## 关联图示\n\n- [未命名图示](runnote://note/undefined) (undefined)\n"),
+            "html": .string("<p><img data-asset-id=\"\(sampleAid)\" /></p><h2>关联图示</h2><ul><li>[未命名图示](runnote://note/undefined) (undefined)</li></ul>"),
+            "embeds": .array([
+                .object(["assetId": .string(sampleAid), "mime": .string("image/jpeg"), "name": .string("image")])
+            ]),
+        ]
+        let sanitizedPolluted = NoteCodec.sanitizeTextNoteContent(pollutedContent)
+        XCTAssertEqual(sanitizedPolluted["embeds"]?.arrayValue?.count, 0)
+        XCTAssertFalse(sanitizedPolluted["markdown"]?.stringValue?.contains("runnote://note/undefined") ?? true)
+        XCTAssertTrue(sanitizedPolluted["markdown"]?.stringValue?.contains("asset://\(sampleAid)") ?? false)
+
+        let realDiagramContent: [String: JSONValue] = [
+            "markdown": .string("正文"),
+            "html": .string("<p>正文</p>"),
+            "embeds": .array([
+                .object([
+                    "id": .string("emb-1"),
+                    "sourceNoteId": .string("topo-01"),
+                    "type": .string("topology"),
+                    "title": .string("核心网络"),
+                    "assetId": .string(sampleAid),
+                ])
+            ]),
+        ]
+        let parsedDiags = NoteCodec.extractLinkedDiagrams(content: realDiagramContent)
+        XCTAssertEqual(parsedDiags.count, 1)
+        XCTAssertEqual(parsedDiags[0].sourceNoteId, "topo-01")
+        XCTAssertEqual(parsedDiags[0].title, "核心网络")
+        XCTAssertTrue(NoteCodec.extractTextEmbeds(content: realDiagramContent, markdown: "正文").isEmpty)
 
         // 10b. P0 `LanScanner.parseHttpBanner` Unicode case-folding `String.Index` safety (`İ` 2B -> `i\u{0307}` 3B)
         let trickyHtml = "HTTP/1.1 200 OK\r\nX-Banner: İİİİİİ\r\n\r\n<html><head><TITLE lang=\"tr\">OpenWrt 网关 İ1</TITLE></head></html>"

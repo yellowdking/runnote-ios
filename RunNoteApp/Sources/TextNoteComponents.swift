@@ -261,8 +261,11 @@ struct OcrResultEditorSheet: View {
                     } label: {
                         Text("复制")
                             .font(.system(size: 14, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(palette.textPrimary)
                             .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 11)
                             .background(palette.bgSurface, in: Capsule())
                             .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
@@ -275,8 +278,11 @@ struct OcrResultEditorSheet: View {
                     } label: {
                         Text("仅存索引")
                             .font(.system(size: 14, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(palette.textPrimary)
                             .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 11)
                             .background(palette.bgSurface, in: Capsule())
                             .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
@@ -289,8 +295,11 @@ struct OcrResultEditorSheet: View {
                     } label: {
                         Text(primaryActionTitle)
                             .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(palette.onAccent)
                             .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 11)
                             .background(palette.accent, in: Capsule())
                     }
@@ -1143,5 +1152,121 @@ private struct PreviewPipeTableView: View {
             pts += (scalar.value > 0x2E7F) ? 14.8 : 8.4
         }
         return isHeader ? pts * 1.05 : pts
+    }
+}
+
+// MARK: - Linked Diagrams Section (`关联图示 (N)`)
+
+struct TextLinkedDiagramsSection: View {
+    let diagrams: [LinkedDiagramEmbed]
+    let vault: VaultManager
+    let editable: Bool
+    let onOpenDiagram: (String) -> Void
+    let onRemoveDiagram: (LinkedDiagramEmbed) -> Void
+
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("关联图示 (\(diagrams.count))")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.textSecondary)
+
+            ForEach(diagrams) { diag in
+                LinkedDiagramCardRow(
+                    diagram: diag,
+                    vault: vault,
+                    editable: editable,
+                    onTap: { onOpenDiagram(diag.sourceNoteId) },
+                    onRemove: { onRemoveDiagram(diag) }
+                )
+            }
+        }
+    }
+}
+
+private struct LinkedDiagramCardRow: View {
+    let diagram: LinkedDiagramEmbed
+    let vault: VaultManager
+    let editable: Bool
+    let onTap: () -> Void
+    let onRemove: () -> Void
+
+    @Environment(\.runPalette) private var palette
+    @State private var thumb: UIImage?
+
+    private var typeLabel: String {
+        switch diagram.type {
+        case "topology": return "网络拓扑"
+        case "mindmap": return "思维导图"
+        default: return "涂鸦画板"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onTap) {
+                HStack(spacing: 10) {
+                    Group {
+                        if let thumb {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            ZStack {
+                                palette.bgInset
+                                Text(typeLabel)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(palette.textMuted)
+                            }
+                        }
+                    }
+                    .frame(width: 64, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.xs, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(diagram.title.isEmpty ? typeLabel : diagram.title)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                        Text(typeLabel)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if editable {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textMuted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+        .task(id: diagram.assetId) {
+            guard !diagram.assetId.isEmpty else {
+                thumb = nil
+                return
+            }
+            let v = vault
+            let aid = diagram.assetId
+            thumb = await Task.detached(priority: .utility) {
+                guard let (bytes, _) = try? v.getAssetBytes(assetId: aid) else { return nil }
+                return downsampledUIImage(from: bytes, maxPixelSize: 480)
+            }.value
+        }
     }
 }

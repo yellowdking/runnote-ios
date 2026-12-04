@@ -15,6 +15,7 @@ public struct TextNoteEditorView: View {
     @State private var title: String
     @State private var markdownBody: String
     @State private var embeds: [TextEmbedItem]
+    @State private var linkedDiagrams: [LinkedDiagramEmbed]
     @State private var editorMode: String = "edit" // "edit" | "preview"
     @State private var saveStatus: String = "已保存"
     @State private var isDirty: Bool = false
@@ -42,11 +43,14 @@ public struct TextNoteEditorView: View {
         self.onToggleSidebar = onToggleSidebar
         let mdRaw = note.content["markdown"]?.stringValue
         let htmlRaw = note.content["html"]?.stringValue ?? ""
-        let resolvedMd = (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+        let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
+            (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+        )
         self._currentNote = State(initialValue: note)
         self._title = State(initialValue: note.title)
         self._markdownBody = State(initialValue: resolvedMd)
         self._embeds = State(initialValue: NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd))
+        self._linkedDiagrams = State(initialValue: NoteCodec.extractLinkedDiagrams(content: note.content))
     }
 
     public var body: some View {
@@ -97,27 +101,65 @@ public struct TextNoteEditorView: View {
 
             // Main Body Editor or Rich Markdown Preview
             if editorMode == "edit" {
-                MarkdownAccessoryTextView(
-                    text: $markdownBody,
-                    isDark: palette.isDark,
-                    onPasteImage: { image in
-                        if let jpeg = image.jpegData(compressionQuality: 0.9) {
-                            insertImageData(jpeg, mime: "image/jpeg")
+                VStack(spacing: 0) {
+                    MarkdownAccessoryTextView(
+                        text: $markdownBody,
+                        isDark: palette.isDark,
+                        onPasteImage: { image in
+                            if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                                insertImageData(jpeg, mime: "image/jpeg")
+                            }
                         }
+                    )
+                    .onChange(of: markdownBody) { _ in scheduleAutoSave() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.bgSurface)
+
+                    if !linkedDiagrams.isEmpty {
+                        Divider().overlay(palette.borderSubtle)
+                        TextLinkedDiagramsSection(
+                            diagrams: linkedDiagrams,
+                            vault: viewModel.vault,
+                            editable: true,
+                            onOpenDiagram: { targetNoteId in
+                                flushSaveImmediately()
+                                Task { await viewModel.openNote(id: targetNoteId) }
+                            },
+                            onRemoveDiagram: { diag in
+                                linkedDiagrams.removeAll { $0.id == diag.id }
+                                isDirty = true
+                                flushSaveImmediately()
+                            }
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.bgApp)
                     }
-                )
-                .onChange(of: markdownBody) { _ in scheduleAutoSave() }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.bgSurface)
+                }
             } else {
                 ScrollView {
-                    TextMarkdownPreviewPane(
-                        markdown: markdownBody,
-                        embeds: embeds,
-                        vault: viewModel.vault,
-                        onPreviewAsset: { previewAssetId = $0 },
-                        onToggleTodoLine: { lineIdx in toggleTodoAtLine(lineIdx) }
-                    )
+                    VStack(alignment: .leading, spacing: 16) {
+                        TextMarkdownPreviewPane(
+                            markdown: markdownBody,
+                            embeds: embeds,
+                            vault: viewModel.vault,
+                            onPreviewAsset: { previewAssetId = $0 },
+                            onToggleTodoLine: { lineIdx in toggleTodoAtLine(lineIdx) }
+                        )
+
+                        if !linkedDiagrams.isEmpty {
+                            TextLinkedDiagramsSection(
+                                diagrams: linkedDiagrams,
+                                vault: viewModel.vault,
+                                editable: false,
+                                onOpenDiagram: { targetNoteId in
+                                    flushSaveImmediately()
+                                    Task { await viewModel.openNote(id: targetNoteId) }
+                                },
+                                onRemoveDiagram: { _ in }
+                            )
+                        }
+                    }
                     .padding(18)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -153,7 +195,9 @@ public struct TextNoteEditorView: View {
                 isDirty = false
                 let mdRaw = nextNote.content["markdown"]?.stringValue
                 let htmlRaw = nextNote.content["html"]?.stringValue ?? ""
-                let resolvedMd = (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+                let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
+                    (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+                )
                 currentNote = nextNote
                 if title != nextNote.title {
                     suppressNextAutoSave = true
@@ -164,6 +208,7 @@ public struct TextNoteEditorView: View {
                     markdownBody = resolvedMd
                 }
                 embeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
+                linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
                 saveStatus = "已保存"
             }
         }
@@ -622,17 +667,29 @@ public struct TextNoteEditorView: View {
     private func buildNoteSnapshot() -> Note {
         var updated = currentNote
         updated.title = title
-        let embedsArray: [JSONValue] = embeds.map { item in
-            .object([
-                "assetId": .string(item.assetId),
-                "mime": .string(item.mime),
-                "name": .string(item.name),
-            ])
+        let bodyLc = markdownBody.lowercased()
+        var finalMd = markdownBody
+        for item in embeds {
+            let aid = item.assetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !aid.isEmpty && !bodyLc.contains("asset://\(aid)") {
+                finalMd = finalMd.isEmpty ? "![图片](asset://\(aid))" : "\(finalMd)\n![图片](asset://\(aid))\n"
+            }
+        }
+        let diagramsArray: [JSONValue] = linkedDiagrams.map { diag in
+            var obj: [String: JSONValue] = [
+                "sourceNoteId": .string(diag.sourceNoteId),
+                "type": .string(diag.type),
+                "title": .string(diag.title),
+                "assetId": .string(diag.assetId),
+            ]
+            if !diag.id.isEmpty { obj["id"] = .string(diag.id) }
+            if !diag.updatedAt.isEmpty { obj["updatedAt"] = .string(diag.updatedAt) }
+            return .object(obj)
         }
         updated.content = [
-            "html": .string(NoteCodec.markdownToHtml(markdownBody)),
-            "markdown": .string(markdownBody),
-            "embeds": .array(embedsArray),
+            "html": .string(NoteCodec.markdownToHtml(finalMd)),
+            "markdown": .string(finalMd),
+            "embeds": .array(diagramsArray),
         ]
         return updated
     }
@@ -731,13 +788,16 @@ public struct TextNoteEditorView: View {
         }
         let nextMdRaw = updatedNote.content["markdown"]?.stringValue
         let nextHtmlRaw = updatedNote.content["html"]?.stringValue ?? ""
-        let resolvedMd = (nextMdRaw?.isEmpty == false) ? nextMdRaw! : NoteCodec.htmlToMarkdown(nextHtmlRaw)
+        let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
+            (nextMdRaw?.isEmpty == false) ? nextMdRaw! : NoteCodec.htmlToMarkdown(nextHtmlRaw)
+        )
         if resolvedMd != markdownBody {
             suppressNextAutoSave = true
             markdownBody = resolvedMd
         }
         currentNote = updatedNote
         embeds = NoteCodec.extractTextEmbeds(content: updatedNote.content, markdown: resolvedMd)
+        linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: updatedNote.content)
         isDirty = false
         saveStatus = "已保存"
         if activeDraftAssetIds == [oldAssetId] {
