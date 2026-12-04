@@ -1,3 +1,21 @@
+      const dx = snapVal(existingB.minX - incomingB.minX, true);
+      const dy = snapVal((existingB.maxY + 64) - incomingB.minY, true);
+
+      const nodeIdMap = new Map();
+      const mergedGroups = incoming.groups.map((g) => ({
+        ...g,
+        id: uid('grp'),
+        x: g.x + dx,
+        y: g.y + dy,
+      }));
+      const mergedNodes = incoming.nodes.map((n) => {
+        const newId = uid('dev');
+        nodeIdMap.set(n.id, newId);
+        return {
+          ...n,
+          id: newId,
+          x: n.x + dx,
+          y: n.y + dy,
         };
       });
       const mergedLinks = incoming.links
@@ -100,7 +118,11 @@
     updateToolbarUI();
     if (scanState.open && !scanState.scanning && !scanState.pendingResult) {
       const inp = scanPopoverEl.querySelector('[data-scan-cidr]');
-      if (inp) requestAnimationFrame(() => inp.focus());
+      if (inp) {
+        requestAnimationFrame(() => {
+          if (!destroyed) inp.focus();
+        });
+      }
     }
   }
 
@@ -159,6 +181,7 @@
       scanState.cidrInput = cidrInputEl.value;
     });
     cidrInputEl?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         runLanScan();
@@ -218,7 +241,8 @@
   }
 
   function onKeyDown(e) {
-    if (!document.body.contains(root)) return;
+    if (destroyed || !document.body.contains(root)) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (isEditingField(e.target)) return;
 
@@ -280,12 +304,46 @@
     }
   }
 
+  function onWindowPointerCancel() {
+    spacePressed = false;
+    stageEl.classList.remove('is-panning');
+    if (!interaction) return;
+    const act = interaction;
+    interaction = null;
+
+    if (act.kind === 'drag-node') {
+      act.nodeEl?.classList.remove('is-dragging');
+      clearGuides();
+      if (act.moved) {
+        pushUndo(act.beforeSnap);
+        emitChange();
+      }
+    } else if (act.kind === 'drag-group' || act.kind === 'resize-group') {
+      if (act.moved) {
+        pushUndo(act.beforeSnap);
+        emitChange();
+      }
+    } else if (act.kind === 'connect' || act.kind === 'connect-maybe-drag') {
+      root.classList.remove('is-connecting');
+      previewPathEl.style.display = 'none';
+      previewPathEl.setAttribute('d', '');
+      clearSnapHighlight();
+    } else if (act.kind === 'dock-drag') {
+      if (dragGhostEl) {
+        dragGhostEl.remove();
+        dragGhostEl = null;
+      }
+    }
+  }
+
   stageEl.addEventListener('pointerdown', onStagePointerDown);
   stageEl.addEventListener('dblclick', onStageDblClick);
   stageEl.addEventListener('wheel', onStageWheel, { passive: false });
   dockListEl.addEventListener('pointerdown', onDockPointerDown);
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
+  window.addEventListener('blur', onWindowPointerCancel);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
 
@@ -323,6 +381,7 @@
 
   updateCompactLayout();
   requestAnimationFrame(() => {
+    if (destroyed) return;
     updateCompactLayout();
     maybeInitialFit();
   });
@@ -346,8 +405,8 @@
     const textMuted = isDark ? '#6E8077' : '#8B9791';
     const dotColor = isDark ? 'rgba(220,236,228,0.11)' : 'rgba(45,58,52,0.14)';
     const defaultLinkStroke = isDark ? '#7B9489' : '#7B8F86';
-    const fontSans = `'Microsoft YaHei UI', 'Segoe UI', sans-serif`;
-    const fontMono = `'Cascadia Mono', 'Consolas', monospace`;
+    const fontSans = SVG_FONT_SANS;
+    const fontMono = SVG_FONT_MONO;
 
     const parts = [];
     parts.push(
@@ -509,62 +568,3 @@
           c2d.drawImage(img, 0, 0, outW, outH);
           resolve(canvas.toDataURL('image/png'));
         } catch (err) {
-          reject(err);
-        }
-      };
-      img.onerror = (err) => reject(err);
-      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
-    });
-  }
-
-  async function exportPNG() {
-    return rasterizeSvgToPng(3600, 2);
-  }
-
-  async function captureSnapshot() {
-    return rasterizeSvgToPng(1200, 2);
-  }
-
-  function escMd(s) {
-    return String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim() || '-';
-  }
-
-  function exportMarkdown() {
-    const lines = [];
-    lines.push(`# ${note?.title || '网络与设备拓扑'}`);
-    lines.push('');
-
-    if (state.groups.length) {
-      lines.push('## 子网 / VLAN 分组');
-      lines.push('');
-      lines.push('| 分组名称 | 网段 (CIDR) | 包含设备数 |');
-      lines.push('| --- | --- | --- |');
-      for (const g of state.groups) {
-        const inside = state.nodes.filter((n) => {
-          const cx = n.x + NODE_W / 2;
-          const cy = n.y + NODE_H / 2;
-          return cx >= g.x && cx <= g.x + g.w && cy >= g.y && cy <= g.y + g.h;
-        }).length;
-        lines.push(`| ${escMd(g.title)} | \`${escMd(g.subnet)}\` | ${inside} |`);
-      }
-      lines.push('');
-    }
-
-    lines.push('## 设备清单');
-    lines.push('');
-    if (state.nodes.length) {
-      lines.push('| 设备名称 | 类型 | IP 地址 | MAC 地址 | 角色 | 状态 | 备注 |');
-      lines.push('| --- | --- | --- | --- | --- | --- | --- |');
-      const statusLabel = Object.fromEntries(STATUS_OPTIONS.map((s) => [s.value, s.label]));
-      for (const n of state.nodes) {
-        const typeName = DEVICE_MAP[n.deviceType]?.label || n.deviceType;
-        const ipCell = n.ip?.trim() ? `\`${escMd(n.ip)}\`` : '-';
-        const macCell = n.mac?.trim() ? `\`${escMd(n.mac)}\`` : '-';
-        lines.push(
-          `| ${escMd(n.name)} | ${escMd(typeName)} | ${ipCell} | ${macCell} | ${escMd(n.role)} | ${escMd(statusLabel[n.status] || n.status)} | ${escMd(n.notes)} |`
-        );
-      }
-    } else {
-      lines.push('_暂无设备_');
-    }
-    lines.push('');
