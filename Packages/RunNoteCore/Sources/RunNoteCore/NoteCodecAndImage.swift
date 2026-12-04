@@ -1,5 +1,10 @@
 import Foundation
 
+public enum NoteBodyBlock: Equatable, Sendable {
+    case text(String)
+    case image(assetId: String, alt: String)
+}
+
 public enum NoteCodec {
     internal static let safeIdRegex = try! NSRegularExpression(pattern: "^[A-Za-z0-9_-]{1,96}$")
     internal static let assetIdRegex = try! NSRegularExpression(pattern: "^[a-f0-9]{64}$", options: [.caseInsensitive])
@@ -9,6 +14,7 @@ public enum NoteCodec {
     private static let textAssetRefRegex = try! NSRegularExpression(pattern: #"(?:data-asset-id=["']|asset://)([a-f0-9]{64})"#, options: [.caseInsensitive])
     private static let mdAssetLineRegex = try! NSRegularExpression(pattern: "^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
     private static let mdInlineAssetImgRegex = try! NSRegularExpression(pattern: "!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", options: [.caseInsensitive])
+    private static let mdInlineImageBlockRegex = try! NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
     private static let mdLinkedDiagramFooterRegex = try! NSRegularExpression(
         pattern: "(?:^|\\n+)(?:---\\s*\\n+)?##\\s*关联图示\\s*\\n+(?:-\\s*\\[[^\\]]*\\]\\(runnote://note/[^\\)]*\\)(?:\\s*\\([^\\)]*\\))?\\s*\\n*)+",
         options: [.anchorsMatchLines]
@@ -895,6 +901,112 @@ public enum NoteCodec {
             }
         }
         return result
+    }
+
+    public static func parseBodyBlocks(markdown: String, knownAssetIds: [String] = []) -> [NoteBodyBlock] {
+        let norm = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let ns = norm as NSString
+        let matches = mdInlineImageBlockRegex.matches(in: norm, range: NSRange(location: 0, length: ns.length))
+        var referenced = Set<String>()
+        var out: [NoteBodyBlock] = []
+
+        if matches.isEmpty {
+            var extras: [String] = []
+            var seenExtras = Set<String>()
+            for raw in knownAssetIds {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !clean.isEmpty, seenExtras.insert(clean).inserted {
+                    extras.append(clean)
+                }
+            }
+            if extras.isEmpty {
+                return [.text(norm)]
+            }
+            let lead = norm.hasSuffix("\n") ? String(norm.dropLast()) : norm
+            out.append(.text(lead))
+            for aid in extras {
+                out.append(.image(assetId: aid, alt: "图片"))
+                out.append(.text(""))
+            }
+            return out
+        }
+
+        var cursor = 0
+        for (idx, m) in matches.enumerated() where m.numberOfRanges >= 3 {
+            let sliceRange = NSRange(location: cursor, length: max(0, m.range.location - cursor))
+            var rawSlice = ns.substring(with: sliceRange)
+            if idx > 0 && rawSlice.hasPrefix("\n") {
+                rawSlice.removeFirst()
+            }
+            if rawSlice.hasSuffix("\n") {
+                rawSlice.removeLast()
+            }
+            out.append(.text(rawSlice))
+
+            let rawAlt = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let aid = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            referenced.insert(aid)
+            out.append(.image(assetId: aid, alt: rawAlt.isEmpty ? "图片" : rawAlt))
+            cursor = m.range.location + m.range.length
+        }
+
+        var tail = cursor < ns.length ? ns.substring(from: cursor) : ""
+        if tail.hasPrefix("\n") {
+            tail.removeFirst()
+        }
+        out.append(.text(tail))
+
+        for raw in knownAssetIds {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !clean.isEmpty, referenced.insert(clean).inserted {
+                out.append(.image(assetId: clean, alt: "图片"))
+                out.append(.text(""))
+            }
+        }
+        return out
+    }
+
+    public static func serializeBodyBlocks(_ blocks: [NoteBodyBlock]) -> String {
+        guard !blocks.isEmpty else { return "" }
+        let hasImage = blocks.contains {
+            if case .image = $0 { return true }
+            return false
+        }
+        if !hasImage {
+            return blocks.compactMap {
+                if case .text(let t) = $0 { return t }
+                return nil
+            }.joined(separator: "\n")
+        }
+        var parts: [String] = []
+        parts.reserveCapacity(blocks.count)
+        for b in blocks {
+            switch b {
+            case .text(let t):
+                if !t.isEmpty {
+                    parts.append(t)
+                }
+            case .image(let aid, let alt):
+                let cleanAid = aid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !cleanAid.isEmpty {
+                    let cleanAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    parts.append("![\(cleanAlt.isEmpty ? "图片" : cleanAlt)](asset://\(cleanAid))")
+                }
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    public static func countVisibleBodyChars(_ blocks: [NoteBodyBlock]) -> Int {
+        var total = 0
+        for b in blocks {
+            if case .text(let t) = b {
+                for scalar in t.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    total += 1
+                }
+            }
+        }
+        return total
     }
 
     public static func exportNoteAsMarkdown(_ note: Note) -> String {

@@ -1272,13 +1272,40 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.0.1` / `30001`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.0.2` / `30002`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.0.1")
+        XCTAssertEqual(verStr, "3.0.2")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.0.1""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30001""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.0.2""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30002""#))
+
+        // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
+        let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
+        let inlineAid2 = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
+        let roundTripCases = [
+            "",
+            "纯文本段落\n第二行",
+            "![图片](asset://\(inlineAid1))",
+            "第一段\n![图片](asset://\(inlineAid1))",
+            "![图片](asset://\(inlineAid1))\n第二段",
+            "第一段\n![图片](asset://\(inlineAid1))\n第二段",
+            "第一段\n\n![图片](asset://\(inlineAid1))\n\n第二段",
+            "![图片](asset://\(inlineAid1))\n![图片](asset://\(inlineAid2))",
+        ]
+        for mdCase in roundTripCases {
+            let parsedBlocks = NoteCodec.parseBodyBlocks(markdown: mdCase)
+            if case .text = parsedBlocks.first {} else { XCTFail("First block must be .text") }
+            if case .text = parsedBlocks.last {} else { XCTFail("Last block must be .text") }
+            for blk in parsedBlocks {
+                if case .text(let s) = blk {
+                    XCTAssertFalse(s.contains("asset://"), "Raw asset:// URI leaked into .text block: \(s)")
+                }
+            }
+            XCTAssertEqual(NoteCodec.serializeBodyBlocks(parsedBlocks), mdCase)
+        }
+        let charCheckBlocks = NoteCodec.parseBodyBlocks(markdown: "课堂笔记\n![图片](asset://\(inlineAid1))\n重点整理")
+        XCTAssertEqual(NoteCodec.countVisibleBodyChars(charCheckBlocks), 8)
 
         // 10a-2. Linked diagrams separation & legacy `runnote://note/undefined` auto-cleanup
         let sampleAid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"

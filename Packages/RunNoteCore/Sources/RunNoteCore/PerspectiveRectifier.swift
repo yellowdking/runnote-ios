@@ -352,7 +352,7 @@ public enum PerspectiveRectifier {
             }
         }
 
-        return bestQuad ?? .defaultInset
+        return bestQuad ?? detectPixelFallbackQuad(cgImage: thumbCG) ?? .defaultInset
     }
 
     /// Performs EXIF-safe 4-point perspective rectification via `CIPerspectiveCorrection`,
@@ -716,6 +716,253 @@ public enum PerspectiveRectifier {
             }
             return outCtx.makeImage()
         }
+    }
+
+    private static func detectPixelFallbackQuad(cgImage: CGImage) -> NormalizedQuad? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW >= 24, srcH >= 24 else { return nil }
+        let scale = min(1.0, 320.0 / Double(max(srcW, srcH)))
+        let lw = max(24, Int((Double(srcW) * scale).rounded()))
+        let lh = max(24, Int((Double(srcH) * scale).rounded()))
+        let total = lw * lh
+        var rgba = [UInt8](repeating: 0, count: total * 4)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &rgba,
+                  width: lw,
+                  height: lh,
+                  bitsPerComponent: 8,
+                  bytesPerRow: lw * 4,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: lw, height: lh))
+
+        var rawY = [Int](repeating: 0, count: total)
+        for i in 0..<total {
+            let off = i * 4
+            rawY[i] = (77 * Int(rgba[off]) + 150 * Int(rgba[off + 1]) + 29 * Int(rgba[off + 2])) >> 8
+        }
+
+        let k = [1, 4, 6, 4, 1]
+        var tmp = [Int](repeating: 0, count: total)
+        var blurY = [Int](repeating: 0, count: total)
+        for y in 0..<lh {
+            let row = y * lw
+            for x in 0..<lw {
+                var s = 0
+                for d in -2...2 {
+                    let nx = min(lw - 1, max(0, x + d))
+                    s += rawY[row + nx] * k[d + 2]
+                }
+                tmp[row + x] = s >> 4
+            }
+        }
+        for y in 0..<lh {
+            for x in 0..<lw {
+                var s = 0
+                for d in -2...2 {
+                    let ny = min(lh - 1, max(0, y + d))
+                    s += tmp[ny * lw + x] * k[d + 2]
+                }
+                blurY[y * lw + x] = s >> 4
+            }
+        }
+
+        var magArr = [Double](repeating: 0, count: total)
+        for y in 1..<(lh - 1) {
+            for x in 1..<(lw - 1) {
+                let idx = y * lw + x
+                let tl = blurY[idx - lw - 1], tc = blurY[idx - lw], tr = blurY[idx - lw + 1]
+                let ml = blurY[idx - 1],                            mr = blurY[idx + 1]
+                let bl = blurY[idx + lw - 1], bc = blurY[idx + lw], br = blurY[idx + lw + 1]
+                let gx = Double((tr + 2 * mr + br) - (tl + 2 * ml + bl))
+                let gy = Double((bl + 2 * bc + br) - (tl + 2 * tc + tr))
+                magArr[idx] = hypot(gx, gy)
+            }
+        }
+
+        func scoreQuad(_ q: NormalizedQuad) -> Double {
+            guard q.isConvex else { return -1.0 }
+            let area = q.normalizedArea
+            guard area >= 0.08 && area <= 0.96 else { return -1.0 }
+            let pts = q.points
+            let wDen = Double(max(1, lw - 1))
+            let hDen = Double(max(1, lh - 1))
+            var gradSum = 0.0
+            var contrastSum = 0.0
+            var samples = 0
+            for e in 0..<4 {
+                let p0 = pts[e]
+                let p1 = pts[(e + 1) % 4]
+                let ex = Double(p1.x - p0.x) * wDen
+                let ey = Double(p1.y - p0.y) * hDen
+                let len = hypot(ex, ey)
+                guard len >= 8.0 else { return -1.0 }
+                let nx = -ey / len
+                let ny = ex / len
+                let steps = max(12, Int(len / 2.0))
+                for s in 1..<steps {
+                    let t = Double(s) / Double(steps)
+                    let px = Double(p0.x) * wDen + ex * t
+                    let py = Double(p0.y) * hDen + ey * t
+                    let ix = min(lw - 2, max(1, Int(px.rounded())))
+                    let iy = min(lh - 2, max(1, Int(py.rounded())))
+                    gradSum += magArr[iy * lw + ix]
+                    let inX = min(lw - 1, max(0, Int((px + nx * 3.0).rounded())))
+                    let inY = min(lh - 1, max(0, Int((py + ny * 3.0).rounded())))
+                    let outX = min(lw - 1, max(0, Int((px - nx * 3.0).rounded())))
+                    let outY = min(lh - 1, max(0, Int((py - ny * 3.0).rounded())))
+                    contrastSum += Double(abs(blurY[inY * lw + inX] - blurY[outY * lw + outX]))
+                    samples += 1
+                }
+            }
+            guard samples > 0 else { return -1.0 }
+            let meanGrad = gradSum / Double(samples)
+            let meanContrast = contrastSum / Double(samples)
+            return meanGrad * (1.0 + 0.4 * (meanContrast / 64.0))
+        }
+
+        func extractHullQuad(minV: Int, maxV: Int) -> NormalizedQuad? {
+            var visited = [Bool](repeating: false, count: total)
+            var queue = [Int](repeating: 0, count: total)
+            var bestComp: [Int]?
+            var bestCount = 0
+            let perim = 2 * (lw + lh)
+
+            for start in 0..<total {
+                if visited[start] { continue }
+                let v = blurY[start]
+                if v < minV || v > maxV {
+                    visited[start] = true
+                    continue
+                }
+                var head = 0
+                var tail = 0
+                queue[tail] = start
+                tail += 1
+                visited[start] = true
+                var borderTouches = 0
+                while head < tail {
+                    let cur = queue[head]
+                    head += 1
+                    let cy = cur / lw
+                    let cx = cur - cy * lw
+                    if cx == 0 || cx == lw - 1 || cy == 0 || cy == lh - 1 { borderTouches += 1 }
+                    if cx + 1 < lw && !visited[cur + 1] && blurY[cur + 1] >= minV && blurY[cur + 1] <= maxV {
+                        visited[cur + 1] = true; queue[tail] = cur + 1; tail += 1
+                    }
+                    if cx - 1 >= 0 && !visited[cur - 1] && blurY[cur - 1] >= minV && blurY[cur - 1] <= maxV {
+                        visited[cur - 1] = true; queue[tail] = cur - 1; tail += 1
+                    }
+                    if cy + 1 < lh && !visited[cur + lw] && blurY[cur + lw] >= minV && blurY[cur + lw] <= maxV {
+                        visited[cur + lw] = true; queue[tail] = cur + lw; tail += 1
+                    }
+                    if cy - 1 >= 0 && !visited[cur - lw] && blurY[cur - lw] >= minV && blurY[cur - lw] <= maxV {
+                        visited[cur - lw] = true; queue[tail] = cur - lw; tail += 1
+                    }
+                }
+                let frac = Double(tail) / Double(total)
+                if frac >= 0.08 && frac <= 0.94 && Double(borderTouches) < Double(perim) * 0.68 && tail > bestCount {
+                    bestCount = tail
+                    bestComp = Array(queue[0..<tail])
+                }
+            }
+            guard let comp = bestComp else { return nil }
+            var inComp = [Bool](repeating: false, count: total)
+            for idx in comp { inComp[idx] = true }
+            let wDen = Double(max(1, lw - 1))
+            let hDen = Double(max(1, lh - 1))
+            var boundary: [CGPoint] = []
+            for idx in comp {
+                let cy = idx / lw
+                let cx = idx - cy * lw
+                let isBnd = cx == 0 || cx == lw - 1 || cy == 0 || cy == lh - 1 ||
+                    !inComp[idx - 1] || !inComp[idx + 1] || !inComp[idx - lw] || !inComp[idx + lw]
+                if isBnd {
+                    boundary.append(CGPoint(x: Double(cx) / wDen, y: Double(cy) / hDen))
+                }
+            }
+            guard boundary.count >= 12 else { return nil }
+            let sorted = boundary.sorted { a, b in a.x != b.x ? a.x < b.x : a.y < b.y }
+            func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+                (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+            }
+            var lower: [CGPoint] = []
+            for p in sorted {
+                while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 { lower.removeLast() }
+                lower.append(p)
+            }
+            var upper: [CGPoint] = []
+            for p in sorted.reversed() {
+                while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 { upper.removeLast() }
+                upper.append(p)
+            }
+            lower.removeLast()
+            upper.removeLast()
+            let hull = lower + upper
+            guard hull.count >= 4 else { return nil }
+            let step = max(1, hull.count / 36)
+            var sub: [CGPoint] = []
+            var idx = 0
+            while idx < hull.count { sub.append(hull[idx]); idx += step }
+            guard sub.count >= 4 else { return nil }
+            let m = sub.count
+            var bestArea = -1.0
+            var bestQ: NormalizedQuad?
+            for i in 0..<(m - 3) {
+                for j in (i + 1)..<(m - 2) {
+                    for kIdx in (j + 1)..<(m - 1) {
+                        var bestL = kIdx + 1
+                        var maxTri: CGFloat = -1
+                        for l in (kIdx + 1)..<m {
+                            let tri = abs((sub[kIdx].x - sub[i].x) * (sub[l].y - sub[i].y) - (sub[kIdx].y - sub[i].y) * (sub[l].x - sub[i].x))
+                            if tri > maxTri { maxTri = tri; bestL = l }
+                        }
+                        if let cand = NormalizedQuad.canonicalized(from: [sub[i], sub[j], sub[kIdx], sub[bestL]]) {
+                            let a = cand.normalizedArea
+                            if a > bestArea { bestArea = a; bestQ = cand }
+                        }
+                    }
+                }
+            }
+            return bestQ
+        }
+
+        // Compute Otsu threshold
+        var hist = [Int](repeating: 0, count: 256)
+        for v in blurY { hist[min(255, max(0, v))] += 1 }
+        var sumAll = 0.0
+        for i in 0..<256 { sumAll += Double(i * hist[i]) }
+        var sumB = 0.0
+        var wB = 0.0
+        var maxVar = -1.0
+        var otsuT = 128
+        for t in 0..<256 {
+            wB += Double(hist[t])
+            if wB <= 0 { continue }
+            let wF = Double(total) - wB
+            if wF <= 0 { break }
+            sumB += Double(t * hist[t])
+            let mB = sumB / wB
+            let mF = (sumAll - sumB) / wF
+            let between = wB * wF * (mB - mF) * (mB - mF)
+            if between > maxVar { maxVar = between; otsuT = t }
+        }
+
+        var best: NormalizedQuad?
+        var bestSc = 36.0
+        for (lo, hi) in [(otsuT + 1, 255), (0, otsuT - 1)] {
+            if let q = extractHullQuad(minV: lo, maxV: hi) {
+                let sc = scoreQuad(q)
+                if sc > bestSc { bestSc = sc; best = q }
+            }
+        }
+        return best
     }
 
     private static func encodeJpeg(_ image: CGImage, quality: Double, maxBytes: Int) -> Data? {
