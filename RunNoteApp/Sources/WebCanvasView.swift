@@ -44,9 +44,10 @@ public final class RunNoteURLSchemeHandler: NSObject, WKURLSchemeHandler {
             ? "canvas-host.html"
             : String(rawPath.drop(while: { $0 == "/" }))
         let targetURL = baseDir.appendingPathComponent(relPath).standardizedFileURL
-        let baseStandard = baseDir.standardizedFileURL.path
+        let basePath = baseDir.standardizedFileURL.path
+        let basePrefix = basePath.hasSuffix("/") ? basePath : (basePath + "/")
 
-        guard targetURL.path.hasPrefix(baseStandard),
+        guard (targetURL.path == basePath || targetURL.path.hasPrefix(basePrefix)),
               let data = try? Data(contentsOf: targetURL) else {
             failIfActive(urlSchemeTask, id: taskId, code: 404)
             return
@@ -157,13 +158,14 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     public let readOnly: Bool
     public var titleDraft: String
     public var titleDirty: Bool = false
+    public var isDeleted: Bool = false
+    public let flushToken = UUID()
 
     public weak var webView: WKWebView?
     public weak var viewModel: AppViewModel?
     private var currentTheme: String = "light"
     private var bridgeReady: Bool = false
     private var kbHideObserver: NSObjectProtocol?
-    private var pendingOcrExportContinuation: CheckedContinuation<Data?, Never>?
 
     public init(note: Note, readOnly: Bool = false) {
         self.currentNote = note
@@ -240,25 +242,17 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
 
     public func captureCanvasPngData() async -> Data? {
         guard bridgeReady, let webView else { return nil }
-        if let prev = pendingOcrExportContinuation {
-            pendingOcrExportContinuation = nil
-            prev.resume(returning: nil)
+        guard let payload = try? await webView.callAsyncJavaScript(
+            "return await (window.__runnoteCapturePng ? window.__runnoteCapturePng() : null);",
+            arguments: [:],
+            in: nil,
+            in: .page
+        ) as? String,
+              let comma = payload.firstIndex(of: ","),
+              let pngData = Data(base64Encoded: String(payload[payload.index(after: comma)...])) else {
+            return nil
         }
-        return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
-            self.pendingOcrExportContinuation = cont
-            Task { @MainActor in
-                _ = try? await webView.callAsyncJavaScript(
-                    "return await (window.__runnoteExport ? window.__runnoteExport('png') : { ok: false });",
-                    arguments: [:],
-                    in: nil,
-                    in: .page
-                )
-                if let leftover = self.pendingOcrExportContinuation {
-                    self.pendingOcrExportContinuation = nil
-                    leftover.resume(returning: nil)
-                }
-            }
-        }
+        return pngData
     }
 
     @discardableResult
@@ -285,8 +279,19 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
         return nil
     }
 
+    public func saveMetadataUpdate(_ updated: Note) {
+        currentNote = updated
+        guard !readOnly, !isDeleted, let vm = viewModel, vm.vaultStatus.unlocked else { return }
+        if vm.saveNote(updated, skipAutoHistory: true) != nil {
+            if let latest = try? vm.vault.getNote(noteId: updated.id) {
+                currentNote = latest
+            }
+            saveStatus = "已保存"
+        }
+    }
+
     public func flushNow() async {
-        guard !readOnly, let vm = viewModel else { return }
+        guard !readOnly, !isDeleted, let vm = viewModel, vm.vaultStatus.unlocked else { return }
         var noteToSave = currentNote
         var shouldSave = false
 
@@ -297,7 +302,12 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
         }
 
         if bridgeReady, let webView {
-            if let raw = try? await webView.evaluateJavaScript("window.__runnoteFlushNow && window.__runnoteFlushNow()") as? String,
+            if let raw = try? await webView.callAsyncJavaScript(
+                "return await (window.__runnoteFlushNow ? window.__runnoteFlushNow() : null);",
+                arguments: [:],
+                in: nil,
+                in: .page
+            ) as? String,
                let parsed = try? JSONValue.parseJSONString(raw),
                let contentObj = parsed["content"]?.objectValue {
                 if contentObj != noteToSave.content {
@@ -306,6 +316,8 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
                 }
             }
         }
+
+        guard !isDeleted, vm.vaultStatus.unlocked else { return }
 
         if shouldSave {
             currentNote = noteToSave
@@ -348,12 +360,15 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
 
         case "onChange":
             guard !readOnly,
+                  !isDeleted,
                   let vm = viewModel,
+                  vm.vaultStatus.unlocked,
                   let contentAny = dict["content"],
                   let contentVal = try? JSONValue.fromFoundationObject(contentAny),
                   let contentObj = contentVal.objectValue else {
                 return ["ok": false]
             }
+            vm.recordUserActivity()
             currentNote.title = titleDraft
             currentNote.content = contentObj
             titleDirty = false
@@ -459,18 +474,6 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             ]
 
         case "shareExport":
-            if let cont = pendingOcrExportContinuation {
-                pendingOcrExportContinuation = nil
-                if let fmt = dict["format"] as? String, fmt == "png",
-                   let payload = dict["data"] as? String,
-                   let comma = payload.firstIndex(of: ","),
-                   let pngData = Data(base64Encoded: String(payload[payload.index(after: comma)...])) {
-                    cont.resume(returning: pngData)
-                } else {
-                    cont.resume(returning: nil)
-                }
-                return ["ok": true]
-            }
             guard let vm = viewModel,
                   let fmt = dict["format"] as? String,
                   let payload = dict["data"] as? String else {
@@ -485,12 +488,10 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     }
 
     private func presentExportShare(format: String, dataString: String, viewModel: AppViewModel) {
-        let safeBase = currentNote.title
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix = safeBase.isEmpty ? "润记图示" : safeBase
-        let tmpDir = FileManager.default.temporaryDirectory
+        let prefix = AppViewModel.sanitizeExportFilename(currentNote.title, fallback: "润记图示")
+        AppViewModel.cleanupTemporaryExports()
+        let tmpDir = AppViewModel.exportsTempDir
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
         if format == "png" {
             guard let comma = dataString.firstIndex(of: ","),
@@ -564,6 +565,8 @@ public struct WebCanvasView: UIViewRepresentable {
     }
 
     public static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        uiView.stopLoading()
+        uiView.scrollView.delegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "runnoteBridge", contentWorld: .page)
     }
 }
@@ -572,6 +575,7 @@ public struct WebCanvasView: UIViewRepresentable {
 
 public struct WebCanvasEditorScreen: View {
     public let showBackButton: Bool
+    public let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
 
@@ -582,8 +586,9 @@ public struct WebCanvasEditorScreen: View {
     @State private var canvasOcrDraft: OcrDraftPayload?
     @State private var titleDebounceTask: Task<Void, Never>?
 
-    public init(note: Note, showBackButton: Bool = true) {
+    public init(note: Note, showBackButton: Bool = true, onToggleSidebar: (() -> Void)? = nil) {
         self.showBackButton = showBackButton
+        self.onToggleSidebar = onToggleSidebar
         self._controller = StateObject(wrappedValue: WebCanvasBridgeController(note: note))
         self._title = State(initialValue: note.title)
     }
@@ -606,20 +611,24 @@ public struct WebCanvasEditorScreen: View {
         .navigationBarHidden(true)
         .onAppear {
             controller.viewModel = viewModel
-            viewModel.activeEditorFlushHandler = { [weak controller] in
+            viewModel.registerEditorFlushHandler(token: controller.flushToken) { [weak controller] in
                 await controller?.flushNow()
             }
         }
         .onDisappear {
+            titleDebounceTask?.cancel()
+            titleDebounceTask = nil
+            viewModel.unregisterEditorFlushHandler(token: controller.flushToken)
             let ctrl = controller
-            Task { @MainActor in
-                await ctrl.flushNow()
+            if !ctrl.isDeleted {
+                Task { @MainActor in
+                    await ctrl.flushNow()
+                }
             }
-            viewModel.activeEditorFlushHandler = nil
         }
         .onChange(of: viewModel.activeNote) { nextNote in
             guard let nextNote, nextNote.id == controller.currentNote.id else { return }
-            // When restored from HistorySheet, remount updated content in WebCanvas
+            // When restored from HistorySheet or pulled by remote sync, remount updated content in WebCanvas
             if nextNote.syncMeta.rev != controller.currentNote.syncMeta.rev ||
                 nextNote.content != controller.currentNote.content {
                 controller.currentNote = nextNote
@@ -633,8 +642,7 @@ public struct WebCanvasEditorScreen: View {
                 note: $controller.currentNote,
                 notebooks: viewModel.config.notebooks
             ) { updated in
-                controller.currentNote = updated
-                _ = viewModel.saveNote(updated, skipAutoHistory: true)
+                controller.saveMetadataUpdate(updated)
             }
             .environment(\.runPalette, palette)
         }
@@ -672,6 +680,8 @@ public struct WebCanvasEditorScreen: View {
         HStack(spacing: 8) {
             if showBackButton {
                 Button {
+                    titleDebounceTask?.cancel()
+                    titleDebounceTask = nil
                     Task {
                         await controller.flushNow()
                         await viewModel.closeActiveNote()
@@ -679,6 +689,13 @@ public struct WebCanvasEditorScreen: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 32, height: 32)
+                }
+            } else if let onToggleSidebar {
+                Button(action: onToggleSidebar) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(palette.textPrimary)
                         .frame(width: 32, height: 32)
                 }
@@ -764,15 +781,17 @@ public struct WebCanvasEditorScreen: View {
                 .disabled(canvasOcrBusy)
 
                 Button {
-                    controller.currentNote.pinned.toggle()
-                    _ = viewModel.saveNote(controller.currentNote, skipAutoHistory: true)
+                    var updated = controller.currentNote
+                    updated.pinned.toggle()
+                    controller.saveMetadataUpdate(updated)
                 } label: {
                     Label(controller.currentNote.pinned ? "取消置顶" : "置顶", systemImage: "pin")
                 }
 
                 Button {
-                    controller.currentNote.favorite.toggle()
-                    _ = viewModel.saveNote(controller.currentNote, skipAutoHistory: true)
+                    var updated = controller.currentNote
+                    updated.favorite.toggle()
+                    controller.saveMetadataUpdate(updated)
                 } label: {
                     Label(controller.currentNote.favorite ? "取消星标" : "加星标", systemImage: "star")
                 }
@@ -806,10 +825,12 @@ public struct WebCanvasEditorScreen: View {
                     Label("导出 SVG 矢量图", systemImage: "square.on.circle")
                 }
 
-                Button {
-                    controller.exportCanvas(format: "md")
-                } label: {
-                    Label("导出 Markdown", systemImage: "doc.plaintext")
+                if controller.currentNote.type != "sketch" {
+                    Button {
+                        controller.exportCanvas(format: "md")
+                    } label: {
+                        Label("导出 Markdown", systemImage: "doc.plaintext")
+                    }
                 }
 
                 Divider()
@@ -825,6 +846,11 @@ public struct WebCanvasEditorScreen: View {
                     }
                 } else {
                     Button(role: .destructive) {
+                        titleDebounceTask?.cancel()
+                        titleDebounceTask = nil
+                        controller.isDeleted = true
+                        controller.titleDirty = false
+                        viewModel.clearEditorFlushHandler()
                         try? viewModel.vault.deleteNote(noteId: controller.currentNote.id, permanent: false)
                         Task { await viewModel.closeActiveNote() }
                     } label: {
