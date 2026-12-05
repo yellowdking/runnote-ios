@@ -601,6 +601,12 @@ internal enum NoteParcelCodec {
         case "image/gif": return ".gif"
         case "image/svg+xml": return ".svg"
         case "application/pdf": return ".pdf"
+        case "audio/mp4", "audio/x-m4a", "audio/m4a": return ".m4a"
+        case "audio/aac": return ".aac"
+        case "audio/webm": return ".webm"
+        case "audio/ogg": return ".ogg"
+        case "audio/mpeg", "audio/mp3": return ".mp3"
+        case "audio/wav", "audio/x-wav": return ".wav"
         default: return ".bin"
         }
     }
@@ -613,6 +619,12 @@ internal enum NoteParcelCodec {
         case "gif": return "image/gif"
         case "svg": return "image/svg+xml"
         case "pdf": return "application/pdf"
+        case "m4a": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "webm": return "audio/webm"
+        case "ogg": return "audio/ogg"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
         default: return "application/octet-stream"
         }
     }
