@@ -47,6 +47,7 @@ public struct NoteListView: View {
                     HStack(spacing: 8) {
                         typeFilterPill(key: nil, label: "全部")
                         typeFilterPill(key: "text", label: "图文")
+                        typeFilterPill(key: "voice", label: "语音")
                         typeFilterPill(key: "sketch", label: "涂鸦")
                         typeFilterPill(key: "mindmap", label: "导图")
                         typeFilterPill(key: "topology", label: "拓扑")
@@ -244,6 +245,11 @@ public struct NoteListView: View {
                         Task { await viewModel.createNewNote(type: "text") }
                     } label: {
                         Label("图文", systemImage: "doc.text")
+                    }
+                    Button {
+                        Task { await viewModel.createNewNote(type: "voice") }
+                    } label: {
+                        Label("语音", systemImage: "waveform")
                     }
                     Button {
                         Task { await viewModel.createNewNote(type: "sketch") }
