@@ -681,10 +681,11 @@ struct InlineVaultImageView: View {
         .frame(maxWidth: widthPercent >= 99 ? .infinity : max(96, (UIScreen.main.bounds.width - 36) * CGFloat(min(100, max(25, widthPercent))) / 100.0), alignment: .leading)
         .task(id: assetId) {
             let v = vault
-            guard let payload = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil as DecodedVaultImagePayload? }
+            let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
                 return decodeVaultImagePayload(from: data, maxPixelSize: 2400)
-            }.value else {
+            }.value
+            guard let payload = loadedPayload else {
                 uiImage = nil
                 return
             }
@@ -890,10 +891,11 @@ struct InlineEditableImageCard: View {
         .frame(maxWidth: fillContainerWidth ? .infinity : nil, alignment: .leading)
         .task(id: assetId) {
             let v = vault
-            guard let payload = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil as DecodedVaultImagePayload? }
+            let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
                 return decodeVaultImagePayload(from: data, maxPixelSize: 2048)
-            }.value else {
+            }.value
+            guard let payload = loadedPayload else {
                 uiImage = nil
                 isAnimatedGif = false
                 return
@@ -1136,10 +1138,11 @@ struct FullscreenAssetImageViewer: View {
         }
         .task(id: assetId) {
             let v = vault
-            guard let payload = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil as DecodedVaultImagePayload? }
+            let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
                 return decodeVaultImagePayload(from: data, maxPixelSize: 4096)
-            }.value else {
+            }.value
+            guard let payload = loadedPayload else {
                 uiImage = nil
                 isAnimatedGif = false
                 rawGifData = nil
