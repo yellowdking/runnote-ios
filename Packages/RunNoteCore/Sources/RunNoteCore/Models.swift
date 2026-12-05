@@ -2,7 +2,7 @@ import Foundation
 
 public let defaultOcrPort: Int = 18620
 public let sortStep: Double = 1000.0
-public let validNoteTypes: Set<String> = ["text", "sketch", "mindmap", "topology"]
+public let validNoteTypes: Set<String> = ["text", "sketch", "mindmap", "topology", "voice"]
 
 public enum VaultError: LocalizedError, Sendable, Equatable {
     case locked
@@ -101,6 +101,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var lastNoteId: String?
     public var biometricEnabled: Bool
     public var ocr: OcrConfig
+    public var voice: VoiceConfig
 
     public init(
         theme: String = "light",
@@ -108,7 +109,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         notebooks: [Notebook] = NoteCodec.defaultNotebooks(),
         lastNoteId: String? = nil,
         biometricEnabled: Bool = false,
-        ocr: OcrConfig = OcrConfig()
+        ocr: OcrConfig = OcrConfig(),
+        voice: VoiceConfig = VoiceConfig()
     ) {
         self.theme = theme
         self.idleLockMin = max(0, idleLockMin)
@@ -116,10 +118,11 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.lastNoteId = lastNoteId
         self.biometricEnabled = biometricEnabled
         self.ocr = ocr
+        self.voice = voice
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, idleLockMin, notebooks, lastNoteId, biometricEnabled, ocr
+        case theme, idleLockMin, notebooks, lastNoteId, biometricEnabled, ocr, voice
     }
 
     public init(from decoder: Decoder) throws {
@@ -130,6 +133,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.lastNoteId = try? c.decodeIfPresent(String.self, forKey: .lastNoteId)
         self.biometricEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .biometricEnabled)) ?? false
         self.ocr = (try? c.decodeIfPresent(OcrConfig.self, forKey: .ocr)) ?? OcrConfig()
+        self.voice = (try? c.decodeIfPresent(VoiceConfig.self, forKey: .voice)) ?? VoiceConfig()
     }
 }
 

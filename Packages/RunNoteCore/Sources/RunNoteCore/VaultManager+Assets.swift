@@ -8,8 +8,10 @@ extension VaultManager {
         guard !rawBytes.isEmpty else { throw VaultError.invalidArgument("图片数据为空") }
 
         // Perform CPU-heavy HEIC/48MP transcoding & SHA-256 outside `lockObj` so UI reads never stall
+        let cleanMimeHint = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shouldTranscodeImage = transcodeIfNeeded && !cleanMimeHint.hasPrefix("audio/")
         let (finalBytes, finalMime): (Data, String)
-        if transcodeIfNeeded {
+        if shouldTranscodeImage {
             (finalBytes, finalMime) = try ImageTranscoder.normalizeForVault(rawBytes, preferredMime: mime)
         } else {
             let clean = mime.trimmingCharacters(in: .whitespacesAndNewlines)
