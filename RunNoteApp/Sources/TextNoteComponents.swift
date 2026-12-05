@@ -664,7 +664,7 @@ struct InlineVaultImageView: View {
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 340)
+                    .frame(maxWidth: .infinity, maxHeight: 680)
                     .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
@@ -678,7 +678,7 @@ struct InlineVaultImageView: View {
             }
         }
         .scaleEffect(x: 1.0, y: 1.0)
-        .frame(maxWidth: widthPercent >= 99 ? .infinity : max(96, (UIScreen.main.bounds.width - 36) * CGFloat(min(100, max(25, widthPercent))) / 100.0), alignment: .leading)
+        .frame(maxWidth: widthPercent >= 99 ? .infinity : max(72, (UIScreen.main.bounds.width - 36) * CGFloat(min(100, max(20, widthPercent))) / 100.0), alignment: .leading)
         .task(id: assetId) {
             let v = vault
             let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
@@ -726,12 +726,13 @@ struct InlineEditableImageCard: View {
     @State private var isAnimatedGif: Bool = false
     @State private var isResizing: Bool = false
     @State private var dragStartPct: Int = 100
+    @State private var dragStartFullWidth: CGFloat = 340
 
     var body: some View {
-        let fullRefWidth = max(220, UIScreen.main.bounds.width - 36)
+        let fullRefWidth = max(240, UIScreen.main.bounds.width - 36)
         let targetWidth: CGFloat? = fillContainerWidth
             ? nil
-            : (widthPercent >= 99 ? nil : max(96, fullRefWidth * CGFloat(min(100, max(25, widthPercent))) / 100.0))
+            : (widthPercent >= 99 ? nil : max(72, fullRefWidth * CGFloat(min(100, max(20, widthPercent))) / 100.0))
 
         VStack(alignment: .leading, spacing: 5) {
             ZStack {
@@ -739,7 +740,7 @@ struct InlineEditableImageCard: View {
                     Image(uiImage: uiImage)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: 320)
+                        .frame(maxWidth: .infinity, maxHeight: 680)
                 } else {
                     RoundedRectangle(cornerRadius: RunNoteRadii.card)
                         .fill(palette.bgInset)
@@ -766,44 +767,62 @@ struct InlineEditableImageCard: View {
                     }
                     Spacer()
                     HStack {
-                        if isResizing {
-                            Text("\(widthPercent)%")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(palette.bgSurface.opacity(0.92), in: Capsule())
-                                .padding(6)
-                        }
-                        Spacer()
-                        if let onResizeChange {
-                            Text("↔")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(palette.onAccent)
-                                .frame(width: 24, height: 24)
-                                .background(palette.accent.opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
-                                .padding(6)
-                                .gesture(
-                                    DragGesture(minimumDistance: 2)
-                                        .onChanged { val in
-                                            if !isResizing {
-                                                isResizing = true
-                                                dragStartPct = widthPercent
+                        let resizeHandleView = Group {
+                            if let onResizeChange {
+                                Text("↔")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(palette.onAccent)
+                                    .frame(width: 26, height: 26)
+                                    .background(palette.accent.opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
+                                    .padding(6)
+                                    .gesture(
+                                        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                                            .onChanged { val in
+                                                if !isResizing {
+                                                    let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
+                                                    isResizing = true
+                                                    dragStartPct = min(maxAllowed, max(20, widthPercent))
+                                                    dragStartFullWidth = fullRefWidth
+                                                }
+                                                let nextPct = NoteCodec.computeLinearImageResizePercent(
+                                                    startPct: dragStartPct,
+                                                    totalDeltaGlobalWidth: Double(val.translation.width),
+                                                    frozenFullWidth: Double(dragStartFullWidth),
+                                                    wrapMode: wrapMode
+                                                )
+                                                onResizeChange(nextPct)
                                             }
-                                            let dir: CGFloat = (wrapMode == "right") ? -1.0 : 1.0
-                                            let delta = Int(((val.translation.width * dir) / fullRefWidth) * 100.0)
-                                            let nextPct = min(100, max(25, dragStartPct + delta))
-                                            onResizeChange(nextPct)
-                                        }
-                                        .onEnded { _ in
-                                            isResizing = false
-                                        }
-                                )
+                                            .onEnded { _ in
+                                                isResizing = false
+                                            }
+                                    )
+                            }
+                        }
+                        let sizeBadgeView = Group {
+                            if isResizing {
+                                Text("\(widthPercent)%")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                                    .padding(6)
+                            }
+                        }
+
+                        if wrapMode == "right" {
+                            resizeHandleView
+                            Spacer()
+                            sizeBadgeView
+                        } else {
+                            sizeBadgeView
+                            Spacer()
+                            resizeHandleView
                         }
                     }
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 104)
+            .frame(maxWidth: .infinity, minHeight: 72)
             .background(palette.bgInset)
             .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
             .overlay(
