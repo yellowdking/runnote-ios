@@ -456,6 +456,20 @@ public enum NoteCodec {
         return (base.isEmpty ? "图片" : base, effW, wrapVal)
     }
 
+    public static func computeLinearImageResizePercent(
+        startPct: Int,
+        totalDeltaGlobalWidth: Double,
+        frozenFullWidth: Double,
+        wrapMode: String = "none"
+    ) -> Int {
+        let dir: Double = (wrapMode == "right") ? -1.0 : 1.0
+        let safeFull = max(240.0, frozenFullWidth)
+        let maxPct = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
+        let clampedStart = min(maxPct, max(20, startPct))
+        let delta = Int((((totalDeltaGlobalWidth * dir) / safeFull) * 100.0).rounded())
+        return min(maxPct, max(20, clampedStart + delta))
+    }
+
     public static func formatImageAltMeta(_ baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none") -> String {
         let firstPart = String(baseAlt.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
             .replacingOccurrences(of: "]", with: "")
