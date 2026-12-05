@@ -598,6 +598,40 @@ public final class VaultManager: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func saveVoiceConfig(host: String, port: Int = defaultVoicePort, mode: String = "builtin") throws -> VoiceConfig {
+        try synchronized {
+            _ = try requireUnlocked()
+            let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effMode = rawMode.isEmpty ? (cleanHostInput.isEmpty ? "builtin" : "custom") : (rawMode == "custom" ? "custom" : "builtin")
+
+            let next: VoiceConfig
+            if effMode == "builtin" {
+                if !cleanHostInput.isEmpty, let parsed = try? VoiceClient.parseEndpoint(cleanHostInput, port: port) {
+                    let savedHost = VoiceClient.isBuiltinVoiceHost(parsed.host) ? "" : parsed.host
+                    next = VoiceConfig(mode: "builtin", host: savedHost, port: parsed.port)
+                } else {
+                    let safePort = (1...65535).contains(port) ? port : config.voice.port
+                    next = VoiceConfig(mode: "builtin", host: config.voice.host, port: safePort)
+                }
+            } else {
+                if cleanHostInput.isEmpty {
+                    throw VaultError.invalidArgument("请输入服务地址")
+                }
+                let parsed = try VoiceClient.parseEndpoint(cleanHostInput, port: port)
+                if VoiceClient.isBuiltinVoiceHost(parsed.host) {
+                    next = VoiceConfig(mode: "builtin", host: "", port: parsed.port)
+                } else {
+                    next = VoiceConfig(mode: "custom", host: parsed.host, port: parsed.port)
+                }
+            }
+            config.voice = next
+            try persistConfig()
+            return next
+        }
+    }
+
     public func addNotebook(name: String, color: String = "#4B8B78") throws -> Notebook {
         try synchronized {
             _ = try requireUnlocked()
