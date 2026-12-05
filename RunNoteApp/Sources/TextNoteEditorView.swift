@@ -5,6 +5,23 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private struct PickedVideoTransferable: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            let ext = received.file.pathExtension.isEmpty ? "mp4" : received.file.pathExtension
+            let dst = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rn_vid_\(UUID().uuidString.lowercased()).\(ext)")
+            if FileManager.default.fileExists(atPath: dst.path) {
+                try? FileManager.default.removeItem(at: dst)
+            }
+            try FileManager.default.copyItem(at: received.file, to: dst)
+            return Self(url: dst)
+        }
+    }
+}
+
 public struct TextNoteEditorView: View {
     public let showBackButton: Bool
     public let onToggleSidebar: (() -> Void)?
@@ -428,8 +445,31 @@ public struct TextNoteEditorView: View {
         .onChange(of: selectedPhotoItem) { newItem in
             guard let newItem else { return }
             Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self) {
-                    insertImageData(data, mime: "image/jpeg")
+                let isVideo = newItem.supportedContentTypes.contains {
+                    $0.conforms(to: .movie) || $0.conforms(to: .video)
+                }
+                if isVideo {
+                    saveStatus = "正在转换动图…"
+                    do {
+                        guard let picked = try await newItem.loadTransferable(type: PickedVideoTransferable.self) else {
+                            saveStatus = isDirty ? "未保存" : "已保存"
+                            viewModel.showToast("读取视频失败")
+                            selectedPhotoItem = nil
+                            return
+                        }
+                        defer { try? FileManager.default.removeItem(at: picked.url) }
+                        let gifData = try await VideoGifConverter.convertVideoToGif(url: picked.url)
+                        insertImageData(gifData, mime: "image/gif", toastOnSuccess: "已插入动图")
+                    } catch let vErr as VaultError {
+                        saveStatus = isDirty ? "未保存" : "已保存"
+                        viewModel.showToast(vErr.localizedDescription)
+                    } catch {
+                        saveStatus = isDirty ? "未保存" : "已保存"
+                        viewModel.showToast("动图转换失败")
+                    }
+                } else if let data = try? await newItem.loadTransferable(type: Data.self) {
+                    let effMime = ImageTranscoder.isGifBytes(data) ? "image/gif" : "image/jpeg"
+                    insertImageData(data, mime: effMime)
                 } else {
                     viewModel.showToast("读取图片失败")
                 }
@@ -770,7 +810,7 @@ public struct TextNoteEditorView: View {
                 .foregroundStyle(palette.textPrimary)
             }
 
-            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+            PhotosPicker(selection: $selectedPhotoItem, matching: .any(of: [.images, .videos])) {
                 HStack(spacing: 4) {
                     Image(systemName: "photo")
                     Text("相册")
@@ -1424,15 +1464,18 @@ public struct TextNoteEditorView: View {
         insertVoiceClipInline(newClip, autoStart: false)
     }
 
-    private func insertImageData(_ rawData: Data, mime: String) {
+    private func insertImageData(_ rawData: Data, mime: String, toastOnSuccess: String? = nil) {
         guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) || !rawData.isEmpty else { return }
         do {
             let saved = try viewModel.vault.saveAsset(rawBytes: rawData, mime: mime, transcodeIfNeeded: true)
             let item = TextEmbedItem(assetId: saved.assetId, mime: saved.mime, name: "image")
             insertImageSegmentInline(item: item)
+            if let toastOnSuccess, !toastOnSuccess.isEmpty {
+                viewModel.showToast(toastOnSuccess)
+            }
 
             let ocrCfg = viewModel.config.ocr
-            if ocrCfg.autoIndex && ocrCfg.configured {
+            if saved.mime.lowercased() != "image/gif" && ocrCfg.autoIndex && ocrCfg.configured {
                 let noteId = currentNote.id
                 let vault = viewModel.vault
                 Task.detached(priority: .utility) {
