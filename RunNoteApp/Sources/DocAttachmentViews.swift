@@ -17,24 +17,27 @@ private struct DocKindBadgeView: View {
     @Environment(\.runPalette) private var palette
 
     var body: some View {
-        let (bg, fg): (Color, Color) = {
-            switch kind {
-            case "sheet":
-                return (palette.accent.opacity(0.16), palette.accent)
-            case "ppt":
-                return (palette.amber.opacity(0.18), palette.amber)
-            case "pdf":
-                return (palette.danger.opacity(0.15), palette.danger)
-            default:
-                return (Color(red: 0.23, green: 0.49, blue: 0.85).opacity(0.16), Color(red: 0.23, green: 0.49, blue: 0.85))
-            }
-        }()
+        let pair = badgeColors(for: kind)
         Text(docKindLabel(kind))
             .font(.system(size: 11.5, weight: .bold))
-            .foregroundStyle(fg)
+            .foregroundStyle(pair.fg)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(pair.bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func badgeColors(for kind: String) -> (bg: Color, fg: Color) {
+        switch kind {
+        case "sheet":
+            return (palette.accent.opacity(0.16), palette.accent)
+        case "ppt":
+            return (palette.amber.opacity(0.18), palette.amber)
+        case "pdf":
+            return (palette.danger.opacity(0.15), palette.danger)
+        default:
+            let docBlue = Color(red: 0.23, green: 0.49, blue: 0.85)
+            return (docBlue.opacity(0.16), docBlue)
+        }
     }
 }
 
@@ -100,9 +103,48 @@ struct InlineDocAttachmentCard: View {
     @State private var startInEdit: Bool = false
 
     var body: some View {
-        let sizeTxt = OfficeCodec.formatDocSize(doc.sizeBytes)
+        cardRow
+            .contentShape(Rectangle())
+            .onTapGesture {
+                startInEdit = false
+                showModal = true
+            }
+            .onAppear {
+                if autoOpenEditor && !readOnly {
+                    startInEdit = true
+                    showModal = true
+                    onAutoOpenConsumed?()
+                }
+            }
+            .onChange(of: autoOpenEditor) { next in
+                if next && !readOnly {
+                    startInEdit = true
+                    showModal = true
+                    onAutoOpenConsumed?()
+                }
+            }
+            .fullScreenCover(isPresented: $showModal) {
+                DocPreviewAndEditSheet(
+                    doc: doc,
+                    vault: vault,
+                    readOnly: readOnly,
+                    startInEditMode: startInEdit,
+                    onSaved: { updated in
+                        onUpdateDoc?(updated)
+                    },
+                    onDismiss: {
+                        showModal = false
+                        startInEdit = false
+                    },
+                    onToast: onToast
+                )
+                .environment(\.runPalette, palette)
+            }
+    }
 
-        HStack(spacing: 10) {
+    private var cardRow: some View {
+        let sizeTxt = OfficeCodec.formatDocSize(doc.sizeBytes)
+        return HStack(spacing: 10) {
             DocKindBadgeView(kind: doc.docKind)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -147,41 +189,167 @@ struct InlineDocAttachmentCard: View {
             RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
                 .strokeBorder(palette.borderSubtle, lineWidth: 1)
         )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            startInEdit = false
-            showModal = true
-        }
-        .onAppear {
-            if autoOpenEditor && !readOnly {
-                startInEdit = true
-                showModal = true
-                onAutoOpenConsumed?()
+    }
+}
+
+private struct WordBlockItemView: View {
+    let block: OfficeDocBlock
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        switch block.type {
+        case "h1":
+            Text(block.text)
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(palette.textPrimary)
+        case "h2":
+            Text(block.text)
+                .font(.system(size: 18.5, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+        case "h3":
+            Text(block.text)
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+        case "table":
+            WordTableBlockView(rows: block.rows)
+        default:
+            if !block.text.isEmpty {
+                Text(block.text)
+                    .font(.system(size: 15.5))
+                    .foregroundStyle(palette.textPrimary)
+            } else {
+                Spacer().frame(height: 4)
             }
         }
-        .onChange(of: autoOpenEditor) { next in
-            if next && !readOnly {
-                startInEdit = true
-                showModal = true
-                onAutoOpenConsumed?()
+    }
+}
+
+private struct WordTableBlockView: View {
+    let rows: [[String]]
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        if !rows.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(0..<rows.count, id: \.self) { rIdx in
+                        wordTableRow(rIdx: rIdx, cells: rows[rIdx])
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
         }
-        .fullScreenCover(isPresented: $showModal) {
-            DocPreviewAndEditSheet(
-                doc: doc,
-                vault: vault,
-                readOnly: readOnly,
-                startInEditMode: startInEdit,
-                onSaved: { updated in
-                    onUpdateDoc?(updated)
-                },
-                onDismiss: {
-                    showModal = false
-                    startInEdit = false
-                },
-                onToast: onToast
-            )
-            .environment(\.runPalette, palette)
+    }
+
+    private func wordTableRow(rIdx: Int, cells: [String]) -> some View {
+        let rowBg: Color = (rIdx == 0) ? palette.bgInset : palette.bgSurface
+        let weight: Font.Weight = (rIdx == 0) ? .semibold : .regular
+        return HStack(spacing: 0) {
+            ForEach(0..<cells.count, id: \.self) { cIdx in
+                Text(cells[cIdx])
+                    .font(.system(size: 13, weight: weight))
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(width: 124, alignment: .leading)
+                    .padding(8)
+                    .border(palette.borderSubtle, width: 0.5)
+            }
+        }
+        .background(rowBg)
+    }
+}
+
+private struct SheetTabPillButton: View {
+    let title: String
+    let active: Bool
+    let action: () -> Void
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        let fg: Color = active ? palette.onAccent : palette.textPrimary
+        let bg: Color = active ? palette.accent : palette.bgSurface
+        let stroke: Color = active ? palette.accent : palette.borderSubtle
+        let weight: Font.Weight = active ? .semibold : .regular
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: weight))
+                .foregroundStyle(fg)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(bg, in: Capsule())
+                .overlay(Capsule().strokeBorder(stroke, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SheetActionPillButton: View {
+    let title: String
+    var isDanger: Bool = false
+    let action: () -> Void
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        let fg: Color = isDanger ? palette.danger : palette.textPrimary
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(fg)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.bgSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SheetHeaderRowView: View {
+    let colCount: Int
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text("#")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.textMuted)
+                .frame(width: 42, height: 32)
+                .background(palette.bgInset)
+                .border(palette.borderSubtle, width: 0.5)
+
+            ForEach(0..<colCount, id: \.self) { c in
+                Text(OfficeCodec.colIndexToLetters(c))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.textMuted)
+                    .frame(width: 116, height: 32)
+                    .background(palette.bgInset)
+                    .border(palette.borderSubtle, width: 0.5)
+            }
+        }
+    }
+}
+
+private struct SheetDataCellView: View {
+    let isEditing: Bool
+    let textValue: String
+    let editBinding: Binding<String>
+    @Environment(\.runPalette) private var palette
+
+    var body: some View {
+        if isEditing {
+            TextField("", text: editBinding)
+                .font(.system(size: 13))
+                .foregroundStyle(palette.textPrimary)
+                .padding(.horizontal, 8)
+                .frame(width: 116, minHeight: 36)
+                .border(palette.borderSubtle, width: 0.5)
+        } else {
+            Text(textValue)
+                .font(.system(size: 13))
+                .foregroundStyle(palette.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(width: 116, minHeight: 36, alignment: .leading)
+                .border(palette.borderSubtle, width: 0.5)
         }
     }
 }
@@ -242,161 +410,184 @@ struct DocPreviewAndEditSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top bar
-            HStack(spacing: 10) {
-                DocKindBadgeView(kind: parsed?.docKind ?? activeDoc.docKind)
-
-                if isEditing {
-                    TextField("文件名", text: $draftName)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.bgInset, in: RoundedRectangle(cornerRadius: 8))
-                } else {
-                    Text(activeDoc.fileName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                if isEditing {
-                    Button {
-                        saveEditedDocument()
-                    } label: {
-                        Text("保存")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(palette.accent, in: Capsule())
-                    }
-                    .disabled(saving)
-
-                    Button {
-                        if let p = parsed { syncDraftFromParsed(p) }
-                        isEditing = false
-                    } label: {
-                        Text("取消")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                } else {
-                    if parsed?.editable == true && !readOnly {
-                        Button {
-                            if let p = parsed { syncDraftFromParsed(p) }
-                            isEditing = true
-                        } label: {
-                            Text("编辑")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                        }
-                    }
-
-                    Button {
-                        presentShareSheetForDoc(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
-                    } label: {
-                        Text("导出")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(palette.textSecondary)
-                    }
-
-                    Button(action: onDismiss) {
-                        Text("关闭")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(palette.bgSurface)
-
+            topHeaderBar
             Divider().overlay(palette.borderSubtle)
-
-            // Body
-            ZStack {
-                palette.bgApp.ignoresSafeArea()
-
-                if loading {
-                    ProgressView()
-                } else if let loadError {
-                    Text(loadError)
-                        .font(.system(size: 14))
-                        .foregroundStyle(palette.danger)
-                        .padding()
-                } else if let p = parsed {
-                    contentBody(for: p)
-                        .padding(14)
-                }
-            }
+            mainBodyArea
         }
         .task(id: activeDoc.assetId) {
-            loading = true
-            loadError = nil
-            let v = vault
-            let aid = activeDoc.assetId
-            let fname = activeDoc.fileName
-            let hintMime = activeDoc.mime
-            let loaded: Result<(ParsedOfficeDocument, Data?), Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    let (raw, storedMime) = try v.getAssetBytes(assetId: aid)
-                    let effMime = hintMime.isEmpty ? storedMime : hintMime
-                    let p = try OfficeCodec.parseBytes(raw, fileName: fname, mime: effMime)
-                    let pdfBytes: Data? = (p.docKind == "pdf") ? raw : nil
-                    return .success((p, pdfBytes))
-                } catch {
-                    return .failure(error)
-                }
-            }.value
-            loading = false
-            switch loaded {
-            case .success(let (p, pdfBytes)):
-                parsed = p
-                pdfRawData = pdfBytes
-                syncDraftFromParsed(p)
-                if startInEditMode && p.editable && !readOnly {
-                    isEditing = true
-                }
-            case .failure(let err):
-                loadError = err.localizedDescription
+            await loadDocumentTask()
+        }
+    }
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 10) {
+            DocKindBadgeView(kind: parsed?.docKind ?? activeDoc.docKind)
+            titleFieldOrLabel
+            headerActionButtons
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(palette.bgSurface)
+    }
+
+    @ViewBuilder
+    private var titleFieldOrLabel: some View {
+        if isEditing {
+            TextField("文件名", text: $draftName)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.bgInset, in: RoundedRectangle(cornerRadius: 8))
+        } else {
+            Text(activeDoc.fileName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var headerActionButtons: some View {
+        if isEditing {
+            Button(action: saveEditedDocument) {
+                Text("保存")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(palette.accent, in: Capsule())
             }
+            .disabled(saving)
+
+            Button {
+                if let p = parsed { syncDraftFromParsed(p) }
+                isEditing = false
+            } label: {
+                Text("取消")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(palette.textSecondary)
+            }
+        } else {
+            if parsed?.editable == true && !readOnly {
+                Button {
+                    if let p = parsed { syncDraftFromParsed(p) }
+                    isEditing = true
+                } label: {
+                    Text("编辑")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                }
+            }
+
+            Button {
+                presentShareSheetForDoc(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
+            } label: {
+                Text("导出")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(palette.textSecondary)
+            }
+
+            Button(action: onDismiss) {
+                Text("关闭")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(palette.textSecondary)
+            }
+        }
+    }
+
+    private var mainBodyArea: some View {
+        ZStack {
+            palette.bgApp.ignoresSafeArea()
+
+            if loading {
+                ProgressView()
+            } else if let loadError {
+                Text(loadError)
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.danger)
+                    .padding()
+            } else if let p = parsed {
+                contentBody(for: p)
+                    .padding(14)
+            }
+        }
+    }
+
+    private func loadDocumentTask() async {
+        loading = true
+        loadError = nil
+        let v = vault
+        let aid = activeDoc.assetId
+        let fname = activeDoc.fileName
+        let hintMime = activeDoc.mime
+        let loaded: Result<(ParsedOfficeDocument, Data?), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let (raw, storedMime) = try v.getAssetBytes(assetId: aid)
+                let effMime = hintMime.isEmpty ? storedMime : hintMime
+                let p = try OfficeCodec.parseBytes(raw, fileName: fname, mime: effMime)
+                let pdfBytes: Data? = (p.docKind == "pdf") ? raw : nil
+                return .success((p, pdfBytes))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        loading = false
+        switch loaded {
+        case .success(let (p, pdfBytes)):
+            parsed = p
+            pdfRawData = pdfBytes
+            syncDraftFromParsed(p)
+            if startInEditMode && p.editable && !readOnly {
+                isEditing = true
+            }
+        case .failure(let err):
+            loadError = err.localizedDescription
         }
     }
 
     @ViewBuilder
     private func contentBody(for p: ParsedOfficeDocument) -> some View {
         if p.externalOnly {
-            VStack(spacing: 14) {
-                Text(activeDoc.fileName)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary)
-                Button {
-                    presentShareSheetForDoc(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
-                } label: {
-                    Text("外部打开")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(palette.onAccent)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .background(palette.accent, in: Capsule())
-                }
-            }
+            externalFallbackView
         } else if p.docKind == "pdf" {
-            if let pdfRawData {
-                InlinePdfKitRepresentable(data: pdfRawData)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else {
-                Text("无法加载 PDF")
-                    .foregroundStyle(palette.textMuted)
-            }
+            pdfPreviewBody
         } else if p.docKind == "sheet" {
             sheetContent(for: p)
         } else if p.docKind == "ppt" {
             pptContent(for: p)
         } else {
             wordContent(for: p)
+        }
+    }
+
+    private var externalFallbackView: some View {
+        VStack(spacing: 14) {
+            Text(activeDoc.fileName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+            Button {
+                presentShareSheetForDoc(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
+            } label: {
+                Text("外部打开")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(palette.accent, in: Capsule())
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pdfPreviewBody: some View {
+        if let pdfRawData {
+            InlinePdfKitRepresentable(data: pdfRawData)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        } else {
+            Text("无法加载 PDF")
+                .foregroundStyle(palette.textMuted)
         }
     }
 
@@ -413,72 +604,56 @@ struct DocPreviewAndEditSheet: View {
                         .strokeBorder(palette.borderSubtle, lineWidth: 1)
                 )
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if p.blocks.isEmpty {
-                        Text("（空白文档）")
-                            .font(.system(size: 14))
-                            .foregroundStyle(palette.textMuted)
-                    } else {
-                        ForEach(Array(p.blocks.enumerated()), id: \.offset) { _, blk in
-                            switch blk.type {
-                            case "h1":
-                                Text(blk.text)
-                                    .font(.system(size: 22, weight: .bold))
-                                    .foregroundStyle(palette.textPrimary)
-                            case "h2":
-                                Text(blk.text)
-                                    .font(.system(size: 18.5, weight: .semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                            case "h3":
-                                Text(blk.text)
-                                    .font(.system(size: 16.5, weight: .semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                            case "table":
-                                if !blk.rows.isEmpty {
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        VStack(spacing: 0) {
-                                            ForEach(Array(blk.rows.enumerated()), id: \.offset) { rIdx, r in
-                                                HStack(spacing: 0) {
-                                                    ForEach(Array(r.enumerated()), id: \.offset) { _, cell in
-                                                        Text(cell)
-                                                            .font(.system(size: 13, weight: rIdx == 0 ? .semibold : .regular))
-                                                            .foregroundStyle(palette.textPrimary)
-                                                            .frame(width: 124, alignment: .leading)
-                                                            .padding(8)
-                                                            .border(palette.borderSubtle, width: 0.5)
-                                                    }
-                                                }
-                                                .background(rIdx == 0 ? palette.bgInset : palette.bgSurface)
-                                            }
-                                        }
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    }
-                                }
-                            default:
-                                if !blk.text.isEmpty {
-                                    Text(blk.text)
-                                        .font(.system(size: 15.5))
-                                        .foregroundStyle(palette.textPrimary)
-                                } else {
-                                    Spacer().frame(height: 4)
-                                }
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(18)
-                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                )
-            }
+            wordPreviewScroll(blocks: p.blocks)
         }
     }
 
-    @ViewBuilder
+    private func wordPreviewScroll(blocks: [OfficeDocBlock]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if blocks.isEmpty {
+                    Text("（空白文档）")
+                        .font(.system(size: 14))
+                        .foregroundStyle(palette.textMuted)
+                } else {
+                    ForEach(0..<blocks.count, id: \.self) { idx in
+                        WordBlockItemView(block: blocks[idx])
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+        }
+    }
+
+    private func sheetCellBinding(sheetIdx: Int, rIdx: Int, cIdx: Int, colCount: Int, fallback: String) -> Binding<String> {
+        Binding<String>(
+            get: {
+                guard draftSheets.indices.contains(sheetIdx),
+                      rIdx < draftSheets[sheetIdx].rows.count,
+                      cIdx < draftSheets[sheetIdx].rows[rIdx].count else {
+                    return fallback
+                }
+                return draftSheets[sheetIdx].rows[rIdx][cIdx]
+            },
+            set: { nextVal in
+                guard draftSheets.indices.contains(sheetIdx) else { return }
+                while draftSheets[sheetIdx].rows.count <= rIdx {
+                    draftSheets[sheetIdx].rows.append(Array(repeating: "", count: colCount))
+                }
+                while draftSheets[sheetIdx].rows[rIdx].count <= cIdx {
+                    draftSheets[sheetIdx].rows[rIdx].append("")
+                }
+                draftSheets[sheetIdx].rows[rIdx][cIdx] = nextVal
+            }
+        )
+    }
+
     private func sheetContent(for p: ParsedOfficeDocument) -> some View {
         let sheets = isEditing ? draftSheets : p.sheets
         let safeShIdx = min(max(0, curSheetIdx), max(0, sheets.count - 1))
@@ -486,246 +661,205 @@ struct DocPreviewAndEditSheet: View {
         let rows = curSheet.rows.isEmpty ? [[""]] : curSheet.rows
         let colCount = max(1, rows.map(\.count).max() ?? 1)
 
-        VStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(Array(sheets.enumerated()), id: \.offset) { idx, sh in
-                        let active = (idx == safeShIdx)
-                        Button {
-                            curSheetIdx = idx
-                        } label: {
-                            Text(sh.name)
-                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? palette.onAccent : palette.textPrimary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(active ? palette.accent : palette.bgSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
+        return VStack(spacing: 10) {
+            sheetToolbar(sheets: sheets, safeShIdx: safeShIdx, rows: rows, colCount: colCount, format: p.format)
+            sheetGrid(safeShIdx: safeShIdx, rows: rows, colCount: colCount)
+        }
+    }
+
+    private func sheetToolbar(
+        sheets: [OfficeSheetData],
+        safeShIdx: Int,
+        rows: [[String]],
+        colCount: Int,
+        format: String
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(0..<sheets.count, id: \.self) { idx in
+                    SheetTabPillButton(title: sheets[idx].name, active: idx == safeShIdx) {
+                        curSheetIdx = idx
+                    }
+                }
+
+                if isEditing {
+                    SheetActionPillButton(title: "+ 行") {
+                        guard draftSheets.indices.contains(safeShIdx) else { return }
+                        draftSheets[safeShIdx].rows.append(Array(repeating: "", count: colCount))
                     }
 
-                    if isEditing {
-                        Button("+ 行") {
-                            guard draftSheets.indices.contains(safeShIdx) else { return }
-                            draftSheets[safeShIdx].rows.append(Array(repeating: "", count: colCount))
+                    SheetActionPillButton(title: "+ 列") {
+                        guard draftSheets.indices.contains(safeShIdx) else { return }
+                        draftSheets[safeShIdx].rows = rows.map { r in
+                            r + Array(repeating: "", count: max(0, colCount - r.count)) + [""]
                         }
-                        .font(.system(size: 12.5))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.bgSurface, in: Capsule())
+                    }
 
-                        Button("+ 列") {
-                            guard draftSheets.indices.contains(safeShIdx) else { return }
-                            draftSheets[safeShIdx].rows = rows.map { r in
-                                r + Array(repeating: "", count: max(0, colCount - r.count)) + [""]
-                            }
-                        }
-                        .font(.system(size: 12.5))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.bgSurface, in: Capsule())
-
-                        if p.format == "xlsx" {
-                            Button("+ 表") {
-                                draftSheets.append(OfficeSheetData(name: "Sheet\(draftSheets.count + 1)", rows: [["", ""], ["", ""]]))
-                                curSheetIdx = draftSheets.count - 1
-                            }
-                            .font(.system(size: 12.5))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(palette.bgSurface, in: Capsule())
+                    if format == "xlsx" {
+                        SheetActionPillButton(title: "+ 表") {
+                            draftSheets.append(OfficeSheetData(name: "Sheet\(draftSheets.count + 1)", rows: [["", ""], ["", ""]]))
+                            curSheetIdx = draftSheets.count - 1
                         }
                     }
                 }
-            }
-
-            ScrollView([.vertical, .horizontal]) {
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Text("#")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.textMuted)
-                            .frame(width: 42, height: 32)
-                            .background(palette.bgInset)
-                            .border(palette.borderSubtle, width: 0.5)
-
-                        ForEach(0..<colCount, id: \.self) { c in
-                            Text(OfficeCodec.colIndexToLetters(c))
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(palette.textMuted)
-                                .frame(width: 116, height: 32)
-                                .background(palette.bgInset)
-                                .border(palette.borderSubtle, width: 0.5)
-                        }
-                    }
-
-                    ForEach(0..<rows.count, id: \.self) { rIdx in
-                        HStack(spacing: 0) {
-                            Text("\(rIdx + 1)")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(palette.textMuted)
-                                .frame(width: 42, minHeight: 36)
-                                .background(palette.bgInset)
-                                .border(palette.borderSubtle, width: 0.5)
-
-                            ForEach(0..<colCount, id: \.self) { cIdx in
-                                let val = (rIdx < rows.count && cIdx < rows[rIdx].count) ? rows[rIdx][cIdx] : ""
-                                if isEditing {
-                                    TextField("", text: Binding(
-                                        get: {
-                                            guard draftSheets.indices.contains(safeShIdx),
-                                                  rIdx < draftSheets[safeShIdx].rows.count,
-                                                  cIdx < draftSheets[safeShIdx].rows[rIdx].count else { return val }
-                                            return draftSheets[safeShIdx].rows[rIdx][cIdx]
-                                        },
-                                        set: { nextVal in
-                                            guard draftSheets.indices.contains(safeShIdx) else { return }
-                                            while draftSheets[safeShIdx].rows.count <= rIdx {
-                                                draftSheets[safeShIdx].rows.append(Array(repeating: "", count: colCount))
-                                            }
-                                            while draftSheets[safeShIdx].rows[rIdx].count <= cIdx {
-                                                draftSheets[safeShIdx].rows[rIdx].append("")
-                                            }
-                                            draftSheets[safeShIdx].rows[rIdx][cIdx] = nextVal
-                                        }
-                                    ))
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(palette.textPrimary)
-                                    .padding(.horizontal, 8)
-                                    .frame(width: 116, minHeight: 36)
-                                    .border(palette.borderSubtle, width: 0.5)
-                                } else {
-                                    Text(val)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(palette.textPrimary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 6)
-                                        .frame(width: 116, minHeight: 36, alignment: .leading)
-                                        .border(palette.borderSubtle, width: 0.5)
-                                }
-                            }
-                        }
-                    }
-                }
-                .background(palette.bgSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
     }
 
-    @ViewBuilder
+    private func sheetGrid(safeShIdx: Int, rows: [[String]], colCount: Int) -> some View {
+        ScrollView([.vertical, .horizontal]) {
+            VStack(spacing: 0) {
+                SheetHeaderRowView(colCount: colCount)
+                ForEach(0..<rows.count, id: \.self) { rIdx in
+                    sheetDataRow(safeShIdx: safeShIdx, rIdx: rIdx, row: rows[rIdx], colCount: colCount)
+                }
+            }
+            .background(palette.bgSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func sheetDataRow(safeShIdx: Int, rIdx: Int, row: [String], colCount: Int) -> some View {
+        HStack(spacing: 0) {
+            Text("\(rIdx + 1)")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textMuted)
+                .frame(width: 42, minHeight: 36)
+                .background(palette.bgInset)
+                .border(palette.borderSubtle, width: 0.5)
+
+            ForEach(0..<colCount, id: \.self) { cIdx in
+                let val = (cIdx < row.count) ? row[cIdx] : ""
+                let bnd = sheetCellBinding(sheetIdx: safeShIdx, rIdx: rIdx, cIdx: cIdx, colCount: colCount, fallback: val)
+                SheetDataCellView(isEditing: isEditing, textValue: val, editBinding: bnd)
+            }
+        }
+    }
+
+    private func slideTitleBinding(safeIdx: Int) -> Binding<String> {
+        Binding<String>(
+            get: { draftSlides.indices.contains(safeIdx) ? draftSlides[safeIdx].title : "" },
+            set: { next in
+                if draftSlides.indices.contains(safeIdx) {
+                    draftSlides[safeIdx].title = next
+                }
+            }
+        )
+    }
+
+    private func slideBodyBinding(safeIdx: Int) -> Binding<String> {
+        Binding<String>(
+            get: { draftSlides.indices.contains(safeIdx) ? draftSlides[safeIdx].body : "" },
+            set: { next in
+                if draftSlides.indices.contains(safeIdx) {
+                    draftSlides[safeIdx].body = next
+                }
+            }
+        )
+    }
+
     private func pptContent(for p: ParsedOfficeDocument) -> some View {
         let slides = isEditing ? draftSlides : p.slides
         let safeIdx = min(max(0, curSlideIdx), max(0, slides.count - 1))
         let curSlide = slides.indices.contains(safeIdx) ? slides[safeIdx] : OfficeSlideData(title: "", body: "")
 
-        VStack(spacing: 12) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(0..<slides.count, id: \.self) { i in
-                        let active = (i == safeIdx)
-                        Button {
-                            curSlideIdx = i
-                        } label: {
-                            Text("第 \(i + 1) 页")
-                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? palette.onAccent : palette.textPrimary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(active ? palette.accent : palette.bgSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
+        return VStack(spacing: 12) {
+            pptToolbar(slidesCount: slides.count, safeIdx: safeIdx)
+            if isEditing {
+                pptEditorFields(safeIdx: safeIdx)
+            } else {
+                pptPreviewCard(curSlide: curSlide, safeIdx: safeIdx, totalCount: slides.count)
+            }
+        }
+    }
+
+    private func pptToolbar(slidesCount: Int, safeIdx: Int) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(0..<slidesCount, id: \.self) { i in
+                    SheetTabPillButton(title: "第 \(i + 1) 页", active: i == safeIdx) {
+                        curSlideIdx = i
+                    }
+                }
+
+                if isEditing {
+                    SheetActionPillButton(title: "+ 页") {
+                        let insertIdx = min(draftSlides.count, safeIdx + 1)
+                        draftSlides.insert(OfficeSlideData(title: "", body: ""), at: insertIdx)
+                        curSlideIdx = insertIdx
                     }
 
-                    if isEditing {
-                        Button("+ 页") {
-                            let insertIdx = min(draftSlides.count, safeIdx + 1)
-                            draftSlides.insert(OfficeSlideData(title: "", body: ""), at: insertIdx)
-                            curSlideIdx = insertIdx
-                        }
-                        .font(.system(size: 12.5))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.bgSurface, in: Capsule())
-
-                        if draftSlides.count > 1 {
-                            Button("删页") {
-                                guard draftSlides.indices.contains(safeIdx) else { return }
-                                draftSlides.remove(at: safeIdx)
-                                curSlideIdx = max(0, safeIdx - 1)
-                            }
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.danger)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(palette.bgSurface, in: Capsule())
+                    if draftSlides.count > 1 {
+                        SheetActionPillButton(title: "删页", isDanger: true) {
+                            guard draftSlides.indices.contains(safeIdx) else { return }
+                            draftSlides.remove(at: safeIdx)
+                            curSlideIdx = max(0, safeIdx - 1)
                         }
                     }
                 }
             }
+        }
+    }
 
-            if isEditing {
-                TextField("页标题", text: Binding(
-                    get: { draftSlides.indices.contains(safeIdx) ? draftSlides[safeIdx].title : "" },
-                    set: { if draftSlides.indices.contains(safeIdx) { draftSlides[safeIdx].title = $0 } }
-                ))
+    private func pptEditorFields(safeIdx: Int) -> some View {
+        VStack(spacing: 12) {
+            TextField("页标题", text: slideTitleBinding(safeIdx: safeIdx))
                 .font(.system(size: 16, weight: .semibold))
                 .padding(12)
                 .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
-                TextEditor(text: Binding(
-                    get: { draftSlides.indices.contains(safeIdx) ? draftSlides[safeIdx].body : "" },
-                    set: { if draftSlides.indices.contains(safeIdx) { draftSlides[safeIdx].body = $0 } }
-                ))
+            TextEditor(text: slideBodyBinding(safeIdx: safeIdx))
                 .font(.system(size: 15))
                 .padding(10)
                 .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.borderSubtle, lineWidth: 1))
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(curSlide.title.isEmpty ? "第 \(safeIdx + 1) 页" : curSlide.title)
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(palette.textPrimary)
-                        if !curSlide.body.isEmpty {
-                            Text(curSlide.body)
-                                .font(.system(size: 16))
-                                .foregroundStyle(palette.textSecondary)
-                        }
+        }
+    }
+
+    private func pptPreviewCard(curSlide: OfficeSlideData, safeIdx: Int, totalCount: Int) -> some View {
+        VStack(spacing: 12) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(curSlide.title.isEmpty ? "第 \(safeIdx + 1) 页" : curSlide.title)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(palette.textPrimary)
+                    if !curSlide.body.isEmpty {
+                        Text(curSlide.body)
+                            .font(.system(size: 16))
+                            .foregroundStyle(palette.textSecondary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
-                    .padding(24)
-                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
                 }
-
-                HStack(spacing: 16) {
-                    Button("上一页") {
-                        if curSlideIdx > 0 { curSlideIdx -= 1 }
-                    }
-                    .disabled(curSlideIdx <= 0)
-
-                    Text("\(safeIdx + 1) / \(slides.count)")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.textMuted)
-
-                    Button("下一页") {
-                        if curSlideIdx < slides.count - 1 { curSlideIdx += 1 }
-                    }
-                    .disabled(curSlideIdx >= slides.count - 1)
-                }
-                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
+                .padding(24)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
             }
+
+            HStack(spacing: 16) {
+                Button("上一页") {
+                    if curSlideIdx > 0 { curSlideIdx -= 1 }
+                }
+                .disabled(curSlideIdx <= 0)
+
+                Text("\(safeIdx + 1) / \(totalCount)")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.textMuted)
+
+                Button("下一页") {
+                    if curSlideIdx < totalCount - 1 { curSlideIdx += 1 }
+                }
+                .disabled(curSlideIdx >= totalCount - 1)
+            }
+            .padding(.bottom, 6)
         }
     }
 
     private func saveEditedDocument() {
         guard let p = parsed else { return }
         saving = true
-        let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? activeDoc.fileName : draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = trimmed.isEmpty ? activeDoc.fileName : trimmed
         let docKind = p.docKind
         let origMime = activeDoc.mime
         let textSnap = draftText
