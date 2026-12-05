@@ -1272,13 +1272,13 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.3.0` / `30300`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.3.1` / `30301`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.3.0")
+        XCTAssertEqual(verStr, "3.3.1")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.3.0""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30300""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.3.1""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30301""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -1693,5 +1693,12 @@ final class RunNoteCoreTests: XCTestCase {
         let savedGif = try restoredVault.saveAsset(rawBytes: sampleGif, mime: "image/jpeg", transcodeIfNeeded: true)
         XCTAssertEqual(savedGif.mime, "image/gif")
         XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedGif.assetId).data, sampleGif)
+
+        // v3.3.1 Linear image resize math (global coordinates + frozen container reference)
+        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -36.0, frozenFullWidth: 360.0), 90)
+        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -108.0, frozenFullWidth: 360.0), 70)
+        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -320.0, frozenFullWidth: 360.0), 20)
+        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 45, totalDeltaGlobalWidth: -36.0, frozenFullWidth: 360.0, wrapMode: "right"), 55)
+        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 45, totalDeltaGlobalWidth: 36.0, frozenFullWidth: 360.0, wrapMode: "right"), 35)
     }
 }
