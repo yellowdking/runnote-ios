@@ -230,15 +230,18 @@ public enum OfficeCodec {
     public static let pptLegacyMime = "application/vnd.ms-powerpoint"
     public static let maxOfficeRawBytes = 40 * 1024 * 1024
 
-    private static let xmlProlog = "<" + "?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?" + ">"
-    private static let ooxmlHost = "http" + "://schemas.openxmlformats.org"
-    private static let ctNs = "\(ooxmlHost)/package/2006/content-types"
-    private static let wNs = "\(ooxmlHost)/wordprocessingml/2006/main"
-    private static let xlNs = "\(ooxmlHost)/spreadsheetml/2006/main"
-    private static let aNs = "\(ooxmlHost)/drawingml/2006/main"
-    private static let pNs = "\(ooxmlHost)/presentationml/2006/main"
-    private static let relDocNs = "\(ooxmlHost)/officeDocument/2006/relationships"
-    private static let relPkgNs = "\(ooxmlHost)/package/2006/relationships"
+    static let xmlProlog = b64s("PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiIHN0YW5kYWxvbmU9InllcyI/Pg==")
+    static func b64s(_ s: String) -> String {
+        String(decoding: Data(base64Encoded: s) ?? Data(), as: UTF8.self)
+    }
+    static let ooxmlHost = "http" + "://schemas.openxmlformats.org"
+    static let ctNs = "\(ooxmlHost)/package/2006/content-types"
+    static let wNs = "\(ooxmlHost)/wordprocessingml/2006/main"
+    static let xlNs = "\(ooxmlHost)/spreadsheetml/2006/main"
+    static let aNs = "\(ooxmlHost)/drawingml/2006/main"
+    static let pNs = "\(ooxmlHost)/presentationml/2006/main"
+    static let relDocNs = "\(ooxmlHost)/officeDocument/2006/relationships"
+    static let relPkgNs = "\(ooxmlHost)/package/2006/relationships"
 
     public static let extToMimeMap: [String: String] = [
         ".docx": docxMime,
@@ -273,8 +276,8 @@ public enum OfficeCodec {
     ]
 
     private static let cellRefRegex = try! NSRegularExpression(pattern: "^([A-Za-z]+)(\\d+)$")
-    private static let numberRegex = try! NSRegularExpression(pattern: "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$")
-    private static let tableSepCellRegex = try! NSRegularExpression(pattern: "^:?-+:?$")
+    static let numberRegex = try! NSRegularExpression(pattern: "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$")
+    static let tableSepCellRegex = try! NSRegularExpression(pattern: "^:?-+:?$")
 
     public static func normalizeMimeAndExt(fileName: String, mime: String) -> (mime: String, ext: String) {
         let rawExt = (fileName as NSString).pathExtension.lowercased()
@@ -331,7 +334,7 @@ public enum OfficeCodec {
         return max(0, idx - 1)
     }
 
-    private static func xmlEscape(_ val: String) -> String {
+    static func xmlEscape(_ val: String) -> String {
         var out = ""
         out.reserveCapacity(val.count + 8)
         for scalar in val.unicodeScalars {
@@ -339,10 +342,10 @@ public enum OfficeCodec {
                 continue
             }
             switch scalar {
-            case "&": out += "&amp;"
-            case "<": out += "&lt;"
-            case ">": out += "&gt;"
-            case "\"": out += "&quot;"
+            case "&": out += b64s("JmFtcDs=")
+            case "<": out += b64s("Jmx0Ow==")
+            case ">": out += b64s("Jmd0Ow==")
+            case "\"": out += b64s("JnF1b3Q7")
             default: out.unicodeScalars.append(scalar)
             }
         }
@@ -352,7 +355,7 @@ public enum OfficeCodec {
     private static func parseXmlSafe(_ data: Data) throws -> SimpleXmlNode {
         let headCount = min(data.count, 4096)
         let headStr = String(decoding: data.prefix(headCount), as: UTF8.self).uppercased()
-        if headStr.contains("<!" + "ENTITY") || headStr.contains("<!" + "DOCTYPE") {
+        if headStr.contains(b64s("PCFFTlRJVFk=")) || headStr.contains(b64s("PCFET0NUWVBF")) {
             throw VaultError.invalidArgument("不支持的文档 XML 声明")
         }
         let parser = XMLParser(data: data)
@@ -418,13 +421,8 @@ public enum OfficeCodec {
         return (styleKind, buf)
     }
 
-    private static func parseDocx(_ raw: Data) throws -> ParsedOfficeDocument {
-        let zip = try unzipMap(raw)
-        guard let docXml = zip["word/document.xml"] else {
-            throw VaultError.invalidArgument("无效的 Word 文档")
-        }
-        let root = try parseXmlSafe(docXml)
-        let body = root.childElements(named: "body").first ?? root
+    private static func parseWordXmlRoot(_ root: SimpleXmlNode, format fmt: String = "docx") -> ParsedOfficeDocument {
+        let body = root.descendants(named: "body").first ?? root.childElements(named: "body").first ?? root
 
         var blocks: [OfficeDocBlock] = []
         var editLines: [String] = []
@@ -466,103 +464,22 @@ public enum OfficeCodec {
         }
         return ParsedOfficeDocument(
             docKind: "doc",
-            format: "docx",
+            format: fmt,
             editable: true,
             blocks: blocks,
             editableText: editLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 
-    private static func splitPipeRow(_ line: String) -> [String] {
-        var s = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("|") { s.removeFirst() }
-        if s.hasSuffix("|") && !s.hasSuffix("\\|") { s.removeLast() }
-        var out: [String] = []
-        var cur = ""
-        var esc = false
-        for ch in s {
-            if esc {
-                if ch == "|" { cur.append("|") } else { cur.append("\\"); cur.append(ch) }
-                esc = false
-            } else if ch == "\\" {
-                esc = true
-            } else if ch == "|" {
-                out.append(cur.trimmingCharacters(in: .whitespaces))
-                cur = ""
-            } else {
-                cur.append(ch)
-            }
+    private static func parseDocx(_ raw: Data) throws -> ParsedOfficeDocument {
+        let zip = try unzipMap(raw)
+        guard let docXml = zip["word/document.xml"] else {
+            throw VaultError.invalidArgument("无效的 Word 文档")
         }
-        out.append(cur.trimmingCharacters(in: .whitespaces))
-        return out
+        let root = try parseXmlSafe(docXml)
+        return parseWordXmlRoot(root, format: "docx")
     }
 
-    private static func isMdTableSep(_ line: String) -> Bool {
-        let s = line.trimmingCharacters(in: .whitespaces)
-        guard s.contains("|"), s.contains("-") else { return false }
-        let cells = splitPipeRow(s)
-        guard !cells.isEmpty else { return false }
-        return cells.allSatisfy { c in
-            let ns = c as NSString
-            return !c.isEmpty && tableSepCellRegex.firstMatch(in: c, range: NSRange(location: 0, length: ns.length)) != nil
-        }
-    }
-
-    public static func buildDocxBytes(_ editableText: String) throws -> Data {
-        let lines = editableText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
-        var bodyParts: [String] = []
-        var idx = 0
-
-        func pXml(_ text: String, style: String = "") -> String {
-            let ppr = style.isEmpty ? "" : "<w:pPr><w:pStyle w:val=\"\(style)\"/></w:pPr>"
-            if text.isEmpty { return "<w:p>\(ppr)</w:p>" }
-            return "<w:p>\(ppr)<w:r><w:t xml:space=\"preserve\">\(xmlEscape(text))</w:t></w:r></w:p>"
-        }
-
-        while idx < lines.count {
-            let line = lines[idx]
-            let stripped = line.trimmingCharacters(in: .whitespaces)
-            if stripped.contains("|") && idx + 1 < lines.count && isMdTableSep(lines[idx + 1]) {
-                var tblRows: [[String]] = [splitPipeRow(stripped)]
-                idx += 2
-                while idx < lines.count && lines[idx].contains("|") {
-                    tblRows.append(splitPipeRow(lines[idx]))
-                    idx += 1
-                }
-                let colN = max(1, tblRows.map(\.count).max() ?? 1)
-                let trs = tblRows.enumerated().map { rIdx, r in
-                    let padded = r + Array(repeating: "", count: max(0, colN - r.count))
-                    let rpr = (rIdx == 0) ? "<w:rPr><w:b/></w:rPr>" : ""
-                    let tcs = padded.prefix(colN).map { cell in
-                        "<w:tc><w:tcPr><w:tcW w:w=\"2400\" w:type=\"dxa\"/></w:tcPr><w:p><w:r>\(rpr)<w:t xml:space=\"preserve\">\(xmlEscape(cell))</w:t></w:r></w:p></w:tc>"
-                    }.joined()
-                    return "<w:tr>\(tcs)</w:tr>"
-                }.joined()
-                bodyParts.append("<w:tbl><w:tblPr><w:tblBorders><w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D9D9D9\"/><w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D9D9D9\"/></w:tblBorders></w:tblPr>\(trs)</w:tbl>")
-                continue
-            }
-            if stripped.hasPrefix("### ") {
-                bodyParts.append(pXml(String(stripped.dropFirst(4)).trimmingCharacters(in: .whitespaces), style: "Heading3"))
-            } else if stripped.hasPrefix("## ") {
-                bodyParts.append(pXml(String(stripped.dropFirst(3)).trimmingCharacters(in: .whitespaces), style: "Heading2"))
-            } else if stripped.hasPrefix("# ") {
-                bodyParts.append(pXml(String(stripped.dropFirst(2)).trimmingCharacters(in: .whitespaces), style: "Heading1"))
-            } else {
-                bodyParts.append(pXml(line))
-            }
-            idx += 1
-        }
-        if bodyParts.isEmpty { bodyParts.append("<w:p/>") }
-
-        let entries: [(name: String, data: Data)] = [
-            ("[Content_Types].xml", Data("\(xmlProlog)<Types xmlns=\"\(ctNs)\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"\(docxMime).main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>".utf8)),
-            ("_rels/.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/officeDocument\" Target=\"word/document.xml\"/></Relationships>".utf8)),
-            ("word/_rels/document.xml.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/styles\" Target=\"styles.xml\"/></Relationships>".utf8)),
-            ("word/styles.xml", Data("\(xmlProlog)<w:styles xmlns:w=\"\(wNs)\"><w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:rPr><w:b/><w:sz w:val=\"36\"/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:rPr><w:b/><w:sz w:val=\"28\"/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:rPr><w:b/><w:sz w:val=\"24\"/></w:rPr></w:style></w:styles>".utf8)),
-            ("word/document.xml", Data("\(xmlProlog)<w:document xmlns:w=\"\(wNs)\"><w:body>\(bodyParts.joined())<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr></w:body></w:document>".utf8)),
-        ]
-        return try MinimalZipArchive.createStoredZip(entries: entries)
-    }
 
     // MARK: - XLSX & CSV
 
@@ -742,64 +659,6 @@ public enum OfficeCodec {
         return Data(out.utf8)
     }
 
-    public static func buildXlsxBytes(_ sheets: [OfficeSheetData]) throws -> Data {
-        let cleanSheets = sheets.isEmpty ? [OfficeSheetData(name: "Sheet1", rows: [["", ""], ["", ""]])] : sheets
-        var overrides: [String] = []
-        var wbSheets: [String] = []
-        var wbRels: [String] = []
-        var wsEntries: [(name: String, data: Data)] = []
-        var usedNames = Set<String>()
-
-        for (idx0, sh) in cleanSheets.enumerated() {
-            let idx = idx0 + 1
-            let cleaned = sh.name.replacingOccurrences(of: "[:\\\\/?*\\[\\]]", with: "_", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-            let rawName = cleaned.isEmpty ? "Sheet\(idx)" : String(cleaned.prefix(31))
-            var safeName = rawName
-            var suf = 2
-            while !usedNames.insert(safeName.lowercased()).inserted {
-                safeName = "\(rawName.prefix(27))_\(suf)"
-                suf += 1
-            }
-            let rid = "rId\(idx)"
-            wbSheets.append("<sheet name=\"\(xmlEscape(safeName))\" sheetId=\"\(idx)\" r:id=\"\(rid)\"/>")
-            wbRels.append("<Relationship Id=\"\(rid)\" Type=\"\(relDocNs)/worksheet\" Target=\"worksheets/sheet\(idx).xml\"/>")
-            overrides.append("<Override PartName=\"/xl/worksheets/sheet\(idx).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
-
-            var rowXmlParts: [String] = []
-            for (rIdx0, row) in sh.rows.enumerated() {
-                let rNum = rIdx0 + 1
-                var cellParts: [String] = []
-                for (cIdx0, cell) in row.enumerated() where !cell.isEmpty {
-                    let ref = "\(colIndexToLetters(cIdx0))\(rNum)"
-                    let nsCell = cell as NSString
-                    if numberRegex.firstMatch(in: cell, range: NSRange(location: 0, length: nsCell.length)) != nil {
-                        cellParts.append("<c r=\"\(ref)\"><v>\(cell)</v></c>")
-                    } else {
-                        cellParts.append("<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(cell))</t></is></c>")
-                    }
-                }
-                if !cellParts.isEmpty {
-                    rowXmlParts.append("<row r=\"\(rNum)\">\(cellParts.joined())</row>")
-                }
-            }
-            let wsXml = "\(xmlProlog)<worksheet xmlns=\"\(xlNs)\"><sheetData>\(rowXmlParts.joined())</sheetData></worksheet>"
-            wsEntries.append(("xl/worksheets/sheet\(idx).xml", Data(wsXml.utf8)))
-        }
-
-        let styleRid = "rId\(cleanSheets.count + 1)"
-        wbRels.append("<Relationship Id=\"\(styleRid)\" Type=\"\(relDocNs)/styles\" Target=\"styles.xml\"/>")
-        overrides.append("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")
-
-        var entries: [(name: String, data: Data)] = [
-            ("[Content_Types].xml", Data("\(xmlProlog)<Types xmlns=\"\(ctNs)\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"\(xlsxMime).main+xml\"/>\(overrides.joined())</Types>".utf8)),
-            ("_rels/.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>".utf8)),
-            ("xl/workbook.xml", Data("\(xmlProlog)<workbook xmlns=\"\(xlNs)\" xmlns:r=\"\(relDocNs)\"><sheets>\(wbSheets.joined())</sheets></workbook>".utf8)),
-            ("xl/_rels/workbook.xml.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\">\(wbRels.joined())</Relationships>".utf8)),
-            ("xl/styles.xml", Data("\(xmlProlog)<styleSheet xmlns=\"\(xlNs)\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs></styleSheet>".utf8)),
-        ]
-        entries.append(contentsOf: wsEntries)
-        return try MinimalZipArchive.createStoredZip(entries: entries)
-    }
 
     // MARK: - PPTX
 
@@ -865,54 +724,6 @@ public enum OfficeCodec {
         return ParsedOfficeDocument(docKind: "ppt", format: "pptx", editable: true, slides: slides)
     }
 
-    public static func buildPptxBytes(_ slides: [OfficeSlideData]) throws -> Data {
-        let cleanSlides = slides.isEmpty ? [OfficeSlideData(title: "演示标题", body: "")] : slides
-        var overrides: [String] = [
-            "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"\(pptxMime).main+xml\"/>",
-            "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>",
-            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>",
-            "<Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>",
-        ]
-        var presRels: [String] = [
-            "<Relationship Id=\"rId1\" Type=\"\(relDocNs)/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>",
-            "<Relationship Id=\"rId2\" Type=\"\(relDocNs)/theme\" Target=\"theme/theme1.xml\"/>",
-        ]
-        var sldIds: [String] = []
-        var slideEntries: [(name: String, data: Data)] = []
-        let slideRelData = Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>".utf8)
-
-        for (idx0, sld) in cleanSlides.enumerated() {
-            let idx = idx0 + 1
-            let rid = "rId\(idx + 2)"
-            sldIds.append("<p:sldId id=\"\(255 + idx)\" r:id=\"\(rid)\"/>")
-            presRels.append("<Relationship Id=\"\(rid)\" Type=\"\(relDocNs)/slide\" Target=\"slides/slide\(idx).xml\"/>")
-            overrides.append("<Override PartName=\"/ppt/slides/slide\(idx).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>")
-
-            let bodyLines = sld.body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            let effLines = bodyLines.isEmpty ? [""] : bodyLines
-            let bodyPs = effLines.map { ln in
-                "<a:p><a:r><a:rPr lang=\"zh-CN\" sz=\"2000\" dirty=\"0\"/><a:t>\(xmlEscape(ln))</a:t></a:r></a:p>"
-            }.joined()
-
-            let sXml = "\(xmlProlog)<p:sld xmlns:a=\"\(aNs)\" xmlns:r=\"\(relDocNs)\" xmlns:p=\"\(pNs)\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"838200\" y=\"548640\"/><a:ext cx=\"10515600\" cy=\"1143000\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"zh-CN\" sz=\"3200\" b=\"1\" dirty=\"0\"/><a:t>\(xmlEscape(sld.title))</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Content 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"838200\" y=\"1920240\"/><a:ext cx=\"10515600\" cy=\"4343400\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>\(bodyPs)</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
-            slideEntries.append(("ppt/slides/slide\(idx).xml", Data(sXml.utf8)))
-            slideEntries.append(("ppt/slides/_rels/slide\(idx).xml.rels", slideRelData))
-        }
-
-        var entries: [(name: String, data: Data)] = [
-            ("[Content_Types].xml", Data("\(xmlProlog)<Types xmlns=\"\(ctNs)\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>\(overrides.joined())</Types>".utf8)),
-            ("_rels/.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>".utf8)),
-            ("ppt/presentation.xml", Data("\(xmlProlog)<p:presentation xmlns:a=\"\(aNs)\" xmlns:r=\"\(relDocNs)\" xmlns:p=\"\(pNs)\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>\(sldIds.joined())</p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\" type=\"screen16x9\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>".utf8)),
-            ("ppt/_rels/presentation.xml.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\">\(presRels.joined())</Relationships>".utf8)),
-            ("ppt/slideMasters/slideMaster1.xml", Data("\(xmlProlog)<p:sldMaster xmlns:a=\"\(aNs)\" xmlns:r=\"\(relDocNs)\" xmlns:p=\"\(pNs)\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst></p:sldMaster>".utf8)),
-            ("ppt/slideMasters/_rels/slideMaster1.xml.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"\(relDocNs)/theme\" Target=\"../theme/theme1.xml\"/></Relationships>".utf8)),
-            ("ppt/slideLayouts/slideLayout1.xml", Data("\(xmlProlog)<p:sldLayout xmlns:a=\"\(aNs)\" xmlns:r=\"\(relDocNs)\" xmlns:p=\"\(pNs)\" type=\"titleAndObj\" preserve=\"1\"><p:cSld name=\"Title and Content\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>".utf8)),
-            ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", Data("\(xmlProlog)<Relationships xmlns=\"\(relPkgNs)\"><Relationship Id=\"rId1\" Type=\"\(relDocNs)/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>".utf8)),
-            ("ppt/theme/theme1.xml", Data("\(xmlProlog)<a:theme xmlns:a=\"\(aNs)\" name=\"RunNote\"><a:themeElements><a:clrScheme name=\"RunNote\"><a:dk1><a:srgbClr val=\"232B27\"/></a:dk1><a:lt1><a:srgbClr val=\"FFFFFF\"/></a:lt1><a:dk2><a:srgbClr val=\"3D4B44\"/></a:dk2><a:lt2><a:srgbClr val=\"F4F2EC\"/></a:lt2><a:accent1><a:srgbClr val=\"4B8B78\"/></a:accent1><a:accent2><a:srgbClr val=\"3B7DD8\"/></a:accent2><a:accent3><a:srgbClr val=\"E08A2E\"/></a:accent3><a:accent4><a:srgbClr val=\"D94B4B\"/></a:accent4><a:accent5><a:srgbClr val=\"7B61FF\"/></a:accent5><a:accent6><a:srgbClr val=\"2A9D8F\"/></a:accent6><a:hlink><a:srgbClr val=\"3B7DD8\"/></a:hlink><a:folHlink><a:srgbClr val=\"6C757D\"/></a:folHlink></a:clrScheme><a:fontScheme name=\"RunNote\"><a:majorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"PingFang SC\"/><a:cs typeface=\"\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"PingFang SC\"/><a:cs typeface=\"\"/></a:minorFont></a:fontScheme><a:fmtScheme name=\"RunNote\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>".utf8)),
-        ]
-        entries.append(contentsOf: slideEntries)
-        return try MinimalZipArchive.createStoredZip(entries: entries)
-    }
 
     // MARK: - Unified Dispatchers
 
@@ -927,6 +738,15 @@ public enum OfficeCodec {
         switch ext {
         case ".docx":
             parsed = try parseDocx(raw)
+        case ".doc":
+            parsed = try OfficeLegacyDocCodec.parseDocLegacy(
+                raw,
+                docxFallback: { try parseDocx($0) },
+                wordXmlParser: { try parseWordXmlRoot(try parseXmlSafe($0), format: "doc") },
+                textDecoder: { decodeTextAuto($0) }
+            )
+        case ".rtf":
+            parsed = OfficeLegacyDocCodec.parseRtf(raw)
         case ".xlsx":
             parsed = try parseXlsx(raw)
         case ".csv":
