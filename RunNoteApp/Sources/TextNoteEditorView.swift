@@ -13,12 +13,12 @@ public struct TextNoteEditorView: View {
 
     private enum EditableSegmentItem: Identifiable, Equatable {
         case text(id: UUID, content: String)
-        case image(id: UUID, assetId: String, alt: String)
+        case image(id: UUID, assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
 
         var id: UUID {
             switch self {
             case .text(let id, _): return id
-            case .image(let id, _, _): return id
+            case .image(let id, _, _, _, _): return id
             }
         }
     }
@@ -31,8 +31,8 @@ public struct TextNoteEditorView: View {
             switch block {
             case .text(let t):
                 return .text(id: UUID(), content: t)
-            case .image(let aid, let alt):
-                return .image(id: UUID(), assetId: aid, alt: alt)
+            case .image(let aid, let alt, let w, let wr):
+                return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
             }
         }
     }
@@ -42,8 +42,8 @@ public struct TextNoteEditorView: View {
             switch seg {
             case .text(_, let t):
                 return .text(t)
-            case .image(_, let aid, let alt):
-                return .image(assetId: aid, alt: alt)
+            case .image(_, let aid, let alt, let w, let wr):
+                return .image(assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
             }
         }
     }
@@ -76,6 +76,8 @@ public struct TextNoteEditorView: View {
     @State private var perspectiveCropReq: PerspectiveCropRequest?
     @State private var scopedPdfDoc: ScopedPdfDocument?
     @State private var previewAssetId: String?
+    @State private var showTableSheet: Bool = false
+    @State private var showPresenter: Bool = false
     @State private var debounceTask: Task<Void, Never>?
 
     public init(note: Note, showBackButton: Bool = true, onToggleSidebar: (() -> Void)? = nil) {
@@ -140,9 +142,9 @@ public struct TextNoteEditorView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(editSegments.enumerated()), id: \.element.id) { segIdx, seg in
-                            switch seg {
-                            case .text(let segId, _):
+                        ForEach(buildEditDisplayRows(), id: \.id) { row in
+                            switch row {
+                            case .singleText(let segIdx, let segId):
                                 let isLast = (segIdx == editSegments.count - 1)
                                 let minH: CGFloat = !hasAnyImage ? 300 : (isLast ? 180 : 28)
                                 let placeholderText: String = (isLast && allTextEmpty)
@@ -167,16 +169,106 @@ public struct TextNoteEditorView: View {
                                         }
                                     }
                                 )
-                            case .image(let segId, let aid, _):
+                            case .singleImage(let segIdx, let segId, let aid, let wPct, let wrapMode):
                                 InlineEditableImageCard(
                                     assetId: aid,
                                     vault: viewModel.vault,
                                     ocrBusy: ocrBusy,
+                                    widthPercent: wPct,
+                                    wrapMode: wrapMode,
+                                    canMoveUp: canMoveImage(at: segIdx, direction: -1),
+                                    canMoveDown: canMoveImage(at: segIdx, direction: 1),
                                     onTapPreview: { previewAssetId = aid },
                                     onTapOcr: { runOcr(assetIds: [aid]) },
                                     onTapRectify: { openRectifierForAsset(aid) },
-                                    onTapDelete: { removeImageSegment(segmentId: segId) }
+                                    onTapDelete: { removeImageSegment(segmentId: segId) },
+                                    onResizeChange: { w in updateImageSegmentLayout(segmentId: segId, nextWidth: w) },
+                                    onWrapChange: { wr in updateImageSegmentLayout(segmentId: segId, nextWrap: wr) },
+                                    onMoveUp: { moveImageSegment(segmentId: segId, direction: -1) },
+                                    onMoveDown: { moveImageSegment(segmentId: segId, direction: 1) }
                                 )
+                            case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
+                                let frac = CGFloat(min(62, max(28, wPct))) / 100.0
+                                let fullW = max(240, UIScreen.main.bounds.width - 36)
+                                HStack(alignment: .top, spacing: 12) {
+                                    if wrapMode == "left" {
+                                        InlineEditableImageCard(
+                                            assetId: aid,
+                                            vault: viewModel.vault,
+                                            ocrBusy: ocrBusy,
+                                            widthPercent: wPct,
+                                            wrapMode: wrapMode,
+                                            fillContainerWidth: true,
+                                            canMoveUp: canMoveImage(at: imgIdx, direction: -1),
+                                            canMoveDown: canMoveImage(at: imgIdx, direction: 1),
+                                            onTapPreview: { previewAssetId = aid },
+                                            onTapOcr: { runOcr(assetIds: [aid]) },
+                                            onTapRectify: { openRectifierForAsset(aid) },
+                                            onTapDelete: { removeImageSegment(segmentId: imgId) },
+                                            onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
+                                            onWrapChange: { wr in updateImageSegmentLayout(segmentId: imgId, nextWrap: wr) },
+                                            onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1) },
+                                            onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1) }
+                                        )
+                                        .frame(width: fullW * frac)
+
+                                        InlineSegmentTextView(
+                                            text: segmentTextBinding(for: txtId),
+                                            placeholder: "输入环绕文字…",
+                                            minHeight: 120,
+                                            isDark: palette.isDark,
+                                            onFocus: { focusedSegmentId = txtId },
+                                            onSelectionChange: { offset in
+                                                focusedSegmentId = txtId
+                                                focusedCursorOffset = offset
+                                            },
+                                            onPasteImage: { image in
+                                                focusedSegmentId = txtId
+                                                if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                                                    insertImageData(jpeg, mime: "image/jpeg")
+                                                }
+                                            }
+                                        )
+                                    } else {
+                                        InlineSegmentTextView(
+                                            text: segmentTextBinding(for: txtId),
+                                            placeholder: "输入环绕文字…",
+                                            minHeight: 120,
+                                            isDark: palette.isDark,
+                                            onFocus: { focusedSegmentId = txtId },
+                                            onSelectionChange: { offset in
+                                                focusedSegmentId = txtId
+                                                focusedCursorOffset = offset
+                                            },
+                                            onPasteImage: { image in
+                                                focusedSegmentId = txtId
+                                                if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                                                    insertImageData(jpeg, mime: "image/jpeg")
+                                                }
+                                            }
+                                        )
+
+                                        InlineEditableImageCard(
+                                            assetId: aid,
+                                            vault: viewModel.vault,
+                                            ocrBusy: ocrBusy,
+                                            widthPercent: wPct,
+                                            wrapMode: wrapMode,
+                                            fillContainerWidth: true,
+                                            canMoveUp: canMoveImage(at: imgIdx, direction: -1),
+                                            canMoveDown: canMoveImage(at: imgIdx, direction: 1),
+                                            onTapPreview: { previewAssetId = aid },
+                                            onTapOcr: { runOcr(assetIds: [aid]) },
+                                            onTapRectify: { openRectifierForAsset(aid) },
+                                            onTapDelete: { removeImageSegment(segmentId: imgId) },
+                                            onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
+                                            onWrapChange: { wr in updateImageSegmentLayout(segmentId: imgId, nextWrap: wr) },
+                                            onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1) },
+                                            onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1) }
+                                        )
+                                        .frame(width: fullW * frac)
+                                    }
+                                }
                             }
                         }
 
@@ -319,6 +411,18 @@ public struct TextNoteEditorView: View {
                 flushSaveImmediately()
             }
             .environment(\.runPalette, palette)
+        }
+        .sheet(isPresented: $showTableSheet) {
+            InteractiveTableEditorSheet { tableMd in
+                appendOcrTextIntoFocusedSegment(tableMd)
+                flushSaveImmediately()
+            }
+            .environment(\.runPalette, palette)
+        }
+        .fullScreenCover(isPresented: $showPresenter) {
+            NotePresenterSheet(note: buildNoteSnapshot())
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
         }
         .fullScreenCover(isPresented: $showCameraSheet) {
             let rectifyAfterCapture = cameraForRectify
@@ -470,6 +574,16 @@ public struct TextNoteEditorView: View {
 
             Button {
                 flushSaveImmediately()
+                showPresenter = true
+            } label: {
+                Image(systemName: "play.rectangle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(width: 32, height: 32)
+            }
+
+            Button {
+                flushSaveImmediately()
                 currentNote.pinned.toggle()
                 if viewModel.saveNote(buildNoteSnapshot(), skipAutoHistory: true) != nil {
                     currentNote = (try? viewModel.vault.getNote(noteId: currentNote.id)) ?? currentNote
@@ -579,6 +693,17 @@ public struct TextNoteEditorView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "photo")
                     Text("相册")
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+            }
+
+            Button {
+                showTableSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "tablecells")
+                    Text("表格")
                 }
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(palette.textPrimary)
@@ -814,11 +939,11 @@ public struct TextNoteEditorView: View {
                         let expandedItems: [EditableSegmentItem] = expandedBlocks.map { b in
                             switch b {
                             case .text(let s): return .text(id: UUID(), content: s)
-                            case .image(let aid, let alt):
+                            case .image(let aid, let alt, let w, let wr):
                                 if !embeds.contains(where: { $0.assetId.caseInsensitiveCompare(aid) == .orderedSame }) {
                                     embeds.append(TextEmbedItem(assetId: aid, mime: "image/jpeg", name: "image"))
                                 }
-                                return .image(id: UUID(), assetId: aid, alt: alt)
+                                return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
                             }
                         }
                         editSegments.replaceSubrange(idx...idx, with: expandedItems)
@@ -905,9 +1030,119 @@ public struct TextNoteEditorView: View {
         isDirty = true
     }
 
+    private enum EditDisplayRow {
+        case singleText(segIdx: Int, segId: UUID)
+        case singleImage(segIdx: Int, segId: UUID, assetId: String, widthPercent: Int, wrapMode: String)
+        case wrappedPair(imgIdx: Int, imgId: UUID, assetId: String, widthPercent: Int, wrapMode: String, txtId: UUID)
+
+        var id: UUID {
+            switch self {
+            case .singleText(_, let id): return id
+            case .singleImage(_, let id, _, _, _): return id
+            case .wrappedPair(_, let id, _, _, _, _): return id
+            }
+        }
+    }
+
+    private func buildEditDisplayRows() -> [EditDisplayRow] {
+        var rows: [EditDisplayRow] = []
+        var i = 0
+        while i < editSegments.count {
+            switch editSegments[i] {
+            case .image(let imgId, let aid, _, let wPct, let wrapMode):
+                if (wrapMode == "left" || wrapMode == "right"),
+                   i + 1 < editSegments.count,
+                   case .text(let txtId, _) = editSegments[i + 1] {
+                    rows.append(.wrappedPair(imgIdx: i, imgId: imgId, assetId: aid, widthPercent: wPct, wrapMode: wrapMode, txtId: txtId))
+                    i += 2
+                    continue
+                }
+                rows.append(.singleImage(segIdx: i, segId: imgId, assetId: aid, widthPercent: wPct, wrapMode: wrapMode))
+                i += 1
+            case .text(let txtId, _):
+                rows.append(.singleText(segIdx: i, segId: txtId))
+                i += 1
+            }
+        }
+        return rows
+    }
+
+    private func canMoveImage(at idx: Int, direction: Int) -> Bool {
+        if direction < 0 {
+            if idx <= 0 { return false }
+            if case .text(_, let t) = editSegments[idx - 1], !t.isEmpty { return true }
+            return idx >= 2
+        } else {
+            if idx >= editSegments.count - 1 { return false }
+            if case .text(_, let t) = editSegments[idx + 1], !t.isEmpty { return true }
+            return idx + 2 < editSegments.count
+        }
+    }
+
+    private func updateImageSegmentLayout(segmentId: UUID, nextWidth: Int? = nil, nextWrap: String? = nil) {
+        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .image(let id, let aid, let alt, let curW, let curWrap) = editSegments[idx] else {
+            return
+        }
+        let resolvedWrap = nextWrap ?? curWrap
+        let resolvedWidth: Int
+        if let nw = nextWidth {
+            resolvedWidth = min(100, max(25, nw))
+        } else if let nwr = nextWrap, nwr != "none", curWrap == "none", curW > 65 {
+            resolvedWidth = 45
+        } else {
+            resolvedWidth = min(100, max(25, curW))
+        }
+        guard resolvedWidth != curW || resolvedWrap != curWrap else { return }
+        editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        scheduleAutoSave()
+    }
+
+    private func moveImageSegment(segmentId: UUID, direction: Int) {
+        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .image = editSegments[idx] else {
+            return
+        }
+        if direction < 0 && idx - 1 >= 0 {
+            if case .text(let prevId, let prevText) = editSegments[idx - 1], !prevText.isEmpty {
+                var lines = prevText.components(separatedBy: "\n")
+                let movedLine = lines.removeLast()
+                editSegments[idx - 1] = .text(id: prevId, content: lines.joined(separator: "\n"))
+                if idx + 1 < editSegments.count, case .text(let nextId, let nextText) = editSegments[idx + 1] {
+                    let joined = nextText.isEmpty ? movedLine : "\(movedLine)\n\(nextText)"
+                    editSegments[idx + 1] = .text(id: nextId, content: joined)
+                } else {
+                    editSegments.insert(.text(id: UUID(), content: movedLine), at: idx + 1)
+                }
+            } else if idx >= 2 {
+                let item = editSegments.remove(at: idx)
+                editSegments.insert(item, at: idx - 2)
+            }
+        } else if direction > 0 && idx + 1 < editSegments.count {
+            if case .text(let nextId, let nextText) = editSegments[idx + 1], !nextText.isEmpty {
+                var lines = nextText.components(separatedBy: "\n")
+                let movedLine = lines.removeFirst()
+                editSegments[idx + 1] = .text(id: nextId, content: lines.joined(separator: "\n"))
+                if idx - 1 >= 0, case .text(let prevId, let prevText) = editSegments[idx - 1] {
+                    let joined = prevText.isEmpty ? movedLine : "\(prevText)\n\(movedLine)"
+                    editSegments[idx - 1] = .text(id: prevId, content: joined)
+                } else {
+                    editSegments.insert(.text(id: UUID(), content: movedLine), at: idx)
+                }
+            } else if idx + 2 < editSegments.count {
+                let item = editSegments.remove(at: idx)
+                editSegments.insert(item, at: min(editSegments.count, idx + 2))
+            }
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
     private func removeImageSegment(segmentId: UUID) {
         guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
-              case .image(_, let removedAssetId, _) = editSegments[idx] else {
+              case .image(_, let removedAssetId, _, _, _) = editSegments[idx] else {
             return
         }
         editSegments.remove(at: idx)
@@ -935,7 +1170,7 @@ public struct TextNoteEditorView: View {
             focusedSegmentId = fallbackId
         }
         let stillUsed = editSegments.contains {
-            if case .image(_, let aid, _) = $0 {
+            if case .image(_, let aid, _, _, _) = $0 {
                 return aid.caseInsensitiveCompare(removedAssetId) == .orderedSame
             }
             return false

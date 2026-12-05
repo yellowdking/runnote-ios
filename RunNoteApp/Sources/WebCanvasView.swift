@@ -582,6 +582,7 @@ public struct WebCanvasEditorScreen: View {
     @StateObject private var controller: WebCanvasBridgeController
     @State private var title: String
     @State private var showMetaSheet: Bool = false
+    @State private var showPresenter: Bool = false
     @State private var canvasOcrBusy: Bool = false
     @State private var canvasOcrDraft: OcrDraftPayload?
     @State private var titleDebounceTask: Task<Void, Never>?
@@ -674,6 +675,11 @@ public struct WebCanvasEditorScreen: View {
             )
             .environment(\.runPalette, palette)
         }
+        .fullScreenCover(isPresented: $showPresenter) {
+            NotePresenterSheet(note: controller.currentNote)
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
     }
 
     private var topHeaderBar: some View {
@@ -755,6 +761,18 @@ public struct WebCanvasEditorScreen: View {
                 Image(systemName: "arrow.uturn.forward")
                     .font(.system(size: 14))
                     .foregroundStyle(palette.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+
+            Button {
+                Task {
+                    await controller.flushNow()
+                    showPresenter = true
+                }
+            } label: {
+                Image(systemName: "play.rectangle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.textPrimary)
                     .frame(width: 28, height: 28)
             }
 
