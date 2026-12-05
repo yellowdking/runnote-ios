@@ -560,11 +560,13 @@ struct TextEmbedThumbCard: View {
 struct InlineVaultImageView: View {
     let assetId: String
     let vault: VaultManager
+    var widthPercent: Int = 100
     let onTap: () -> Void
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
 
     var body: some View {
+        GeometryReader { _ in EmptyView() }.frame(height: 0)
         Group {
             if let uiImage {
                 Image(uiImage: uiImage)
@@ -583,6 +585,8 @@ struct InlineVaultImageView: View {
                     .frame(height: 110)
             }
         }
+        .scaleEffect(x: 1.0, y: 1.0)
+        .frame(maxWidth: widthPercent >= 99 ? .infinity : max(96, (UIScreen.main.bounds.width - 36) * CGFloat(min(100, max(25, widthPercent))) / 100.0), alignment: .leading)
         .task(id: assetId) {
             let v = vault
             uiImage = await Task.detached(priority: .userInitiated) {
@@ -597,111 +601,284 @@ struct InlineEditableImageCard: View {
     let assetId: String
     let vault: VaultManager
     let ocrBusy: Bool
+    var widthPercent: Int = 100
+    var wrapMode: String = "none"
+    var fillContainerWidth: Bool = false
+    var canMoveUp: Bool = false
+    var canMoveDown: Bool = false
     let onTapPreview: () -> Void
     let onTapOcr: () -> Void
     let onTapRectify: () -> Void
     let onTapDelete: () -> Void
+    var onResizeChange: ((Int) -> Void)? = nil
+    var onWrapChange: ((String) -> Void)? = nil
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
 
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
+    @State private var isResizing: Bool = false
+    @State private var dragStartPct: Int = 100
 
     var body: some View {
-        ZStack {
-            if let uiImage {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 320)
-            } else {
-                RoundedRectangle(cornerRadius: RunNoteRadii.card)
-                    .fill(palette.bgInset)
-                    .frame(height: 128)
-                    .overlay {
-                        Text("图片")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.textMuted)
-                    }
-            }
+        let fullRefWidth = max(220, UIScreen.main.bounds.width - 36)
+        let targetWidth: CGFloat? = fillContainerWidth
+            ? nil
+            : (widthPercent >= 99 ? nil : max(96, fullRefWidth * CGFloat(min(100, max(25, widthPercent))) / 100.0))
 
-            VStack {
-                HStack {
-                    Spacer()
-                    Button(action: onTapDelete) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(palette.textPrimary)
-                            .frame(width: 26, height: 26)
-                            .background(palette.bgSurface.opacity(0.90), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(8)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Button(action: onTapOcr) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "text.viewfinder")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(palette.accent)
-                            Text(ocrBusy ? "识别中" : "识图")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack {
+                if let uiImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 320)
+                } else {
+                    RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                        .fill(palette.bgInset)
+                        .frame(height: 112)
+                        .overlay {
+                            Text("图片")
+                                .font(.system(size: 12))
+                                .foregroundStyle(palette.textMuted)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(palette.bgSurface.opacity(0.92), in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                }
+
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button(action: onTapDelete) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(palette.textPrimary)
+                                .frame(width: 26, height: 26)
+                                .background(palette.bgSurface.opacity(0.90), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(6)
+                    }
+                    Spacer()
+                    HStack {
+                        if isResizing {
+                            Text("\(widthPercent)%")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                                .padding(6)
+                        }
+                        Spacer()
+                        if let onResizeChange {
+                            Text("↔")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(palette.onAccent)
+                                .frame(width: 24, height: 24)
+                                .background(palette.accent.opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
+                                .padding(6)
+                                .gesture(
+                                    DragGesture(minimumDistance: 2)
+                                        .onChanged { val in
+                                            if !isResizing {
+                                                isResizing = true
+                                                dragStartPct = widthPercent
+                                            }
+                                            let dir: CGFloat = (wrapMode == "right") ? -1.0 : 1.0
+                                            let delta = Int(((val.translation.width * dir) / fullRefWidth) * 100.0)
+                                            let nextPct = min(100, max(25, dragStartPct + delta))
+                                            onResizeChange(nextPct)
+                                        }
+                                        .onEnded { _ in
+                                            isResizing = false
+                                        }
+                                )
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 104)
+            .background(palette.bgInset)
+            .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                    .strokeBorder(isResizing ? palette.accent : palette.borderSubtle, lineWidth: isResizing ? 1.5 : 1)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTapPreview)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    if let onWrapChange {
+                        ForEach([("none", "不环绕"), ("left", "左环绕"), ("right", "右环绕")], id: \.0) { key, lbl in
+                            let active = (wrapMode == key)
+                            Button {
+                                onWrapChange(key)
+                            } label: {
+                                Text(lbl)
+                                    .font(.system(size: 11, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? palette.accent : palette.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(active ? palette.accentSoft : palette.bgSurface, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if let onMoveUp, canMoveUp {
+                        Button(action: onMoveUp) {
+                            Text("上移")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(palette.bgSurface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let onMoveDown, canMoveDown {
+                        Button(action: onMoveDown) {
+                            Text("下移")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(palette.bgSurface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(action: onTapOcr) {
+                        Text(ocrBusy ? "识别中" : "识图")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(palette.bgSurface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .disabled(ocrBusy)
 
                     Button(action: onTapRectify) {
                         Text("区域矫正")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.textPrimary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(palette.bgSurface, in: Capsule())
                             .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .disabled(ocrBusy)
-
-                    Spacer()
                 }
-                .padding(8)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 128)
-        .background(palette.bgInset)
-        .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                .strokeBorder(palette.borderSubtle, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTapPreview)
-        .contextMenu {
-            Button(action: onTapPreview) {
-                Label("预览", systemImage: "eye")
-            }
-            Button(action: onTapOcr) {
-                Label("识图", systemImage: "text.viewfinder")
-            }
-            Button(action: onTapRectify) {
-                Label("区域矫正", systemImage: "crop")
-            }
-            Divider()
-            Button(role: .destructive, action: onTapDelete) {
-                Label("移除", systemImage: "trash")
-            }
-        }
+        .frame(width: targetWidth, alignment: .leading)
+        .frame(maxWidth: fillContainerWidth ? .infinity : nil, alignment: .leading)
         .task(id: assetId) {
             let v = vault
             uiImage = await Task.detached(priority: .userInitiated) {
                 guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
                 return downsampledUIImage(from: data, maxPixelSize: 2048)
             }.value
+        }
+    }
+}
+
+struct InteractiveTableEditorSheet: View {
+    let onConfirm: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.runPalette) private var palette
+    @State private var colCount: Int = 3
+    @State private var grid: [[String]] = [
+        ["列 1", "列 2", "列 3"],
+        ["", "", ""],
+        ["", "", ""],
+    ]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Button("+行") {
+                        grid.append(Array(repeating: "", count: colCount))
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    Button("−行") {
+                        if grid.count > 2 { grid.removeLast() }
+                    }
+                    .font(.system(size: 13))
+                    .disabled(grid.count <= 2)
+                    Button("+列") {
+                        guard colCount < 8 else { return }
+                        colCount += 1
+                        for r in grid.indices {
+                            grid[r].append(r == 0 ? "列 \(colCount)" : "")
+                        }
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .disabled(colCount >= 8)
+                    Button("−列") {
+                        guard colCount > 1 else { return }
+                        colCount -= 1
+                        for r in grid.indices {
+                            grid[r].removeLast()
+                        }
+                    }
+                    .font(.system(size: 13))
+                    .disabled(colCount <= 1)
+                    Spacer()
+                }
+                .foregroundStyle(palette.accent)
+
+                ScrollView([.horizontal, .vertical]) {
+                    VStack(spacing: 6) {
+                        ForEach(grid.indices, id: \.self) { r in
+                            HStack(spacing: 6) {
+                                ForEach(0..<colCount, id: \.self) { c in
+                                    TextField(r == 0 ? "表头" : "", text: Binding(
+                                        get: { c < grid[r].count ? grid[r][c] : "" },
+                                        set: { val in
+                                            if c < grid[r].count { grid[r][c] = val }
+                                        }
+                                    ))
+                                    .textFieldStyle(.plain)
+                                    .modifier(RunInputBoxModifier())
+                                    .frame(width: 108)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .background(palette.bgApp.ignoresSafeArea())
+            .navigationTitle("表格")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认") {
+                        let esc: (String) -> String = {
+                            $0.replacingOccurrences(of: "\n", with: " ")
+                                .trimmingCharacters(in: .whitespaces)
+                                .replacingOccurrences(of: "|", with: "\\|")
+                        }
+                        let hdr = "| " + grid[0].map(esc).joined(separator: " | ") + " |"
+                        let sep = "| " + Array(repeating: "---", count: colCount).joined(separator: " | ") + " |"
+                        let body = grid.dropFirst().map { "| " + $0.map(esc).joined(separator: " | ") + " |" }
+                        onConfirm(([hdr, sep] + body).joined(separator: "\n"))
+                        dismiss()
+                    }
+                }
+            }
         }
     }
 }
@@ -880,11 +1057,13 @@ struct TextMarkdownPreviewPane: View {
 
     private enum PreviewBlock: Identifiable {
         case singleLine(index: Int, raw: String)
+        case wrappedImage(index: Int, assetId: String, widthPercent: Int, wrapMode: String, text: String)
         case table(startIndex: Int, headers: [String], alignments: [TextAlignment], rows: [[String]])
 
         var id: String {
             switch self {
             case .singleLine(let index, _): return "L-\(index)"
+            case .wrappedImage(let index, _, _, _, _): return "W-\(index)"
             case .table(let startIndex, _, _, _): return "T-\(startIndex)"
             }
         }
@@ -905,6 +1084,30 @@ struct TextMarkdownPreviewPane: View {
                     switch block {
                     case .singleLine(let idx, let rawLine):
                         renderLine(rawLine, index: idx)
+                    case .wrappedImage(_, let aid, let wPct, let wrapMode, let text):
+                        let frac = CGFloat(min(62, max(28, wPct))) / 100.0
+                        let fullW = max(240, UIScreen.main.bounds.width - 36)
+                        HStack(alignment: .top, spacing: 12) {
+                            if wrapMode == "left" {
+                                InlineVaultImageView(assetId: aid, vault: vault, widthPercent: 100) {
+                                    onPreviewAsset(aid)
+                                }
+                                .frame(width: fullW * frac)
+                                Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                InlineVaultImageView(assetId: aid, vault: vault, widthPercent: 100) {
+                                    onPreviewAsset(aid)
+                                }
+                                .frame(width: fullW * frac)
+                            }
+                        }
                     case .table(_, let headers, let alignments, let rows):
                         PreviewPipeTableView(
                             headers: headers,
@@ -963,6 +1166,20 @@ struct TextMarkdownPreviewPane: View {
                         rows: normRows
                     ))
                     i = j
+                    continue
+                }
+            }
+
+            if i + 1 < lines.count, let imgObjs = extractImageMetas(in: trimmed), imgObjs.count == 1, stripInlineImages(from: trimmed).isEmpty {
+                let only = imgObjs[0]
+                let nextLine = lines[i + 1].trimmingCharacters(in: .whitespaces)
+                if (only.wrapMode == "left" || only.wrapMode == "right"),
+                   !nextLine.isEmpty,
+                   !nextLine.hasPrefix("```"),
+                   !isThematicBreak(nextLine),
+                   extractImageMetas(in: nextLine)?.isEmpty != false {
+                    result.append(.wrappedImage(index: i, assetId: only.assetId, widthPercent: only.widthPercent, wrapMode: only.wrapMode, text: nextLine))
+                    i += 2
                     continue
                 }
             }
@@ -1144,11 +1361,23 @@ struct TextMarkdownPreviewPane: View {
                 }
             }
 
-            ForEach(Array(assetIds.enumerated()), id: \.offset) { _, aid in
-                InlineVaultImageView(assetId: aid, vault: vault) {
-                    onPreviewAsset(aid)
+            ForEach(Array( (extractImageMetas(in: trimmed) ?? []).enumerated() ), id: \.offset) { _, meta in
+                InlineVaultImageView(assetId: meta.assetId, vault: vault, widthPercent: meta.widthPercent) {
+                    onPreviewAsset(meta.assetId)
                 }
             }
+        }
+    }
+
+    private func extractImageMetas(in line: String) -> [(assetId: String, widthPercent: Int, wrapMode: String)]? {
+        guard let regex = Self.inlineAssetRegex else { return nil }
+        let ns = line as NSString
+        return regex.matches(in: line, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            guard m.numberOfRanges >= 3 else { return nil }
+            let rawAlt = ns.substring(with: m.range(at: 1))
+            let aid = ns.substring(with: m.range(at: 2))
+            let parsed = NoteCodec.parseImageAltMeta(rawAlt)
+            return (aid, parsed.widthPercent, parsed.wrapMode)
         }
     }
 

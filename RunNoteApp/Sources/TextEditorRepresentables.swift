@@ -108,6 +108,7 @@ struct MarkdownAccessoryTextView: UIViewRepresentable {
                 ("列表", { [weak self] in self?.toggleLinePrefix("- ") }),
                 ("引用", { [weak self] in self?.toggleLinePrefix("> ") }),
                 ("代码", { [weak self] in self?.wrapSelection("`", "`", placeholder: "代码") }),
+                ("表格", { [weak self] in self?.insertSnippet("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |\n") }),
                 ("分割线", { [weak self] in self?.insertSnippet("\n---\n") }),
                 ("收起", { [weak tv] in tv?.resignFirstResponder() }),
             ]
@@ -340,6 +341,7 @@ struct InlineSegmentTextView: UIViewRepresentable {
                 ("列表", { [weak self] in self?.toggleLinePrefix("- ") }),
                 ("引用", { [weak self] in self?.toggleLinePrefix("> ") }),
                 ("代码", { [weak self] in self?.wrapSelection("`", "`", placeholder: "代码") }),
+                ("表格", { [weak self] in self?.insertSnippet("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |\n") }),
                 ("分割线", { [weak self] in self?.insertSnippet("\n---\n") }),
                 ("收起", { [weak tv] in tv?.resignFirstResponder() }),
             ]

@@ -72,8 +72,12 @@ public struct SyncCenterSheet: View {
     @State private var relayChoice: String = "builtin"
     @State private var deviceLabel: String = SyncBridge.defaultDeviceLabel
     @State private var customUriInput: String = ""
-    @State private var pingStatusText: String = "官方默认中继"
+    @State private var pingStatusText: String = "官方中继"
     @State private var pingOk: Bool?
+    @State private var relayBuiltinTapCount: Int = 0
+    @State private var relayBuiltinLastTapAt: Date = .distantPast
+    @State private var showCnRelayPrompt: Bool = false
+    @State private var cnRelayPassDraft: String = ""
 
     @State private var activeTab: String = "recv"
     @State private var devices: [SyncBridge.PairedDevice] = []
@@ -207,19 +211,65 @@ public struct SyncCenterSheet: View {
 
     private var relayHeaderCard: some View {
         let isCustomSaved = relayStatus?.mode == .custom
+        let isCnSaved = relayStatus?.mode == .builtinCn
         return VStack(alignment: .leading, spacing: 10) {
             PillSegmentedControl(
                 options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: relayChoice
             ) { next in
-                relayChoice = next
-                if next == "builtin" && isCustomSaved {
+                if next == "builtin" {
+                    let now = Date()
+                    if now.timeIntervalSince(relayBuiltinLastTapAt) <= 2.5 {
+                        relayBuiltinTapCount += 1
+                    } else {
+                        relayBuiltinTapCount = 1
+                    }
+                    relayBuiltinLastTapAt = now
+                    relayChoice = "builtin"
+                    if relayBuiltinTapCount >= 7 {
+                        relayBuiltinTapCount = 0
+                        if isCnSaved {
+                            Task {
+                                let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
+                                pingOk = res.ok
+                                pingStatusText = "官方中继"
+                                await refreshAll()
+                                statusHint = "已切换为官方中继"
+                            }
+                        } else {
+                            cnRelayPassDraft = ""
+                            showCnRelayPrompt = true
+                        }
+                        return
+                    }
+                    if isCustomSaved {
+                        Task {
+                            let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
+                            pingOk = res.ok
+                            pingStatusText = res.ok ? "已连通 \(res.latencyMs)ms" : "官方中继"
+                            await refreshAll()
+                            statusHint = "已切换为官方中继"
+                        }
+                    }
+                } else {
+                    relayChoice = next
+                }
+            }
+            .alert("口令验证", isPresented: $showCnRelayPrompt) {
+                SecureField("输入验证口令", text: $cnRelayPassDraft)
+                Button("取消", role: .cancel) {}
+                Button("确认") {
+                    let pass = cnRelayPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
-                        let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
-                        pingOk = res.ok
-                        pingStatusText = res.ok ? "已连通 \(res.latencyMs)ms" : "官方默认中继"
+                        let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabel)
                         await refreshAll()
-                        statusHint = "已切换为官方默认中继"
+                        if res.ok || relayStatus?.mode == .builtinCn {
+                            pingOk = res.ok
+                            pingStatusText = "真·官方中继"
+                            statusHint = "已切换为真·官方中继"
+                        } else {
+                            statusHint = res.error.isEmpty ? "口令错误" : res.error
+                        }
                     }
                 }
             }
@@ -921,9 +971,12 @@ public struct SyncCenterSheet: View {
         pingStatusText = "测试中…"
         let res = await viewModel.syncBridge.ping()
         pingOk = res.ok
-        pingStatusText = res.ok
-            ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
-            : (res.error.isEmpty ? "连接失败" : res.error)
+        if res.ok {
+            let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
+            pingStatusText = (relayStatus?.mode == .builtinCn && relayChoice == "builtin") ? "真·官方中继 · \(base)" : base
+        } else {
+            pingStatusText = res.error.isEmpty ? "连接失败" : res.error
+        }
     }
 
     private func startPairOffer(mode: Int) {
