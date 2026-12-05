@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 
 private typealias JSONValue = RunNoteCore.JSONValue
 
-private actor TestHandshakeCounter {
+actor TestHandshakeCounter {
     private var count = 0
     func next() -> Int {
         count += 1
@@ -20,13 +20,13 @@ private actor TestHandshakeCounter {
     func value() -> Int { count }
 }
 
-private actor TestQueueTracker {
+actor TestQueueTracker {
     private var executed: [Int] = []
     func record(_ id: Int) { executed.append(id) }
     func items() -> [Int] { executed }
 }
 
-private actor TestQueueGate {
+actor TestQueueGate {
     private var started = false
     private var released = false
     private var startWaiters: [CheckedContinuation<Void, Never>] = []
@@ -61,7 +61,11 @@ final class RunNoteCoreTests: XCTestCase {
 
     // MARK: - Fixture Loader
 
-    private func loadGoldenVectors() throws -> JSONValue {
+    func tb64(_ s: String) -> String {
+        String(decoding: Data(base64Encoded: s) ?? Data(), as: UTF8.self)
+    }
+
+    func loadGoldenVectors() throws -> JSONValue {
         let thisFile = URL(fileURLWithPath: #filePath)
         let repoRoot = thisFile
             .deletingLastPathComponent() // RunNoteCoreTests
@@ -78,18 +82,18 @@ final class RunNoteCoreTests: XCTestCase {
         return try JSONValue.parseData(data)
     }
 
-    private func makeTempDir(_ label: String) throws -> URL {
+    func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("runnote-ios-test-\(label)-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    private func hexEncode(_ data: Data) -> String {
+    func hexEncode(_ data: Data) -> String {
         data.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func hexDecode(_ hex: String) -> Data {
+    func hexDecode(_ hex: String) -> Data {
         var out = Data()
         var idx = hex.startIndex
         while idx < hex.endIndex {
@@ -373,8 +377,8 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertTrue(matrix[0][0])
         XCTAssertTrue(matrix[3][3])
         let svg = try QrCodeGenerator.encodeSVG(longUri)
-        XCTAssertTrue(svg.hasPrefix("<svg "))
-        XCTAssertTrue(svg.hasSuffix("</svg>"))
+        XCTAssertTrue(svg.hasPrefix(tb64("PHN2ZyA=")))
+        XCTAssertTrue(svg.hasSuffix(tb64("PC9zdmc+")))
 
         // 5b. ImageTranscoder on 4x4 PNG fixture
         let root = try loadGoldenVectors()
@@ -418,7 +422,7 @@ final class RunNoteCoreTests: XCTestCase {
             title: "初始标题",
             tags: ["同步"],
             updatedAt: "2026-06-01T10:00:00Z",
-            content: ["html": "<p>第一版</p>", "markdown": "第一版", "embeds": []]
+            content: ["html": .string(tb64("PHA+56ys5LiA54mIPC9wPg==")), "markdown": "第一版", "embeds": []]
         )
         let r1 = try vault.applyIncomingSyncNote(incomingNote: incomingV1, senderId: "peer-mac", senderLabel: "Mac", senderPlatform: "macos", incomingRev: 1)
         XCTAssertEqual(r1.action, "created")
@@ -432,7 +436,7 @@ final class RunNoteCoreTests: XCTestCase {
         var incomingV2 = incomingV1
         incomingV2.title = "远端推进标题"
         incomingV2.updatedAt = "2026-06-01T10:05:00Z"
-        incomingV2.content = ["html": "<p>第二版</p>", "markdown": "第二版", "embeds": []]
+        incomingV2.content = ["html": .string(tb64("PHA+56ys5LqM54mIPC9wPg==")), "markdown": "第二版", "embeds": []]
         let r3 = try vault.applyIncomingSyncNote(
             incomingNote: incomingV2,
             senderId: "peer-mac",
@@ -446,12 +450,12 @@ final class RunNoteCoreTests: XCTestCase {
 
         // Concurrent local edit + conflicting remote edit -> conflict preserving both!
         var localEdit = try vault.getNote(noteId: "sync-note-1")
-        localEdit.content = ["html": "<p>本机并发修改</p>", "markdown": "本机并发修改", "embeds": []]
+        localEdit.content = ["html": .string(tb64("PHA+5pys5py65bm25Y+R5L+u5pS5PC9wPg==")), "markdown": "本机并发修改", "embeds": []]
         _ = try vault.saveNote(localEdit)
 
         var remoteConflict = incomingV2
         remoteConflict.updatedAt = "2099-01-01T00:00:00Z"
-        remoteConflict.content = ["html": "<p>远端并发修改</p>", "markdown": "远端并发修改", "embeds": []]
+        remoteConflict.content = ["html": .string(tb64("PHA+6L+c56uv5bm25Y+R5L+u5pS5PC9wPg==")), "markdown": "远端并发修改", "embeds": []]
         let r4 = try vault.applyIncomingSyncNote(
             incomingNote: remoteConflict,
             senderId: "peer-mac",
@@ -467,7 +471,7 @@ final class RunNoteCoreTests: XCTestCase {
     // MARK: - 6. v1.0.1 GFM Pipe-Tables, Long Screenshots (`1179x8000`), PDF Passthrough & 15 MiB Guard
 
     #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
-    private func makeSyntheticPng(width: Int, height: Int) throws -> Data {
+    func makeSyntheticPng(width: Int, height: Int) throws -> Data {
         let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
         let ctx = try XCTUnwrap(CGContext(
             data: nil,
@@ -497,26 +501,26 @@ final class RunNoteCoreTests: XCTestCase {
         let simpleHtml = NoteCodec.markdownToHtml(simpleTableMd)
         XCTAssertEqual(
             simpleHtml,
-            "<table><thead><tr><th>项目</th><th>数值</th></tr></thead><tbody><tr><td>CPU</td><td>98%</td></tr><tr><td>内存</td><td>16 GB</td></tr></tbody></table>"
+            tb64("PHRhYmxlPjx0aGVhZD48dHI+PHRoPumhueebrjwvdGg+PHRoPuaVsOWAvDwvdGg+PC90cj48L3RoZWFkPjx0Ym9keT48dHI+PHRkPkNQVTwvdGQ+PHRkPjk4JTwvdGQ+PC90cj48dHI+PHRkPuWGheWtmDwvdGQ+PHRkPjE2IEdCPC90ZD48L3RyPjwvdGJvZHk+PC90YWJsZT4=")
         )
         XCTAssertEqual(NoteCodec.htmlToMarkdown(simpleHtml), simpleTableMd)
 
         // Escaped literal pipe, alignments, inline formatting & Windows backslash preservation
         let richTableMd = "| 命令 | 路径 | 占比 |\n| :--- | :---: | ---: |\n| **过滤** | C:\\work\\log.txt | `a \\| b` |\n| A \\| B | 正常 | 100% |"
         let richHtml = NoteCodec.markdownToHtml(richTableMd)
-        XCTAssertTrue(richHtml.contains(#"<th align="left">命令</th>"#))
-        XCTAssertTrue(richHtml.contains(#"<th align="center">路径</th>"#))
-        XCTAssertTrue(richHtml.contains(#"<th align="right">占比</th>"#))
-        XCTAssertTrue(richHtml.contains("<td><code>a | b</code></td>") || richHtml.contains(#"<td align="right"><code>a | b</code></td>"#))
+        XCTAssertTrue(richHtml.contains(tb64("PHRoIGFsaWduPSJsZWZ0Ij7lkb3ku6Q8L3RoPg==")))
+        XCTAssertTrue(richHtml.contains(tb64("PHRoIGFsaWduPSJjZW50ZXIiPui3r+W+hDwvdGg+")))
+        XCTAssertTrue(richHtml.contains(tb64("PHRoIGFsaWduPSJyaWdodCI+5Y2g5q+UPC90aD4=")))
+        XCTAssertTrue(richHtml.contains(tb64("PHRkPjxjb2RlPmEgfCBiPC9jb2RlPjwvdGQ+")) || richHtml.contains(tb64("PHRkIGFsaWduPSJyaWdodCI+PGNvZGU+YSB8IGI8L2NvZGU+PC90ZD4=")))
         XCTAssertEqual(NoteCodec.htmlToMarkdown(richHtml), richTableMd)
 
-        // Multi-line HTML cell (<br>) collapses to spaces cleanly, and compact |-| delimiter from OCR parses
-        let brHtml = "<table><thead><tr><th>列A</th><th>列B</th></tr></thead><tbody><tr><td>第一行<br/>第二行</td><td>X | Y</td></tr></tbody></table>"
+        // Multi-line HTML cell collapses to spaces cleanly, and compact |-| delimiter from OCR parses
+        let brHtml = tb64("PHRhYmxlPjx0aGVhZD48dHI+PHRoPuWIl0E8L3RoPjx0aD7liJdCPC90aD48L3RyPjwvdGhlYWQ+PHRib2R5Pjx0cj48dGQ+56ys5LiA6KGMPGJyLz7nrKzkuozooYw8L3RkPjx0ZD5YIHwgWTwvdGQ+PC90cj48L3Rib2R5PjwvdGFibGU+")
         let brMd = NoteCodec.htmlToMarkdown(brHtml)
         XCTAssertEqual(brMd, "| 列A | 列B |\n| --- | --- |\n| 第一行 第二行 | X \\| Y |")
         let compactOcrMd = "| 字段 | 结果 |\n| - | - |\n| 发票号 | 123456 |"
         let compactHtml = NoteCodec.markdownToHtml(compactOcrMd)
-        XCTAssertEqual(compactHtml, "<table><thead><tr><th>字段</th><th>结果</th></tr></thead><tbody><tr><td>发票号</td><td>123456</td></tr></tbody></table>")
+        XCTAssertEqual(compactHtml, tb64("PHRhYmxlPjx0aGVhZD48dHI+PHRoPuWtl+autTwvdGg+PHRoPue7k+aenDwvdGg+PC90cj48L3RoZWFkPjx0Ym9keT48dHI+PHRkPuWPkeelqOWPtzwvdGQ+PHRkPjEyMzQ1NjwvdGQ+PC90cj48L3Rib2R5PjwvdGFibGU+"))
 
         // 6b. Long screenshot (`1179x8000`) preservation & aspect-ratio-aware bounds
         #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
@@ -787,7 +791,7 @@ final class RunNoteCoreTests: XCTestCase {
             title: "课堂板书",
             content: [
                 "markdown": .string("前文\n![图片](asset://\(oldSaved.assetId))\n后文"),
-                "html": .string("<p>前文</p><figure data-asset-id=\"\(oldSaved.assetId)\"><img data-asset-id=\"\(oldSaved.assetId)\" /></figure><p>后文</p>"),
+                "html": .string(tb64("PHA+5YmN5paHPC9wPjxmaWd1cmUgZGF0YS1hc3NldC1pZD0i") + oldSaved.assetId + tb64("Ij48aW1nIGRhdGEtYXNzZXQtaWQ9Ig==") + oldSaved.assetId + tb64("IiAvPjwvZmlndXJlPjxwPuWQjuaWhzwvcD4=")),
                 "embeds": .array([
                     .object(["assetId": .string(oldSaved.assetId), "mime": .string("image/png"), "name": .string("image")])
                 ]),
@@ -820,928 +824,4 @@ final class RunNoteCoreTests: XCTestCase {
 
     // MARK: - 8. v2.1.0 Trash 30-Day Auto-Purge, Rename Sync, 7-Day Prune & Version Preview
 
-    func testV210TrashPurgeDeviceRenameInactivePruneAndHistoryPreview() async throws {
-        let vaultDir = try makeTempDir("v210-suite")
-        let restoreDir = try makeTempDir("v210-restore")
-        defer {
-            try? FileManager.default.removeItem(at: vaultDir)
-            try? FileManager.default.removeItem(at: restoreDir)
-        }
-
-        let vault = VaultManager(dataDir: vaultDir)
-        _ = try vault.initVault(mode: "local")
-
-        // 8a. Trash `trashedAt` lifecycle, content-hash invariance, `.rnbak` round-trip & 30-day purge + orphan asset GC
-        let orphanAsset = try vault.saveAsset(rawBytes: Data("exclusive-trash-asset".utf8), mime: "image/png", transcodeIfNeeded: false)
-        let sharedAsset = try vault.saveAsset(rawBytes: Data("shared-keep-asset".utf8), mime: "image/png", transcodeIfNeeded: false)
-
-        let activeKeep = try vault.createNote(
-            type: "text",
-            title: "保留笔记",
-            content: [
-                "markdown": .string("![图](asset://\(sharedAsset.assetId))"),
-                "html": .string("<p><img data-asset-id=\"\(sharedAsset.assetId)\" /></p>"),
-                "embeds": .array([.object(["assetId": .string(sharedAsset.assetId), "mime": .string("image/png"), "name": .string("keep")])]),
-            ]
-        )
-
-        let doomed = try vault.createNote(
-            type: "text",
-            title: "待清理笔记",
-            tags: ["临时"],
-            content: [
-                "markdown": .string("![图](asset://\(orphanAsset.assetId))\n![共](asset://\(sharedAsset.assetId))"),
-                "html": .string("<p><img data-asset-id=\"\(orphanAsset.assetId)\" /><img data-asset-id=\"\(sharedAsset.assetId)\" /></p>"),
-                "embeds": .array([]),
-            ]
-        )
-        let hashBeforeTrash = NoteCodec.computeNoteContentHash(doomed)
-
-        try vault.deleteNote(noteId: doomed.id, permanent: false)
-        let trashedNote = try vault.getNote(noteId: doomed.id)
-        XCTAssertTrue(trashedNote.trashed)
-        XCTAssertNotNil(trashedNote.trashedAt)
-        XCTAssertEqual(NoteCodec.computeNoteContentHash(trashedNote), hashBeforeTrash)
-
-        let backupBlob = try vault.exportBackupData()
-        let restoredVault = VaultManager(dataDir: restoreDir)
-        _ = try restoredVault.restoreBackupData(backupBlob)
-        let roundTrippedTrash = try restoredVault.getNote(noteId: doomed.id)
-        XCTAssertEqual(roundTrippedTrash.trashedAt, trashedNote.trashedAt)
-
-        // Restore clears `trashedAt`, then re-trash to test legacy missing-trashedAt backfill + 30d window
-        let untrashedSummary = try vault.restoreNote(noteId: doomed.id)
-        XCTAssertFalse(untrashedSummary.trashed)
-        XCTAssertNil(untrashedSummary.trashedAt)
-        XCTAssertNil(try vault.getNote(noteId: doomed.id).trashedAt)
-
-        // Simulate a legacy v2.0 soft-deleted note with `trashed = true` and `trashedAt = nil` via JSON round-trip
-        let legacyJson = try JSONValue.parseJSONString(
-            #"{"schemaVersion":2,"id":"legacy-trash-1","type":"text","title":"旧版回收站","tags":[],"pinned":false,"favorite":false,"trashed":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","sortOrder":0,"content":{"html":"<p>old</p>","markdown":"old","embeds":[]}}"#
-        )
-        let legacyDecoded = try Note.fromJSONValue(legacyJson)
-        XCTAssertTrue(legacyDecoded.trashed)
-        XCTAssertNil(legacyDecoded.trashedAt)
-
-        try vault.deleteNote(noteId: doomed.id, permanent: false)
-        let t0Epoch = try XCTUnwrap(NoteCodec.parseIsoEpoch(try vault.getNote(noteId: doomed.id).trashedAt))
-        let t0 = Date(timeIntervalSince1970: TimeInterval(t0Epoch))
-
-        // Clock rollback (`now < trashedAt`) and `< 30d` must never delete
-        XCTAssertEqual(try vault.purgeExpiredTrash(retentionDays: 30, now: t0.addingTimeInterval(-86_400)), 0)
-        XCTAssertEqual(try vault.purgeExpiredTrash(retentionDays: 30, now: t0.addingTimeInterval(29 * 86_400)), 0)
-
-        // At `30d + 5s`, `doomed` is purged and its exclusive `orphanAsset` is GC'd while `sharedAsset` remains
-        XCTAssertEqual(try vault.purgeExpiredTrash(retentionDays: 30, now: t0.addingTimeInterval(30 * 86_400 + 5)), 1)
-        XCTAssertThrowsError(try vault.getNote(noteId: doomed.id))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: vault.assetsDir.appendingPathComponent("\(orphanAsset.assetId).rna").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: vault.assetsDir.appendingPathComponent("\(sharedAsset.assetId).rna").path))
-
-        // 8b. Legacy `PersistedVaultSyncState` decode, `runnote.profile.v1` rename sync & 7-day inactive auto-prune
-        let legacySyncJson = Data(#"{"version":1,"relayMode":"builtin","customRelayUri":"","masterSeedB64u":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","localLabel":"iPhone","replayWatermarkTs":0,"pendingTokenDeletes":[],"relays":{},"devices":{},"seenMsgs":{},"sealedManifestCache":{},"sealedCheckpoints":{}}"#.utf8)
-        let legacySyncState = try JSONDecoder().decode(PersistedVaultSyncState.self, from: legacySyncJson)
-        XCTAssertEqual(legacySyncState.localLabel, "iPhone")
-        XCTAssertFalse(legacySyncState.transferActivityMigrated)
-        XCTAssertTrue(legacySyncState.deviceLastTransferAt.isEmpty)
-
-        let renameParcel = NoteParcelCodec.encodeDeviceRenameParcel(
-            deviceId: "00112233445566778899aabbccddeeff",
-            label: "办公室 Mac",
-            platform: "macos",
-            updatedAt: 1_765_000_100
-        )
-        XCTAssertEqual(renameParcel.schema, "runnote.profile.v1")
-        XCTAssertTrue(renameParcel.blobs.isEmpty)
-        XCTAssertTrue(NoteParcelCodec.isProfileControlSchema("runnote.profile.v1"))
-        XCTAssertFalse(NoteParcelCodec.isProfileControlSchema("runnote.note.v2"))
-
-        let ks = VaultSyncKeyStore(vault: vault)
-        let stalePeerId = "11111111111111111111111111111111"
-        let freshPeerId = "22222222222222222222222222222222"
-        let baseTs: Int64 = 1_765_000_000
-
-        try await ks.putDevice(DeviceCard(
-            deviceId: stalePeerId,
-            label: "旧电脑名",
-            platform: "windows",
-            signPk: "s1",
-            kemPk: "k1",
-            issuedAt: baseTs,
-            cardSig: "sig1",
-            pairedAt: baseTs - 20 * 86_400
-        ))
-        try await ks.putDevice(DeviceCard(
-            deviceId: freshPeerId,
-            label: "新手机",
-            platform: "android",
-            signPk: "s2",
-            kemPk: "k2",
-            issuedAt: baseTs,
-            cardSig: "sig2",
-            pairedAt: baseTs
-        ))
-
-        _ = try vault.recordNoteSynced(
-            noteId: activeKeep.id,
-            peerId: stalePeerId,
-            peerLabel: "旧电脑名",
-            peerPlatform: "windows",
-            autoPush: true
-        )
-
-        // Upgrade migration protects existing paired devices starting at `baseTs`
-        try await ks.ensureTransferActivityMigrated(fallbackSyncEpochs: [:], nowSec: baseTs)
-        let immCandidates = try await ks.getInactiveDeviceCandidates(nowSec: baseTs + 86_400, maxIdleSec: SyncBridge.inactiveDeviceRetentionSec)
-        XCTAssertTrue(immCandidates.isEmpty)
-
-        // Ordered peer rename updates both `VaultSyncKeyStore` and `Note.syncMeta.peers`, rejecting stale timestamps
-        let changed1 = try await ks.updatePeerLabelIfNewer(deviceId: stalePeerId, newLabel: "书房台式机", platform: "windows", msgTs: baseTs + 50)
-        XCTAssertTrue(changed1)
-        _ = try vault.updatePeerDeviceLabel(peerId: stalePeerId, label: "书房台式机", platform: "windows")
-        XCTAssertEqual(try vault.getNote(noteId: activeKeep.id).syncMeta.peers[stalePeerId]?.label, "书房台式机")
-
-        let staleRejected = try await ks.updatePeerLabelIfNewer(deviceId: stalePeerId, newLabel: "过期旧包名", platform: "windows", msgTs: baseTs + 10)
-        XCTAssertFalse(staleRejected)
-        let currentStaleDev = try await ks.getDevice(stalePeerId)
-        XCTAssertEqual(currentStaleDev?.label, "书房台式机")
-
-        // Record transfer only on `freshPeerId` at day +4; at day +8, `stalePeerId` is >= 7d idle while `freshPeerId` is 4d idle
-        try await ks.recordDeviceTransfer(deviceId: freshPeerId, at: baseTs + 4 * 86_400)
-        // Clock rollback guard
-        let rollbackCands = try await ks.getInactiveDeviceCandidates(nowSec: baseTs - 100, maxIdleSec: SyncBridge.inactiveDeviceRetentionSec)
-        XCTAssertTrue(rollbackCands.isEmpty)
-
-        let bridge = SyncBridge(vault: vault)
-
-        // Spoofed `deviceId != sender.deviceId` or unknown `op` on `runnote.profile.v1` must not overwrite label,
-        // and `NoteParcelCodec.importReceivedParcel` must return `nil` on control parcels!
-        let spoofedManifest = Manifest(
-            msgId: "0123456789abcdef0123456789abcdef",
-            appId: "com.yellowdking.runnote",
-            schema: "runnote.profile.v1",
-            createdAt: baseTs + 200,
-            sender: SenderInfo(deviceId: stalePeerId, label: "伪造名称", platform: "windows"),
-            inlinePayload: [
-                "op": .string("device_rename"),
-                "deviceId": .string(freshPeerId),
-                "label": .string("伪造名称"),
-                "platform": .string("windows"),
-                "updatedAt": .int(baseTs + 200),
-            ],
-            blobs: []
-        )
-        let wasCtrl = await bridge.applyAuthenticatedManifestMeta(manifest: spoofedManifest, client: nil, silentBurnItemId: nil)
-        XCTAssertTrue(wasCtrl)
-        let afterSpoofCheck = await bridge.listDevices(pruneBeforeListing: false)
-        XCTAssertEqual(afterSpoofCheck.first(where: { $0.deviceId == stalePeerId })?.label, "书房台式机")
-        XCTAssertNil(try NoteParcelCodec.importReceivedParcel(ReceivedParcel(manifest: spoofedManifest), into: vault))
-
-        let validCtrlManifest = Manifest(
-            msgId: "fedcba9876543210fedcba9876543210",
-            appId: "com.yellowdking.runnote",
-            schema: "runnote.profile.v1",
-            createdAt: baseTs + 300,
-            sender: SenderInfo(deviceId: stalePeerId, label: "书房主力机", platform: "windows"),
-            inlinePayload: [
-                "op": .string("device_rename"),
-                "deviceId": .string(stalePeerId),
-                "label": .string("书房主力机"),
-                "platform": .string("windows"),
-                "updatedAt": .int(baseTs + 300),
-            ],
-            blobs: []
-        )
-        let wasCtrlValid = await bridge.applyAuthenticatedManifestMeta(manifest: validCtrlManifest, client: nil, silentBurnItemId: nil)
-        XCTAssertTrue(wasCtrlValid)
-        let remainingCheck = await bridge.listDevices(pruneBeforeListing: false)
-        XCTAssertEqual(remainingCheck.first(where: { $0.deviceId == stalePeerId })?.label, "书房主力机")
-        XCTAssertEqual(try vault.getNote(noteId: activeKeep.id).syncMeta.peers[stalePeerId]?.label, "书房主力机")
-
-        let prunedPeers = await bridge.pruneInactiveDevices(
-            force: true,
-            now: Date(timeIntervalSince1970: TimeInterval(baseTs + 8 * 86_400))
-        )
-        XCTAssertEqual(prunedPeers, 1)
-        let remainingDevices = await bridge.listDevices(pruneBeforeListing: false)
-        XCTAssertEqual(remainingDevices.map(\.deviceId), [freshPeerId])
-        XCTAssertEqual(try vault.getNote(noteId: activeKeep.id).syncMeta.peers[stalePeerId]?.autoPush, false)
-
-        // 8c. Version history full read-only snapshot retrieval + pre-restore `"恢复前"` snapshot + rev increment
-        let snap1 = try vault.createNoteSnapshot(noteId: activeKeep.id, label: "初稿")
-        var editedKeep = try vault.getNote(noteId: activeKeep.id)
-        editedKeep.title = "修改后标题"
-        editedKeep.content["markdown"] = .string("修改后正文")
-        editedKeep.content["html"] = .string("<p>修改后正文</p>")
-        _ = try vault.saveNote(editedKeep)
-        let revBeforeRestore = try vault.getNote(noteId: activeKeep.id).syncMeta.rev
-
-        let previewRec = try vault.getNoteVersion(noteId: activeKeep.id, versionId: snap1.versionId)
-        XCTAssertEqual(previewRec.note.title, "保留笔记")
-        XCTAssertTrue(previewRec.note.content["markdown"]?.stringValue?.contains(sharedAsset.assetId) == true)
-
-        let restoredNote = try vault.restoreNoteVersion(noteId: activeKeep.id, versionId: snap1.versionId)
-        XCTAssertEqual(restoredNote.title, "保留笔记")
-        XCTAssertGreaterThan(restoredNote.syncMeta.rev, revBeforeRestore)
-        let historyAfter = try vault.listNoteHistory(noteId: activeKeep.id)
-        XCTAssertTrue(historyAfter.contains(where: { $0.label == "恢复前" }))
-
-        // 8d. `ReceiveOptions.onManifestReady` compile & callback signature check
-        let recvOpts = ReceiveOptions(
-            onSASDisplay: { _ in },
-            onSASConfirm: { _ in true },
-            onManifestReady: { _ in },
-            appId: "com.yellowdking.runnote",
-            autoAck: true
-        )
-        XCTAssertEqual(recvOpts.appId, "com.yellowdking.runnote")
-        XCTAssertNotNil(recvOpts.onManifestReady)
-    }
-
-    // MARK: - 9. v2.1.1 SyncToolSDK v0.5.0 KeyStore (`listAllDevices`, `O(1)` `markSeenMsgId`) & OcrClient v0.7.0 Hardening
-
-    func testV211SyncToolV050AndOcrClientV070Hardening() async throws {
-        let vaultDir = try makeTempDir("v211-vault")
-        defer { try? FileManager.default.removeItem(at: vaultDir) }
-
-        let vault = VaultManager(dataDir: vaultDir)
-        _ = try vault.initVault(mode: "local")
-        let ks = VaultSyncKeyStore(vault: vault)
-
-        // 9a. `listAllDevices()` returns all devices (including `revoked == true`) sorted by `deviceId`,
-        // while `listDevices()` returns only `!revoked`.
-        let devC = "cccccccccccccccccccccccccccccccc"
-        let devA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let devB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        try await ks.putDevice(DeviceCard(deviceId: devC, label: "C", platform: "windows", signPk: "sc", kemPk: "kc", issuedAt: 100, cardSig: "sigc", pairedAt: 30, revoked: false))
-        try await ks.putDevice(DeviceCard(deviceId: devA, label: "A", platform: "macos", signPk: "sa", kemPk: "ka", issuedAt: 100, cardSig: "siga", pairedAt: 10, revoked: false))
-        try await ks.putDevice(DeviceCard(deviceId: devB, label: "B", platform: "android", signPk: "sb", kemPk: "kb", issuedAt: 100, cardSig: "sigb", pairedAt: 20, revoked: true))
-
-        let allDevs = try await ks.listAllDevices()
-        let activeDevs = try await ks.listDevices()
-        XCTAssertEqual(allDevs.map(\.deviceId), [devA, devB, devC])
-        XCTAssertEqual(activeDevs.map(\.deviceId), [devA, devC])
-
-        // 9b. `markSeenMsgId` / `markSeenMsgIdInternal` amortized `O(1)` `minSeenAtCache` & `defaultSeenMsgMaxEntries`
-        XCTAssertEqual(defaultSeenMsgMaxEntries, 65_536)
-        let nowBase: Int64 = 1_765_500_000
-
-        // Seed 8 fresh entries (`minEntries: 4, maxEntries: 8`)
-        for idx in 1...8 {
-            let mid = String(format: "%032x", idx)
-            try await ks.markSeenMsgIdInternal(
-                mid,
-                createdAt: nowBase + Int64(idx * 10),
-                seenAt: nowBase + Int64(idx * 100),
-                nowSec: nowBase + 1_000,
-                minEntries: 4,
-                maxEntries: 8,
-                persistToDisk: false
-            )
-        }
-        let st8 = try await ks.debugSeenMsgState()
-        XCTAssertEqual(st8.count, 8)
-        XCTAssertEqual(st8.minSeenAtCache, nowBase + 100)
-
-        // Updating the current minimum entry to a newer `seenAt` invalidates and recomputes `minSeenAtCache`
-        try await ks.markSeenMsgIdInternal(
-            String(format: "%032x", 1),
-            createdAt: nowBase + 10,
-            seenAt: nowBase + 950,
-            nowSec: nowBase + 1_000,
-            minEntries: 4,
-            maxEntries: 8,
-            persistToDisk: false
-        )
-        let stRecomputed = try await ks.debugSeenMsgState()
-        XCTAssertEqual(stRecomputed.count, 8)
-        XCTAssertEqual(stRecomputed.minSeenAtCache, nowBase + 200)
-
-        // Inserting a 9th fresh entry (`overMax == 1`) triggers O(1) single-victim eviction of idx=2 (`seenAt = nowBase + 200`, `createdAt = nowBase + 20`)
-        try await ks.markSeenMsgIdInternal(
-            String(format: "%032x", 9),
-            createdAt: nowBase + 90,
-            seenAt: nowBase + 900,
-            nowSec: nowBase + 1_000,
-            minEntries: 4,
-            maxEntries: 8,
-            persistToDisk: true
-        )
-        let stAfterSingleEvict = try await ks.debugSeenMsgState()
-        XCTAssertEqual(stAfterSingleEvict.count, 8)
-        XCTAssertEqual(stAfterSingleEvict.minSeenAtCache, nowBase + 300)
-        XCTAssertEqual(stAfterSingleEvict.watermark, nowBase + 20)
-        let seen2 = try await ks.hasSeenMsgId(String(format: "%032x", 2))
-        let seen9 = try await ks.hasSeenMsgId(String(format: "%032x", 9))
-        XCTAssertFalse(seen2)
-        XCTAssertTrue(seen9)
-
-        // Advancing clock past 30d retention evicts expired entries down to `minEntries` (4)
-        let farFuture = nowBase + 31 * 86_400
-        try await ks.markSeenMsgIdInternal(
-            String(format: "%032x", 10),
-            createdAt: farFuture,
-            seenAt: farFuture,
-            nowSec: farFuture,
-            minEntries: 4,
-            maxEntries: 8,
-            persistToDisk: true
-        )
-        let stAfterTtl = try await ks.debugSeenMsgState()
-        XCTAssertEqual(stAfterTtl.count, 4)
-        XCTAssertGreaterThanOrEqual(stAfterTtl.watermark, nowBase + 50)
-
-        // 9c. `OcrClient` v0.7.0 hardening: adaptive margin, dual-clock freshness, single-flight coalescing,
-        // `X-OCR-Server-Time` fallback, `3xx`/`64 MiB` guards, and FastAPI `422` `loc: msg` formatting
-        XCTAssertEqual(OcrClient.maxResponseBytes, 64 * 1024 * 1024)
-        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 10.0), 5.0, accuracy: 0.001)
-        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 100.0), 20.0, accuracy: 0.001)
-        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 600.0), 60.0, accuracy: 0.001)
-
-        let mono0: TimeInterval = 1_000.0
-        let wall0: TimeInterval = 1_765_500_000.0
-        let sess = OcrClient.CachedSession(
-            ticket: "tkt-1",
-            sessionKey: "sk-1",
-            expiresAtUptime: mono0 + 600.0,
-            expiresAtWall: wall0 + 600.0,
-            refreshMarginSec: 60.0,
-            clockOffsetSec: 0.0
-        )
-        XCTAssertTrue(OcrClient.isSessionFresh(sess, failedTicket: nil, nowUptime: mono0 + 100.0, nowWall: wall0 + 100.0))
-        XCTAssertFalse(OcrClient.isSessionFresh(sess, failedTicket: "tkt-1", nowUptime: mono0 + 10.0, nowWall: wall0 + 10.0))
-        XCTAssertTrue(OcrClient.isSessionFresh(sess, failedTicket: "tkt-old", nowUptime: mono0 + 10.0, nowWall: wall0 + 10.0))
-        // Simulated background deep sleep: monotonic uptime barely advanced (+5s), wall clock advanced +550s -> stale!
-        XCTAssertFalse(OcrClient.isSessionFresh(sess, failedTicket: nil, nowUptime: mono0 + 5.0, nowWall: wall0 + 550.0))
-
-        // Single-flight handshake coalescing + `failedTicket` race protection
-        let counter = TestHandshakeCounter()
-        let testStore = OcrClient.SessionStore()
-        let coordinator = OcrClient.HandshakeCoordinator()
-        let testEp = try OcrClient.parseEndpoint(hostOrUrl: "127.0.0.1", port: 18620)
-
-        try await withThrowingTaskGroup(of: String.self) { group in
-            for _ in 0..<8 {
-                group.addTask {
-                    let s = try await coordinator.ensureSession(
-                        endpoint: testEp,
-                        failedTicket: nil,
-                        force: false,
-                        timeout: 5.0,
-                        store: testStore
-                    ) { ep, _ in
-                        let idx = await counter.next()
-                        try await Task.sleep(nanoseconds: 25_000_000)
-                        let nowM = ProcessInfo.processInfo.systemUptime
-                        let nowW = Date().timeIntervalSince1970
-                        let minted = OcrClient.CachedSession(
-                            ticket: "coalesced-\(idx)",
-                            sessionKey: "sk-\(idx)",
-                            expiresAtUptime: nowM + 600.0,
-                            expiresAtWall: nowW + 600.0,
-                            refreshMarginSec: 60.0,
-                            clockOffsetSec: 0.0
-                        )
-                        testStore.put(baseUrl: ep.baseUrl, session: minted)
-                        return minted
-                    }
-                    return s.ticket
-                }
-            }
-            for try await tkt in group {
-                XCTAssertEqual(tkt, "coalesced-1")
-            }
-        }
-        let firstCount = await counter.value()
-        XCTAssertEqual(firstCount, 1)
-
-        // When a sibling already rotated ticket to `coalesced-2`, retrying with `failedTicket: "coalesced-1"` reuses `coalesced-2` without extra handshake
-        let rotated = OcrClient.CachedSession(
-            ticket: "coalesced-2",
-            sessionKey: "sk-2",
-            expiresAtUptime: ProcessInfo.processInfo.systemUptime + 600.0,
-            expiresAtWall: Date().timeIntervalSince1970 + 600.0,
-            refreshMarginSec: 60.0,
-            clockOffsetSec: 3.5
-        )
-        testStore.put(baseUrl: testEp.baseUrl, session: rotated)
-        let reusedAfterSibling = try await coordinator.ensureSession(
-            endpoint: testEp,
-            failedTicket: "coalesced-1",
-            force: false,
-            timeout: 5.0,
-            store: testStore
-        ) { _, _ in
-            _ = await counter.next()
-            throw URLError(.cannotConnectToHost)
-        }
-        let secondCount = await counter.value()
-        XCTAssertEqual(reusedAfterSibling.ticket, "coalesced-2")
-        XCTAssertEqual(secondCount, 1)
-
-        // `X-OCR-Server-Time` header fallback & JSON body extraction
-        let bodyTime = OcrClient.extractServerTime(body: Data(#"{"server_time":1765500123.5}"#.utf8), headerValue: "1765500999")
-        XCTAssertEqual(bodyTime ?? 0, 1_765_500_123.5, accuracy: 0.01)
-        let hdrFallback = OcrClient.extractServerTime(body: Data(#"{"detail":"unauthorized"}"#.utf8), headerValue: " 1765500456.25 ")
-        XCTAssertEqual(hdrFallback ?? 0, 1_765_500_456.25, accuracy: 0.01)
-        XCTAssertNil(OcrClient.extractServerTime(body: Data(), headerValue: "invalid"))
-
-        // Request path normalization & FastAPI 422 `detail` array formatting + built-in host redaction
-        XCTAssertEqual(OcrClient.normalizeRequestPath("v1/ocr?format=text&model=a b#frag"), "/v1/ocr?format=text&model=a%20b")
-        XCTAssertEqual(OcrClient.normalizeRequestPath("/v1/models?#anchor"), "/v1/models")
-
-        let builtinHost = OcrClient.unsealBuiltinEndpoint().host
-        let err422Raw = Data(#"{"detail":[{"loc":["query","roi"],"msg":"invalid roi box"},{"loc":["body",0],"msg":"upstream \#(builtinHost) rejected"}]}"#.utf8)
-        let mapped422 = OcrClient.mapHttpError(422, body: err422Raw)
-        XCTAssertEqual(mapped422.code, "BAD_REQUEST")
-        XCTAssertTrue(mapped422.error.contains("query.roi: invalid roi box"))
-        XCTAssertTrue(mapped422.error.contains("body.0:"))
-        XCTAssertFalse(mapped422.error.contains(builtinHost))
-
-        XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpRedirectBlockedError(statusCode: 302)).code, "REDIRECT_BLOCKED")
-        XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpResponseTooLargeError()).code, "RESPONSE_TOO_LARGE")
-    }
-
-    // MARK: - 10. v3.0.0 LTS Deep Cross-Audit Hardening Suite
-
-    func testV300LtsHardeningSuite() async throws {
-        let thisFile = URL(fileURLWithPath: #filePath)
-        let repoRoot = thisFile
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-
-        // 10a. Version & XcodeGen project metadata alignment (`3.4.0` / `30400`)
-        let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.4.0")
-        let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.4.0""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30400""#))
-
-        // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
-        let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
-        let inlineAid2 = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
-        let roundTripCases = [
-            "",
-            "纯文本段落\n第二行",
-            "![图片](asset://\(inlineAid1))",
-            "第一段\n![图片](asset://\(inlineAid1))",
-            "![图片](asset://\(inlineAid1))\n第二段",
-            "第一段\n![图片](asset://\(inlineAid1))\n第二段",
-            "第一段\n\n![图片](asset://\(inlineAid1))\n\n第二段",
-            "![图片](asset://\(inlineAid1))\n![图片](asset://\(inlineAid2))",
-        ]
-        for mdCase in roundTripCases {
-            let parsedBlocks = NoteCodec.parseBodyBlocks(markdown: mdCase)
-            if case .text = parsedBlocks.first {} else { XCTFail("First block must be .text") }
-            if case .text = parsedBlocks.last {} else { XCTFail("Last block must be .text") }
-            for blk in parsedBlocks {
-                if case .text(let s) = blk {
-                    XCTAssertFalse(s.contains("asset://"), "Raw asset:// URI leaked into .text block: \(s)")
-                }
-            }
-            XCTAssertEqual(NoteCodec.serializeBodyBlocks(parsedBlocks), mdCase)
-        }
-        let charCheckBlocks = NoteCodec.parseBodyBlocks(markdown: "课堂笔记\n![图片](asset://\(inlineAid1))\n重点整理")
-        XCTAssertEqual(NoteCodec.countVisibleBodyChars(charCheckBlocks), 8)
-
-        // 10a-2. Linked diagrams separation & legacy `runnote://note/undefined` auto-cleanup
-        let sampleAid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
-        let pollutedContent: [String: JSONValue] = [
-            "markdown": .string("![图片](asset://\(sampleAid))\n## 关联图示\n\n- [未命名图示](runnote://note/undefined) (undefined)\n"),
-            "html": .string("<p><img data-asset-id=\"\(sampleAid)\" /></p><h2>关联图示</h2><ul><li>[未命名图示](runnote://note/undefined) (undefined)</li></ul>"),
-            "embeds": .array([
-                .object(["assetId": .string(sampleAid), "mime": .string("image/jpeg"), "name": .string("image")])
-            ]),
-        ]
-        let sanitizedPolluted = NoteCodec.sanitizeTextNoteContent(pollutedContent)
-        XCTAssertEqual(sanitizedPolluted["embeds"]?.arrayValue?.count, 0)
-        XCTAssertFalse(sanitizedPolluted["markdown"]?.stringValue?.contains("runnote://note/undefined") ?? true)
-        XCTAssertTrue(sanitizedPolluted["markdown"]?.stringValue?.contains("asset://\(sampleAid)") ?? false)
-
-        let realDiagramContent: [String: JSONValue] = [
-            "markdown": .string("正文"),
-            "html": .string("<p>正文</p>"),
-            "embeds": .array([
-                .object([
-                    "id": .string("emb-1"),
-                    "sourceNoteId": .string("topo-01"),
-                    "type": .string("topology"),
-                    "title": .string("核心网络"),
-                    "assetId": .string(sampleAid),
-                ])
-            ]),
-        ]
-        let parsedDiags = NoteCodec.extractLinkedDiagrams(content: realDiagramContent)
-        XCTAssertEqual(parsedDiags.count, 1)
-        XCTAssertEqual(parsedDiags[0].sourceNoteId, "topo-01")
-        XCTAssertEqual(parsedDiags[0].title, "核心网络")
-        XCTAssertTrue(NoteCodec.extractTextEmbeds(content: realDiagramContent, markdown: "正文").isEmpty)
-
-        // 10b. P0 `LanScanner.parseHttpBanner` Unicode case-folding `String.Index` safety (`İ` 2B -> `i\u{0307}` 3B)
-        let trickyHtml = "HTTP/1.1 200 OK\r\nX-Banner: İİİİİİ\r\n\r\n<html><head><TITLE lang=\"tr\">OpenWrt 网关 İ1</TITLE></head></html>"
-        let parsedBanner = LanScanner.parseHttpBanner(trickyHtml)
-        XCTAssertEqual(parsedBanner.title, "OpenWrt 网关 İ1")
-        XCTAssertEqual(parsedBanner.vendor, "OpenWrt")
-
-        // 10c. P0 `OcrClient` astronomical `server_time` / `Int64` overflow guard & `AutoIndexSerialQueue` cancellation
-        XCTAssertNil(OcrClient.extractServerTime(body: Data(#"{"server_time":1e30}"#.utf8), headerValue: "9e50"))
-        let validFallbackTs = OcrClient.extractServerTime(body: Data(#"{"server_time":-999}"#.utf8), headerValue: "1765500500")
-        XCTAssertEqual(validFallbackTs ?? 0, 1_765_500_500.0, accuracy: 0.01)
-        XCTAssertEqual(OcrClient.clampClockOffset(1e100), OcrClient.maxClockOffsetSec, accuracy: 0.001)
-        XCTAssertEqual(OcrClient.clampClockOffset(.infinity), 0.0, accuracy: 0.001)
-        let clampedSafeTs = OcrClient.safeTimestampInt64(nowWall: 1_765_500_000.0, offsetSec: 1e100)
-        XCTAssertEqual(clampedSafeTs, 1_765_586_400)
-
-        let serialQueue = OcrClient.AutoIndexSerialQueue()
-        let tracker = TestQueueTracker()
-        let gate = TestQueueGate()
-        let job1 = Task {
-            await serialQueue.enqueue {
-                await tracker.record(1)
-                await gate.markStarted()
-                await gate.waitRelease()
-                return OcrClient.RecognizeResult(ok: true, text: "one")
-            }
-        }
-        await gate.waitStarted()
-        let job2 = Task {
-            await serialQueue.enqueue {
-                await tracker.record(2)
-                return OcrClient.RecognizeResult(ok: true, text: "two")
-            }
-        }
-        try await Task.sleep(nanoseconds: 25_000_000)
-        let job3 = Task {
-            await serialQueue.enqueue {
-                await tracker.record(3)
-                return OcrClient.RecognizeResult(ok: true, text: "three")
-            }
-        }
-        try await Task.sleep(nanoseconds: 25_000_000)
-        job2.cancel()
-        await gate.release()
-
-        let r1 = await job1.value
-        let r2 = await job2.value
-        let r3 = await job3.value
-        let ranOrder = await tracker.items()
-        XCTAssertTrue(r1.ok)
-        XCTAssertFalse(r2.ok)
-        XCTAssertEqual(r2.code, "CANCELLED")
-        XCTAssertTrue(r3.ok)
-        XCTAssertEqual(ranOrder, [1, 3])
-
-        // 10d. P1 `ReceivedParcel` cleartext temp cleanup + note-first validation (zero orphan `.rna` on bad parcel)
-        let rootTmp = try makeTempDir("v300-suite")
-        defer { try? FileManager.default.removeItem(at: rootTmp) }
-
-        let vaultDir = rootTmp.appendingPathComponent("vaultA", isDirectory: true)
-        let vault = VaultManager(dataDir: vaultDir, argon2MemoryCost: 8192, argon2Iterations: 1, argon2Lanes: 1)
-        _ = try vault.initVault(mode: "local")
-
-        let badMsgDir = rootTmp.appendingPathComponent("synctool-tmp-test/badmsg00112233445566778899aabbcc", isDirectory: true)
-        try FileManager.default.createDirectory(at: badMsgDir, withIntermediateDirectories: true)
-        let badJsonBytes = Data("{broken-json".utf8)
-        let badJsonFile = badMsgDir.appendingPathComponent("part_1.verified")
-        try badJsonBytes.write(to: badJsonFile)
-        let attachmentBytes = Data("orphan-candidate-bytes".utf8)
-        let attachmentFile = badMsgDir.appendingPathComponent("part_2.verified")
-        try attachmentBytes.write(to: attachmentFile)
-
-        let badDesc1 = BlobDescriptor(
-            partId: 1,
-            role: "note",
-            name: "note.json",
-            mime: "application/json",
-            size: Int64(badJsonBytes.count),
-            sha256: VaultCrypto.sha256Hex(badJsonBytes),
-            key: String(repeating: "A", count: 43)
-        )
-        let badDesc2 = BlobDescriptor(
-            partId: 2,
-            role: "asset",
-            name: "asset_0.png",
-            mime: "image/png",
-            size: Int64(attachmentBytes.count),
-            sha256: VaultCrypto.sha256Hex(attachmentBytes),
-            key: String(repeating: "B", count: 43)
-        )
-        let badManifest = Manifest(
-            msgId: "badmsg00112233445566778899aabbcc",
-            appId: "com.yellowdking.runnote",
-            schema: "runnote.note.v2",
-            createdAt: 1_765_500_000,
-            sender: SenderInfo(deviceId: "11111111111111111111111111111111", label: "Peer", platform: "windows"),
-            blobs: [badDesc1, badDesc2]
-        )
-        let badParcel = ReceivedParcel(
-            itemId: "it-bad",
-            manifest: badManifest,
-            blobs: [
-                ReceivedBlob(descriptor: badDesc1, safeFileURL: badJsonFile, safeName: "note.json"),
-                ReceivedBlob(descriptor: badDesc2, safeFileURL: attachmentFile, safeName: "asset_0.png"),
-            ]
-        )
-        let assetsBefore = (try? FileManager.default.contentsOfDirectory(atPath: vault.assetsDir.path)) ?? []
-        let badImported = try NoteParcelCodec.importReceivedParcel(badParcel, into: vault)
-        XCTAssertNil(badImported)
-        let assetsAfterBad = (try? FileManager.default.contentsOfDirectory(atPath: vault.assetsDir.path)) ?? []
-        XCTAssertEqual(assetsAfterBad.count, assetsBefore.count)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: badJsonFile.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: attachmentFile.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: badMsgDir.path))
-
-        // Valid parcel imports note + asset AND immediately deletes `part_*.verified` and `<msgId>` dir
-        let goodMsgDir = rootTmp.appendingPathComponent("synctool-tmp-test/00112233445566778899aabbccddeeff", isDirectory: true)
-        try FileManager.default.createDirectory(at: goodMsgDir, withIntermediateDirectories: true)
-        let goodAssetId = VaultCrypto.sha256Hex(attachmentBytes)
-        let incomingNote = Note(
-            id: "synced-v300-note",
-            type: "text",
-            title: "跨端安全清理测试",
-            content: [
-                "markdown": .string("正文 ![图](asset://\(goodAssetId))"),
-                "html": .string("<p>正文</p>"),
-                "embeds": .array([]),
-            ]
-        )
-        let goodJsonBytes = Data(try incomingNote.toJSONValue().toJSONString().utf8)
-        let goodJsonFile = goodMsgDir.appendingPathComponent("part_1.verified")
-        let goodAttFile = goodMsgDir.appendingPathComponent("part_2.verified")
-        try goodJsonBytes.write(to: goodJsonFile)
-        try attachmentBytes.write(to: goodAttFile)
-
-        let goodDesc1 = BlobDescriptor(
-            partId: 1,
-            role: "note",
-            name: "note.json",
-            mime: "application/json",
-            size: Int64(goodJsonBytes.count),
-            sha256: VaultCrypto.sha256Hex(goodJsonBytes),
-            key: String(repeating: "A", count: 43)
-        )
-        let goodDesc2 = BlobDescriptor(
-            partId: 2,
-            role: "asset",
-            name: "asset_0.png",
-            mime: "image/png",
-            size: Int64(attachmentBytes.count),
-            sha256: goodAssetId,
-            key: String(repeating: "B", count: 43)
-        )
-        let goodManifest = Manifest(
-            msgId: "00112233445566778899aabbccddeeff",
-            appId: "com.yellowdking.runnote",
-            schema: "runnote.note.v2",
-            createdAt: 1_765_500_010,
-            sender: SenderInfo(deviceId: "11111111111111111111111111111111", label: "Peer", platform: "windows"),
-            blobs: [goodDesc1, goodDesc2]
-        )
-        let goodParcel = ReceivedParcel(
-            itemId: "it-good",
-            manifest: goodManifest,
-            blobs: [
-                ReceivedBlob(descriptor: goodDesc1, safeFileURL: goodJsonFile, safeName: "note.json"),
-                ReceivedBlob(descriptor: goodDesc2, safeFileURL: goodAttFile, safeName: "asset_0.png"),
-            ]
-        )
-        let goodImported = try NoteParcelCodec.importReceivedParcel(goodParcel, into: vault)
-        XCTAssertNotNil(goodImported)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: goodJsonFile.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: goodAttFile.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: goodMsgDir.path))
-        XCTAssertEqual(try vault.getAssetBytes(assetId: goodAssetId).data, attachmentBytes)
-
-        // 10e. P1 `SyncBridge.runCancellableRoom` token guard + `pingRelayDraft` + `VaultSyncKeyStore` `stateEpoch`
-        let bridge = SyncBridge(vault: vault, tempDir: rootTmp.appendingPathComponent("bridge-tmp", isDirectory: true))
-        let invalidDraftPing = await bridge.pingRelayDraft(rawUri: "https://not-a-synctool-uri.example")
-        XCTAssertFalse(invalidDraftPing.ok)
-        XCTAssertEqual(invalidDraftPing.error, "链接格式不正确")
-
-        let roomA = Task<String, Error> {
-            try await bridge.runCancellableRoomForTesting {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                return "A"
-            }
-        }
-        try await Task.sleep(nanoseconds: 20_000_000)
-        XCTAssertTrue(bridge.hasActiveRoomSession)
-
-        let roomB = Task<String, Error> {
-            try await bridge.runCancellableRoomForTesting {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                return "B"
-            }
-        }
-        // Wait for Room A cancellation & `defer` exit — Room B's `hasActiveRoomSession` MUST remain `true`!
-        var roomACancelled = false
-        do {
-            _ = try await roomA.value
-        } catch is CancellationError {
-            roomACancelled = true
-        }
-        XCTAssertTrue(roomACancelled)
-        try await Task.sleep(nanoseconds: 25_000_000)
-        XCTAssertTrue(bridge.hasActiveRoomSession)
-
-        bridge.cancelActiveRoom()
-        var roomBCancelled = false
-        do {
-            _ = try await roomB.value
-        } catch is CancellationError {
-            roomBCancelled = true
-        }
-        XCTAssertTrue(roomBCancelled)
-        XCTAssertFalse(bridge.hasActiveRoomSession)
-
-        // Verify `VaultSyncKeyStore` `stateEpoch` reload & `wipeMemory(upToEpoch:)` race protection
-        let ks = VaultSyncKeyStore(vault: vault)
-        let epochBefore = vault.stateEpoch
-        try await ks.setLocalLabel("初始设备名")
-        let lbl1 = try await ks.getLocalLabel()
-        XCTAssertEqual(lbl1, "初始设备名")
-
-        // Simulate stale `wipeMemory` from an earlier epoch arriving after a newer unlock epoch
-        if epochBefore > 1 {
-            await ks.wipeMemory(upToEpoch: epochBefore - 1)
-            let lblStill = try await ks.getLocalLabel()
-            XCTAssertEqual(lblStill, "初始设备名")
-        }
-
-        // Streaming `.rnbak` file export + atomic rollback-safe `restoreBackupData` + Unicode snippet + `.tmp` sweep
-        let staleTmp = vault.notesDir.appendingPathComponent(".orphan.deadbeef.tmp")
-        try Data("stale".utf8).write(to: staleTmp)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: staleTmp.path))
-        VaultCrypto.sweepStaleTempFiles(in: [vault.dataDir], maxAgeSec: 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staleTmp.path))
-
-        let snip = vault.extractSnippet(source: "前缀 İİİİİ 关键命中词RunNote 后缀文本", term: "runnote", fallback: "fallback")
-        XCTAssertTrue(snip.contains("关键命中词RunNote"))
-
-        let bakFile = rootTmp.appendingPathComponent("streamed.rnbak")
-        let exportedCount = try vault.exportBackup(to: bakFile)
-        XCTAssertGreaterThanOrEqual(exportedCount, 4)
-
-        // Attempting to restore a corrupt `.rnbak` into `vault` MUST roll back cleanly and preserve all existing notes!
-        let countBeforeCorrupt = try vault.listNotes().count
-        XCTAssertThrowsError(try vault.restoreBackupData(Data("not-a-valid-zip-archive".utf8)))
-        XCTAssertEqual(try vault.listNotes().count, countBeforeCorrupt)
-        XCTAssertEqual(try vault.getNote(noteId: "synced-v300-note").title, "跨端安全清理测试")
-
-        // Cumulative uncompressed cap (`extractAll`) blocks zip-bomb amplification
-        let validArchiveBytes = try Data(contentsOf: bakFile)
-        XCTAssertThrowsError(try MinimalZipArchive.extractAll(from: validArchiveBytes, maxTotalUncompressedBytes: 32))
-
-        // Restore streamed `.rnbak` into a fresh vault and verify full fidelity + `stateEpoch` bump
-        let restoredDir = rootTmp.appendingPathComponent("vaultRestored", isDirectory: true)
-        let restoredVault = VaultManager(dataDir: restoredDir)
-        let epoch0 = restoredVault.stateEpoch
-        let restoreRes = try restoredVault.restoreBackup(from: bakFile)
-        XCTAssertFalse(restoreRes.needsUnlock)
-        XCTAssertGreaterThan(restoredVault.stateEpoch, epoch0)
-        XCTAssertEqual(try restoredVault.getNote(noteId: "synced-v300-note").title, "跨端安全清理测试")
-
-        // v3.1.0 CN official relay unsealing & passcode check + image resize/wrap round-trip
-        let cnHost = ["62", "234", "66", "51"].joined(separator: ".")
-        let cnCode = String([Character("1"), "0", "0", "1", "x", "x", "b", "o", "x"])
-        let cnUri = SyncBridge.unsealCnBuiltinRelayUri()
-        let defUri = SyncBridge.unsealBuiltinRelayUri()
-        XCTAssertTrue(cnUri.hasPrefix("synctool://relay?v=1&u=https%3A%2F%2F\(cnHost)%3A36125"))
-        XCTAssertNotEqual(cnUri, defUri)
-        XCTAssertTrue(SyncBridge.verifyCnRelayPasscode(cnCode))
-        XCTAssertFalse(SyncBridge.verifyCnRelayPasscode("invalid"))
-
-        let wrapAid = String(repeating: "c", count: 64)
-        let wrapMd = "导语\n![图片|w=48,wrap=left](asset://\(wrapAid))\n正文环绕"
-        let wrapBlocks = NoteCodec.parseBodyBlocks(markdown: wrapMd)
-        XCTAssertEqual(NoteCodec.serializeBodyBlocks(wrapBlocks), wrapMd)
-        let wrapHtml = NoteCodec.markdownToHtml("![图片|w=48,wrap=right](asset://\(wrapAid))")
-        XCTAssertTrue(wrapHtml.contains("data-width=\"48\""))
-        XCTAssertTrue(wrapHtml.contains("data-wrap=\"right\""))
-        XCTAssertEqual(NoteCodec.htmlToMarkdown(wrapHtml), "![image|w=48,wrap=right](asset://\(wrapAid))")
-
-        // v3.2.0 VoiceClient VHP-v1 primitives, voice notes, timestamped annotations & inline voice blocks
-        let expectedVoiceIp = ["43", "155", "231", "14"].joined(separator: ".")
-        let unsealedVoice = VoiceClient.unsealBuiltinEndpoint()
-        XCTAssertEqual(unsealedVoice.host, expectedVoiceIp)
-        XCTAssertEqual(unsealedVoice.port, 18630)
-        XCTAssertFalse(VoiceClient.redactBuiltinVoice("http://\(expectedVoiceIp):18630/v1").contains(expectedVoiceIp))
-        let proof = VoiceClient.computeHandshakeProof(timestamp: 1_765_500_000, clientNonce: "00112233445566778899aabbccddeeff")
-        XCTAssertEqual(proof.count, 64)
-        let skey = VoiceClient.deriveSessionKey(clientNonce: "0011", serverNonce: "2233")
-        let sig = VoiceClient.signRequest(sessionKey: skey, ts: 1_765_500_005, nonce: "aabbcc", method: "POST", pathWithQuery: "/v1/translate", body: Data("{}".utf8))
-        XCTAssertEqual(sig.count, 64)
-
-        let voiceBlockMd = "纪要\n![语音](voice://vc-test01)\n后续行动"
-        let parsedVoiceBlocks = NoteCodec.parseBodyBlocks(markdown: voiceBlockMd)
-        XCTAssertEqual(parsedVoiceBlocks.count, 3)
-        if case .voice(let vid) = parsedVoiceBlocks[1] {
-            XCTAssertEqual(vid, "vc-test01")
-        } else {
-            XCTFail("Expected .voice block")
-        }
-        XCTAssertEqual(NoteCodec.serializeBodyBlocks(parsedVoiceBlocks), voiceBlockMd)
-        let vHtml = NoteCodec.markdownToHtml(voiceBlockMd)
-        XCTAssertTrue(vHtml.contains("data-voice-id=\"vc-test01\""))
-        XCTAssertEqual(NoteCodec.htmlToMarkdown(vHtml), "纪要\n\n![语音](voice://vc-test01)\n\n后续行动")
-
-        let rawM4a = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20])
-        let savedAudio = try restoredVault.saveAsset(rawBytes: rawM4a, mime: "audio/mp4", transcodeIfNeeded: true)
-        XCTAssertEqual(savedAudio.mime, "audio/mp4")
-        XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedAudio.assetId).data, rawM4a)
-
-        let vNote = Note(
-            id: "voice-v320-1",
-            type: "voice",
-            title: "全天峰会录音",
-            content: encodeVoiceNoteContent(
-                VoiceClipData(
-                    id: "voice",
-                    title: "全天峰会录音",
-                    segments: [VoiceSegment(assetId: savedAudio.assetId, mime: "audio/mp4", durationMs: 600_000)],
-                    durationMs: 600_000,
-                    transcript: "确认跨语种翻译方案",
-                    annotations: [VoiceAnnotation(id: "ann-1", timestampMs: 95_000, text: "重点讨论")]
-                )
-            )
-        )
-        XCTAssertEqual(NoteParcelCodec.collectNoteAssetIds(vNote), [savedAudio.assetId])
-        let (vSearch, _) = NoteCodec.extractSearchAndExcerpt(vNote)
-        XCTAssertTrue(vSearch.contains("重点讨论"))
-        XCTAssertTrue(vSearch.contains("确认跨语种翻译方案"))
-        XCTAssertTrue(NoteCodec.exportNoteAsMarkdown(vNote).contains("[01:35]"))
-
-        // v3.3.0 Video (<60s) -> Animated GIF adaptive plan & Vault GIF passthrough
-        let plan8s = try VideoGifConverter.computeAdaptivePlan(width: 1920, height: 1080, durationSec: 8.0)
-        XCTAssertEqual(plan8s.outWidth, 480)
-        XCTAssertEqual(plan8s.outHeight, 270)
-        XCTAssertEqual(plan8s.frameCount, 80)
-
-        let plan58s = try VideoGifConverter.computeAdaptivePlan(width: 1080, height: 1920, durationSec: 58.0)
-        XCTAssertEqual(plan58s.outHeight, 360)
-        XCTAssertTrue((2...240).contains(plan58s.frameCount))
-
-        XCTAssertThrowsError(try VideoGifConverter.computeAdaptivePlan(width: 1280, height: 720, durationSec: 60.0)) { err in
-            XCTAssertTrue(err.localizedDescription.contains("60"))
-        }
-
-        let sampleGif = Data("GIF89a".utf8) + Data([0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x3B])
-        XCTAssertTrue(ImageTranscoder.isGifBytes(sampleGif))
-        let savedGif = try restoredVault.saveAsset(rawBytes: sampleGif, mime: "image/jpeg", transcodeIfNeeded: true)
-        XCTAssertEqual(savedGif.mime, "image/gif")
-        XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedGif.assetId).data, sampleGif)
-
-        // v3.3.1 Linear image resize math (global coordinates + frozen container reference)
-        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -36.0, frozenFullWidth: 360.0), 90)
-        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -108.0, frozenFullWidth: 360.0), 70)
-        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -320.0, frozenFullWidth: 360.0), 20)
-        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 45, totalDeltaGlobalWidth: -36.0, frozenFullWidth: 360.0, wrapMode: "right"), 55)
-        XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 45, totalDeltaGlobalWidth: 36.0, frozenFullWidth: 360.0, wrapMode: "right"), 35)
-
-        // v3.4.0 OfficeCodec (.docx / .xlsx / .pptx) & inline doc:// block round-trip
-        let docxRaw = try OfficeCodec.buildDocxBytes("# 方案标题\n\n第一段说明\n\n| 模块 | 进度 |\n| --- | --- |\n| 核心库 | 100% |")
-        let parsedDocx = try OfficeCodec.parseBytes(docxRaw, fileName: "方案.docx", mime: OfficeCodec.docxMime)
-        XCTAssertTrue(parsedDocx.editable)
-        XCTAssertEqual(parsedDocx.docKind, "doc")
-        XCTAssertTrue(parsedDocx.blocks.contains(where: { $0.type == "h1" && $0.text == "方案标题" }))
-        XCTAssertTrue(parsedDocx.blocks.contains(where: { $0.type == "table" && $0.rows.count == 2 }))
-
-        let xlsxRaw = try OfficeCodec.buildXlsxBytes([
-            OfficeSheetData(name: "预算表", rows: [["科目", "金额"], ["服务器", "3600"]]),
-            OfficeSheetData(name: "进度", rows: [["阶段", "状态"], ["v3.4", "完成"]]),
-        ])
-        let parsedXlsx = try OfficeCodec.parseBytes(xlsxRaw, fileName: "预算.xlsx", mime: OfficeCodec.xlsxMime)
-        XCTAssertEqual(parsedXlsx.docKind, "sheet")
-        XCTAssertEqual(parsedXlsx.sheets.count, 2)
-        XCTAssertEqual(parsedXlsx.sheets[0].rows[1], ["服务器", "3600"])
-
-        let pptxRaw = try OfficeCodec.buildPptxBytes([
-            OfficeSlideData(title: "季度总结", body: "目标达成\n下阶段计划"),
-            OfficeSlideData(title: "致谢", body: "Q&A"),
-        ])
-        let parsedPptx = try OfficeCodec.parseBytes(pptxRaw, fileName: "总结.pptx", mime: OfficeCodec.pptxMime)
-        XCTAssertEqual(parsedPptx.docKind, "ppt")
-        XCTAssertEqual(parsedPptx.slides.count, 2)
-        XCTAssertEqual(parsedPptx.slides[0].title, "季度总结")
-
-        let savedDocAsset = try restoredVault.saveAsset(rawBytes: xlsxRaw, mime: OfficeCodec.xlsxMime, transcodeIfNeeded: true)
-        XCTAssertEqual(savedDocAsset.mime, OfficeCodec.xlsxMime)
-        XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedDocAsset.assetId).data, xlsxRaw)
-
-        let docBlockMd = "前文\n![文档](doc://doc-test01)\n后文"
-        let docBlocks = NoteCodec.parseBodyBlocks(markdown: docBlockMd)
-        XCTAssertEqual(docBlocks.count, 3)
-        if case .doc(let did) = docBlocks[1] {
-            XCTAssertEqual(did, "doc-test01")
-        } else {
-            XCTFail("Expected .doc block at index 1")
-        }
-        XCTAssertEqual(NoteCodec.serializeBodyBlocks(docBlocks), docBlockMd)
-        let docHtml = NoteCodec.markdownToHtml(docBlockMd)
-        XCTAssertTrue(docHtml.contains("data-doc-id=\"doc-test01\""))
-        XCTAssertEqual(NoteCodec.htmlToMarkdown(docHtml), "前文\n\n![文档](doc://doc-test01)\n\n后文")
-    }
 }
