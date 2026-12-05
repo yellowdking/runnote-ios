@@ -142,7 +142,12 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
 
     func getRelayConfig() throws -> (mode: SyncBridge.RelayMode, customUri: String, label: String, deviceCount: Int, deviceId: String) {
         try ensureLoaded()
-        let mode: SyncBridge.RelayMode = (state.relayMode == "custom") ? .custom : .builtin
+        let mode: SyncBridge.RelayMode
+        switch state.relayMode {
+        case "custom": mode = .custom
+        case "builtin_cn": mode = .builtinCn
+        default: mode = .builtin
+        }
         let label = (state.localLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? SyncBridge.defaultDeviceLabel
         let activeCount = state.devices.values.filter { !$0.revoked }.count
         let devId: String

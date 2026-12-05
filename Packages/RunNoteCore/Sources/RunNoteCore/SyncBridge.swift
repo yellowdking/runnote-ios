@@ -7,6 +7,7 @@ import SyncToolSDK
 public final class SyncBridge: @unchecked Sendable {
     public enum RelayMode: String, Codable, Sendable {
         case builtin
+        case builtinCn = "builtin_cn"
         case custom
     }
 
@@ -164,6 +165,7 @@ public final class SyncBridge: @unchecked Sendable {
 
     private static let builtinAppId = Data("com.yellowdking.runnote".utf8)
     private static let builtinRelayDomain = Data("runnote:builtin-relay:v1".utf8)
+    private static let builtinCnRelayDomain = Data("runnote:builtin-relay-cn:v1".utf8)
     private static let builtinRelaySealedHex =
         "cfedaa5c6277ab54cfead09855a52b7dbcc45216bf7fdf988928a66125594e0c" +
         "bbdb79883aec9abe9efdc876452a7ddf537d06d34f5365aefa3445b08319c140" +
@@ -171,6 +173,14 @@ public final class SyncBridge: @unchecked Sendable {
         "e16314805413dd191564cadcf16d8ea9a8f7bfedf697e91ae87500cd7bce132f" +
         "7a8088ec4c2ec62290a460d24beeda6b8a7cc2bcb897c41b5178e766e8e11b89" +
         "a880d834432e5e13efdc7996eb"
+    private static let builtinCnRelaySealedHex =
+        "a0b3d70855f8a936e8f3f5045d81f100c56d3110c9bb284749f5e7d70e6d67a8" +
+        "17689f017a429b8d3ffe94b04beb9d8aade48ab1208b831186d0c32ead4a5f36" +
+        "befa298100922ba79ede42f3caa6521eb74486b12d0cc91a659efabedd2bd317" +
+        "44e1ce81275be6d38de4a68cde30fee5701f71e6001004e34777dc83f02f3277" +
+        "664f48f6ea7a87d003fb55c60e6f54da86314e1040153e6a91e26d9a95ae7b8c" +
+        "c1224b3ce412aa472f3afe89"
+    private static let cnRelayPassSha256 = "3653351a69ff17d6cc59561cc83999e5e727b8d65a900def8baf079d3a64328a"
 
     private static let relayExtractRegex = try! NSRegularExpression(pattern: #"synctool://relay[^\s"'`<>|;]+"#, options: [.caseInsensitive])
     private static let pairExtractRegex = try! NSRegularExpression(pattern: #"synctool://(?:pair|oneshot)[^\s"'`<>|;]+"#, options: [.caseInsensitive])
@@ -257,14 +267,14 @@ public final class SyncBridge: @unchecked Sendable {
 
     // MARK: - Sealed Built-in Relay Unsealing
 
-    internal static func unsealBuiltinRelayUri() -> String {
-        guard let raw = hexDecode(builtinRelaySealedHex), !raw.isEmpty else { return "" }
+    private static func unsealRelayWithDomain(hex: String, domain: Data) -> String {
+        guard let raw = hexDecode(hex), !raw.isEmpty else { return "" }
         var stream = Data()
         var ctr: UInt32 = 0
         let symKey = SymmetricKey(data: builtinAppId)
         while stream.count < raw.count {
             var ctrBE = ctr.bigEndian
-            var msg = Data(builtinRelayDomain)
+            var msg = Data(domain)
             Swift.withUnsafeBytes(of: &ctrBE) { msg.append(contentsOf: $0) }
             let mac = HMAC<SHA256>.authenticationCode(for: msg, using: symKey)
             stream.append(contentsOf: mac)
@@ -272,7 +282,27 @@ public final class SyncBridge: @unchecked Sendable {
         }
         var out = [UInt8](repeating: 0, count: raw.count)
         for i in 0..<raw.count { out[i] = raw[i] ^ stream[i] }
-        return (String(bytes: out, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = (String(bytes: out, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.lowercased().hasPrefix("synctool://relay") ? s : ""
+    }
+
+    internal static func unsealBuiltinRelayUri() -> String {
+        unsealRelayWithDomain(hex: builtinRelaySealedHex, domain: builtinRelayDomain)
+    }
+
+    internal static func unsealCnBuiltinRelayUri() -> String {
+        unsealRelayWithDomain(hex: builtinCnRelaySealedHex, domain: builtinCnRelayDomain)
+    }
+
+    public static func verifyCnRelayPasscode(_ raw: String) -> Bool {
+        let cand = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cand.isEmpty else { return false }
+        let digest = SHA256.hash(data: Data("runnote:cn-relay:\(cand)".utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        guard hex.count == cnRelayPassSha256.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(hex.utf8, cnRelayPassSha256.utf8) { diff |= (a ^ b) }
+        return diff == 0
     }
 
     public static var hasBuiltinRelay: Bool {
@@ -347,12 +377,18 @@ public final class SyncBridge: @unchecked Sendable {
         }
 
         let targetUri: String
-        if cfg.mode == .custom {
+        switch cfg.mode {
+        case .custom:
             guard !cfg.customUri.isEmpty else {
                 throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置自定义中继")
             }
             targetUri = cfg.customUri
-        } else {
+        case .builtinCn:
+            targetUri = Self.unsealCnBuiltinRelayUri()
+            guard !targetUri.isEmpty else {
+                throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置同步中继")
+            }
+        case .builtin:
             targetUri = Self.unsealBuiltinRelayUri()
             guard !targetUri.isEmpty else {
                 throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置同步中继")
@@ -471,15 +507,22 @@ public final class SyncBridge: @unchecked Sendable {
                 deviceId: "",
                 deviceCount: 0,
                 configured: hasBuiltin,
-                statusText: hasBuiltin ? "官方默认中继" : "未配置中继"
+                statusText: hasBuiltin ? "官方中继" : "未配置中继"
             )
         }
         let customSet = !cfg.customUri.isEmpty
-        let configured = (cfg.mode == .builtin) ? hasBuiltin : customSet
+        let hasCn = !Self.unsealCnBuiltinRelayUri().isEmpty
+        let configured: Bool
         let statusText: String
-        if cfg.mode == .builtin {
-            statusText = hasBuiltin ? "官方默认中继" : "未配置中继"
-        } else {
+        switch cfg.mode {
+        case .builtinCn:
+            configured = hasCn
+            statusText = hasCn ? "真·官方中继" : "未配置中继"
+        case .builtin:
+            configured = hasBuiltin
+            statusText = hasBuiltin ? "官方中继" : "未配置中继"
+        case .custom:
+            configured = customSet
             statusText = customSet ? "自定义中继" : "未配置自定义中继"
         }
         return RelayStatus(
@@ -507,6 +550,29 @@ public final class SyncBridge: @unchecked Sendable {
             return res
         } catch {
             let mapped = Self.mapError(error, fallback: "切换默认中继失败")
+            return RelayPingResult(ok: false, error: mapped.message)
+        }
+    }
+
+    public func useCnBuiltinRelay(passcode: String, deviceLabel: String = "") async -> RelayPingResult {
+        guard Self.verifyCnRelayPasscode(passcode) else {
+            return RelayPingResult(ok: false, error: "口令错误")
+        }
+        guard !Self.unsealCnBuiltinRelayUri().isEmpty else {
+            return RelayPingResult(ok: false, error: "未内置中继")
+        }
+        do {
+            let prevLabel = ((try? await keyStore.getLocalLabel()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            try await keyStore.setRelayMode(mode: .builtinCn, customUri: "", deviceLabel: deviceLabel)
+            let nextLabel = ((try? await keyStore.getLocalLabel()) ?? Self.defaultDeviceLabel).trimmingCharacters(in: .whitespacesAndNewlines)
+            await invalidateCachedClient()
+            let res = await ping()
+            if res.ok && !nextLabel.isEmpty && nextLabel != prevLabel {
+                Task { await self.broadcastDeviceRenameBestEffort(newLabel: nextLabel) }
+            }
+            return res
+        } catch {
+            let mapped = Self.mapError(error, fallback: "切换中继失败")
             return RelayPingResult(ok: false, error: mapped.message)
         }
     }

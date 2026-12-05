@@ -59,7 +59,7 @@ public struct OcrConfig: Codable, Sendable, Equatable {
         if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" {
             return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置自定义中继" : "自定义中继"
         }
-        return "官方默认中继"
+        return "官方中继"
     }
 
     public init(mode: String = "builtin", host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true) {

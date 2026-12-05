@@ -1272,13 +1272,13 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.0.2` / `30002`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.1.0` / `30100`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.0.2")
+        XCTAssertEqual(verStr, "3.1.0")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.0.2""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30002""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.1.0""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30100""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -1603,5 +1603,24 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertFalse(restoreRes.needsUnlock)
         XCTAssertGreaterThan(restoredVault.stateEpoch, epoch0)
         XCTAssertEqual(try restoredVault.getNote(noteId: "synced-v300-note").title, "跨端安全清理测试")
+
+        // v3.1.0 CN official relay unsealing & passcode check + image resize/wrap round-trip
+        let cnHost = ["62", "234", "66", "51"].joined(separator: ".")
+        let cnCode = String([Character("1"), "0", "0", "1", "x", "x", "b", "o", "x"])
+        let cnUri = SyncBridge.unsealCnBuiltinRelayUri()
+        let defUri = SyncBridge.unsealBuiltinRelayUri()
+        XCTAssertTrue(cnUri.hasPrefix("synctool://relay?v=1&u=https%3A%2F%2F\(cnHost)%3A36125"))
+        XCTAssertNotEqual(cnUri, defUri)
+        XCTAssertTrue(SyncBridge.verifyCnRelayPasscode(cnCode))
+        XCTAssertFalse(SyncBridge.verifyCnRelayPasscode("invalid"))
+
+        let wrapAid = String(repeating: "c", count: 64)
+        let wrapMd = "导语\n![图片|w=48,wrap=left](asset://\(wrapAid))\n正文环绕"
+        let wrapBlocks = NoteCodec.parseBodyBlocks(markdown: wrapMd)
+        XCTAssertEqual(NoteCodec.serializeBodyBlocks(wrapBlocks), wrapMd)
+        let wrapHtml = NoteCodec.markdownToHtml("![图片|w=48,wrap=right](asset://\(wrapAid))")
+        XCTAssertTrue(wrapHtml.contains("data-width=\"48\""))
+        XCTAssertTrue(wrapHtml.contains("data-wrap=\"right\""))
+        XCTAssertEqual(NoteCodec.htmlToMarkdown(wrapHtml), "![image|w=48,wrap=right](asset://\(wrapAid))")
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 
 public enum NoteBodyBlock: Equatable, Sendable {
     case text(String)
-    case image(assetId: String, alt: String)
+    case image(assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
 }
 
 public enum NoteCodec {
@@ -420,6 +420,49 @@ public enum NoteCodec {
         return regexReplace(wsRegex, in: unescaped, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public static func parseImageAltMeta(_ rawAlt: String) -> (alt: String, widthPercent: Int, wrapMode: String) {
+        let s = rawAlt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pipeIdx = s.lastIndex(of: "|") else {
+            return (s.isEmpty ? "图片" : s, 100, "none")
+        }
+        let base = String(s[..<pipeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let meta = String(s[s.index(after: pipeIdx)...])
+        var wVal: Int?
+        var wrapVal = "none"
+        var matched = false
+        for part in meta.split(separator: ",") {
+            let tok = part.trimmingCharacters(in: .whitespaces).lowercased()
+            if tok.hasPrefix("w="), let n = Int(tok.dropFirst(2)) {
+                wVal = min(100, max(20, n))
+                matched = true
+            } else if tok.hasPrefix("wrap=") {
+                let wr = String(tok.dropFirst(5))
+                if wr == "none" || wr == "left" || wr == "right" {
+                    wrapVal = wr
+                    matched = true
+                }
+            }
+        }
+        guard matched else {
+            return (s.isEmpty ? "图片" : s, 100, "none")
+        }
+        let effW = wVal ?? ((wrapVal == "left" || wrapVal == "right") ? 45 : 100)
+        return (base.isEmpty ? "图片" : base, effW, wrapVal)
+    }
+
+    public static func formatImageAltMeta(_ baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none") -> String {
+        let firstPart = String(baseAlt.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            .replacingOccurrences(of: "]", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBase = firstPart.isEmpty ? "图片" : firstPart
+        let w = min(100, max(20, widthPercent))
+        let wr = (wrapMode == "left" || wrapMode == "right") ? wrapMode : "none"
+        var parts: [String] = []
+        if w != 100 { parts.append("w=\(w)") }
+        if wr != "none" { parts.append("wrap=\(wr)") }
+        return parts.isEmpty ? cleanBase : "\(cleanBase)|\(parts.joined(separator: ","))"
+    }
+
     public static func markdownToHtml(_ mdText: String) -> String {
         let normalized = mdText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
@@ -517,9 +560,11 @@ public enum NoteCodec {
 
             if let groups = regexGroups(mdAssetLineRegex, in: stripped) {
                 closeList()
-                let altEsc = escapeHtml(groups[1])
+                let parsed = parseImageAltMeta(groups[1])
+                let altEsc = escapeHtml(parsed.alt)
                 let aid = groups[2].lowercased()
-                out.append("<figure class=\"rn-image-block\" contenteditable=\"false\" data-asset-id=\"\(aid)\" data-width=\"100\"><img data-asset-id=\"\(aid)\" alt=\"\(altEsc)\" /></figure>")
+                let wrapAttr = (parsed.wrapMode == "left" || parsed.wrapMode == "right") ? " data-wrap=\"\(parsed.wrapMode)\"" : ""
+                out.append("<figure class=\"rn-image-block\" contenteditable=\"false\" data-asset-id=\"\(aid)\" data-width=\"\(parsed.widthPercent)\"\(wrapAttr)><img data-asset-id=\"\(aid)\" alt=\"\(altEsc)\" /></figure>")
                 lineIdx += 1
                 continue
             }
@@ -620,8 +665,17 @@ public enum NoteCodec {
         s = replaceDotAll("<li[^>]*>(.*?)</li>", in: s) { g in
             "\n- \(inlineHtmlToMd(g[1]))"
         }
+        let figWidthRe = try! NSRegularExpression(pattern: #"data-width=["'](\d+)["']"#, options: [.caseInsensitive])
+        let figWrapRe = try! NSRegularExpression(pattern: #"data-wrap=["'](none|left|right)["']"#, options: [.caseInsensitive])
+        let figAltRe = try! NSRegularExpression(pattern: #"<img[^>]*\balt=["']([^"']*)["']"#, options: [.caseInsensitive])
         s = replaceDotAll(#"<figure[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*>.*?</figure>"#, in: s) { g in
-            "\n![image](asset://\(g[1].lowercased()))\n"
+            let full = g[0]
+            let aid = g[1].lowercased()
+            let rawAlt = regexGroups(figAltRe, in: full).map { unescapeHtml($0[1]) } ?? "image"
+            let parsed = parseImageAltMeta(rawAlt)
+            let w = regexGroups(figWidthRe, in: full).flatMap { Int($0[1]) } ?? parsed.widthPercent
+            let wr = regexGroups(figWrapRe, in: full).map { $0[1].lowercased() } ?? parsed.wrapMode
+            return "\n![\(formatImageAltMeta("image", widthPercent: w, wrapMode: wr))](asset://\(aid))\n"
         }
         s = replaceDotAll(#"<img[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*/?>"#, in: s) { g in
             "\n![image](asset://\(g[1].lowercased()))\n"
@@ -944,9 +998,10 @@ public enum NoteCodec {
             out.append(.text(rawSlice))
 
             let rawAlt = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsed = parseImageAltMeta(rawAlt)
             let aid = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             referenced.insert(aid)
-            out.append(.image(assetId: aid, alt: rawAlt.isEmpty ? "图片" : rawAlt))
+            out.append(.image(assetId: aid, alt: parsed.alt, widthPercent: parsed.widthPercent, wrapMode: parsed.wrapMode))
             cursor = m.range.location + m.range.length
         }
 
@@ -986,11 +1041,11 @@ public enum NoteCodec {
                 if !t.isEmpty {
                     parts.append(t)
                 }
-            case .image(let aid, let alt):
+            case .image(let aid, let alt, let w, let wr):
                 let cleanAid = aid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !cleanAid.isEmpty {
-                    let cleanAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
-                    parts.append("![\(cleanAlt.isEmpty ? "图片" : cleanAlt)](asset://\(cleanAid))")
+                    let formattedAlt = formatImageAltMeta(alt, widthPercent: w, wrapMode: wr)
+                    parts.append("![\(formattedAlt)](asset://\(cleanAid))")
                 }
             }
         }

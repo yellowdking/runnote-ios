@@ -46,6 +46,10 @@ public struct SettingsSheet: View {
     @State private var customRelayUriDraft: String = ""
     @State private var relayPingText: String = ""
     @State private var relayPingOk: Bool?
+    @State private var relayBuiltinTapCount: Int = 0
+    @State private var relayBuiltinLastTapAt: Date = .distantPast
+    @State private var showCnRelayPrompt: Bool = false
+    @State private var cnRelayPassDraft: String = ""
 
     // Backup export / import
     @State private var exportDocument: BackupArchiveDocument?
@@ -359,25 +363,76 @@ public struct SettingsSheet: View {
 
     private var syncRelayCard: some View {
         let isCustomSaved = relayStatus?.mode == .custom
+        let isCnSaved = relayStatus?.mode == .builtinCn
+        let defaultBuiltinLabel = isCnSaved ? "真·官方中继" : "官方中继"
         let statusText = !relayPingText.isEmpty
             ? relayPingText
-            : (relayChoice == "builtin" ? "官方默认中继" : (isCustomSaved ? "自定义中继" : "未配置自定义中继"))
+            : (relayChoice == "builtin" ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置自定义中继"))
 
         return settingsCard(title: "同步中继") {
             PillSegmentedControl(
                 options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: relayChoice
             ) { next in
-                relayChoice = next
-                relayPingText = ""
-                relayPingOk = nil
-                if next == "builtin" && isCustomSaved {
+                if next == "builtin" {
+                    let now = Date()
+                    if now.timeIntervalSince(relayBuiltinLastTapAt) <= 2.5 {
+                        relayBuiltinTapCount += 1
+                    } else {
+                        relayBuiltinTapCount = 1
+                    }
+                    relayBuiltinLastTapAt = now
+                    relayChoice = "builtin"
+                    if relayBuiltinTapCount >= 7 {
+                        relayBuiltinTapCount = 0
+                        if isCnSaved {
+                            Task {
+                                let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+                                relayPingOk = res.ok
+                                relayPingText = ""
+                                relayStatus = await viewModel.syncBridge.getRelayStatus()
+                                viewModel.showToast("已切换为官方中继")
+                            }
+                        } else {
+                            cnRelayPassDraft = ""
+                            showCnRelayPrompt = true
+                        }
+                        return
+                    }
+                    relayPingText = ""
+                    relayPingOk = nil
+                    if isCustomSaved {
+                        Task {
+                            let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+                            relayPingOk = res.ok
+                            relayPingText = ""
+                            relayStatus = await viewModel.syncBridge.getRelayStatus()
+                            viewModel.showToast("已切换为官方中继")
+                        }
+                    }
+                } else {
+                    relayChoice = next
+                    relayPingText = ""
+                    relayPingOk = nil
+                }
+            }
+            .alert("口令验证", isPresented: $showCnRelayPrompt) {
+                SecureField("输入验证口令", text: $cnRelayPassDraft)
+                Button("取消", role: .cancel) {}
+                Button("确认") {
+                    let pass = cnRelayPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
-                        let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-                        relayPingOk = res.ok
-                        relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : "官方默认中继"
-                        relayStatus = await viewModel.syncBridge.getRelayStatus()
-                        viewModel.showToast("已切换为官方默认中继")
+                        let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabelDraft)
+                        let st = await viewModel.syncBridge.getRelayStatus()
+                        relayStatus = st
+                        relayChoice = st.mode == .custom ? "custom" : "builtin"
+                        if res.ok || st.mode == .builtinCn {
+                            relayPingOk = res.ok
+                            relayPingText = ""
+                            viewModel.showToast("已切换为真·官方中继")
+                        } else {
+                            viewModel.showToast(res.error.isEmpty ? "口令错误" : res.error)
+                        }
                     }
                 }
             }
@@ -411,7 +466,12 @@ public struct SettingsSheet: View {
                         relayPingText = "测试中…"
                         let res = await viewModel.syncBridge.ping()
                         relayPingOk = res.ok
-                        relayPingText = res.ok ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText) : (res.error.isEmpty ? "连接失败" : res.error)
+                        if res.ok {
+                            let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
+                            relayPingText = (relayStatus?.mode == .builtinCn && relayChoice == "builtin") ? "真·官方中继 · \(base)" : base
+                        } else {
+                            relayPingText = res.error.isEmpty ? "连接失败" : res.error
+                        }
                     }
                 }
                 .font(.system(size: 13, weight: .medium))
@@ -460,7 +520,7 @@ public struct SettingsSheet: View {
                                 relayStatus = await viewModel.syncBridge.getRelayStatus()
                                 relayChoice = "builtin"
                                 relayPingText = ""
-                                viewModel.showToast("已切换为官方默认中继")
+                                viewModel.showToast("已切换为官方中继")
                             }
                         } label: {
                             Text("恢复默认")
