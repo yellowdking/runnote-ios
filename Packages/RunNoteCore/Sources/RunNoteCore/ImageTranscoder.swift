@@ -22,6 +22,17 @@ public enum ImageTranscoder {
         return data.starts(with: [0x25, 0x50, 0x44, 0x46, 0x2D]) // "%PDF-"
     }
 
+    public static func isGifBytes(_ data: Data, mimeHint: String? = nil) -> Bool {
+        if data.count >= 6 && data.starts(with: [0x47, 0x49, 0x46, 0x38]) { // "GIF8"
+            return true
+        }
+        if let hint = mimeHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           hint == "image/gif" && !data.isEmpty {
+            return true
+        }
+        return false
+    }
+
     /// Reads oriented `(width, height)` from image header metadata without full pixel bitmap decoding.
     public static func orientedDimensions(of rawData: Data) -> (width: Int, height: Int)? {
         guard !rawData.isEmpty, !isPdfBytes(rawData) else { return nil }
@@ -83,7 +94,8 @@ public enum ImageTranscoder {
             standardMaxBytes: 8 * 1024 * 1024,
             enableLongScreenshotPolicy: true,
             longScreenshotMaxBytes: 8 * 1024 * 1024,
-            maxShortEdge: nil
+            maxShortEdge: nil,
+            preserveGif: false
         )
     }
 
@@ -94,7 +106,8 @@ public enum ImageTranscoder {
         standardMaxBytes: Int = 4 * 1024 * 1024,
         enableLongScreenshotPolicy: Bool = true,
         longScreenshotMaxBytes: Int = 6 * 1024 * 1024,
-        maxShortEdge: Int? = nil
+        maxShortEdge: Int? = nil,
+        preserveGif: Bool = true
     ) throws -> (data: Data, mime: String) {
         guard !rawData.isEmpty else {
             throw VaultError.invalidArgument("图片数据为空")
@@ -103,7 +116,10 @@ public enum ImageTranscoder {
         if isPdfBytes(rawData, mimeHint: hintMime) {
             return (rawData, "application/pdf")
         }
-        if passthroughMimes.contains(hintMime) {
+        if preserveGif && isGifBytes(rawData, mimeHint: hintMime) {
+            return (rawData, "image/gif")
+        }
+        if hintMime == "image/svg+xml" {
             return (rawData, hintMime)
         }
 
