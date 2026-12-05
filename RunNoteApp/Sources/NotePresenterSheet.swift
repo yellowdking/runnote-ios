@@ -56,7 +56,7 @@ public struct NotePresenterSheet: View {
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                if note.type != "text" {
+                if note.type != "text" && note.type != "voice" {
                     Button("适配") {
                         canvasController.fitView()
                     }
@@ -78,6 +78,9 @@ public struct NotePresenterSheet: View {
             ZStack(alignment: .bottom) {
                 if note.type == "text" {
                     lockedTextBody
+                } else if note.type == "voice" {
+                    VoiceNoteReadOnlyPreviewPane(note: note, vault: viewModel.vault)
+                        .padding(.bottom, 64)
                 } else {
                     WebCanvasView(
                         controller: canvasController,
@@ -196,6 +199,7 @@ public struct NotePresenterSheet: View {
                 TextMarkdownPreviewPane(
                     markdown: resolvedMd,
                     embeds: embeds,
+                    voiceClips: parseTextVoiceClips(note.content),
                     vault: viewModel.vault,
                     onPreviewAsset: { previewAssetId = $0 },
                     onToggleTodoLine: { _ in }

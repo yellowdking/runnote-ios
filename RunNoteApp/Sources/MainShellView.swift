@@ -186,6 +186,8 @@ private struct ActiveEditorContainer: View {
         Group {
             if note.type == "text" {
                 TextNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
+            } else if note.type == "voice" {
+                VoiceNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
             } else {
                 WebCanvasEditorScreen(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
             }

@@ -207,6 +207,8 @@ private struct HistoryVersionPreviewSheet: View {
             VStack(spacing: 0) {
                 if record.note.type == "text" {
                     textPreviewContent
+                } else if record.note.type == "voice" {
+                    VoiceNoteReadOnlyPreviewPane(note: record.note, vault: viewModel.vault)
                 } else {
                     canvasPreviewContent
                 }
@@ -291,6 +293,7 @@ private struct HistoryVersionPreviewSheet: View {
                 TextMarkdownPreviewPane(
                     markdown: resolvedMd,
                     embeds: embeds,
+                    voiceClips: parseTextVoiceClips(record.note.content),
                     vault: viewModel.vault,
                     onPreviewAsset: { previewAssetId = $0 },
                     onToggleTodoLine: { _ in }

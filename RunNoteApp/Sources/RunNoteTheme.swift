@@ -154,6 +154,7 @@ public func noteTypeLabel(_ type: String) -> String {
     case "sketch": return "涂鸦"
     case "mindmap": return "导图"
     case "topology": return "拓扑"
+    case "voice": return "语音"
     default: return "图文"
     }
 }
@@ -163,6 +164,7 @@ public func noteTypeSymbol(_ type: String) -> String {
     case "sketch": return "scribble.variable"
     case "mindmap": return "point.3.connected.trianglepath.dotted"
     case "topology": return "network"
+    case "voice": return "waveform"
     default: return "doc.text"
     }
 }
@@ -178,6 +180,7 @@ public struct NoteTypeBadgeView: View {
         case "sketch": return palette.amber
         case "mindmap": return palette.info
         case "topology": return palette.accent
+        case "voice": return palette.accent
         default: return palette.textSecondary
         }
     }
