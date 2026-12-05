@@ -1217,6 +1217,9 @@ struct TextMarkdownPreviewPane: View {
     let markdown: String
     let embeds: [TextEmbedItem]
     var voiceClips: [VoiceClipData] = []
+    var docAttachments: [DocAttachmentData] = []
+    var readOnly: Bool = false
+    var onUpdateDoc: ((DocAttachmentData) -> Void)? = nil
     let vault: VaultManager
     let onPreviewAsset: (String) -> Void
     let onToggleTodoLine: (Int) -> Void
@@ -1225,6 +1228,7 @@ struct TextMarkdownPreviewPane: View {
 
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
     private static let inlineVoiceRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]+)\\)")
+    private static let inlineDocRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(doc://([A-Za-z0-9_-]+)\\)")
     private static let tableDelimiterCellRegex = try? NSRegularExpression(pattern: "^:?-+:?$")
 
     private enum PreviewBlock: Identifiable {
@@ -1554,6 +1558,17 @@ struct TextMarkdownPreviewPane: View {
                     )
                 }
             }
+
+            ForEach(extractDocIds(in: trimmed), id: \.self) { did in
+                if let docItem = docAttachments.first(where: { $0.id == did }) {
+                    InlineDocAttachmentCard(
+                        doc: docItem,
+                        vault: vault,
+                        readOnly: readOnly || onUpdateDoc == nil,
+                        onUpdateDoc: onUpdateDoc
+                    )
+                }
+            }
         }
     }
 
@@ -1585,6 +1600,14 @@ struct TextMarkdownPreviewPane: View {
         }
     }
 
+    private func extractDocIds(in line: String) -> [String] {
+        guard let regex = Self.inlineDocRegex else { return [] }
+        let ns = line as NSString
+        return regex.matches(in: line, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            m.numberOfRanges >= 3 ? ns.substring(with: m.range(at: 2)) : nil
+        }
+    }
+
     private func stripInlineImages(from line: String) -> String {
         var working = line
         if let regex = Self.inlineAssetRegex {
@@ -1594,6 +1617,10 @@ struct TextMarkdownPreviewPane: View {
         if let vRegex = Self.inlineVoiceRegex {
             let range = NSRange(working.startIndex..<working.endIndex, in: working)
             working = vRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+        if let dRegex = Self.inlineDocRegex {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = dRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
         }
         return working.trimmingCharacters(in: .whitespaces)
     }
