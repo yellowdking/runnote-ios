@@ -29,6 +29,67 @@ func downsampledUIImage(from data: Data, maxPixelSize: Int) -> UIImage? {
     return UIImage(cgImage: cgImage)
 }
 
+struct DecodedVaultImagePayload: @unchecked Sendable {
+    let frames: [UIImage]
+    let delaysNs: [UInt64]
+    let isAnimatedGif: Bool
+    let rawData: Data
+}
+
+func decodeVaultImagePayload(from data: Data, maxPixelSize: Int) -> DecodedVaultImagePayload? {
+    guard !data.isEmpty, maxPixelSize > 0 else { return nil }
+    let sourceOptions: [CFString: Any] = [
+        kCGImageSourceShouldCache: false,
+    ]
+    guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+        return nil
+    }
+    let totalCount = CGImageSourceGetCount(source)
+    guard totalCount > 0 else { return nil }
+    if totalCount == 1 || !ImageTranscoder.isGifBytes(data) {
+        guard let single = downsampledUIImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+        return DecodedVaultImagePayload(frames: [single], delaysNs: [100_000_000], isAnimatedGif: false, rawData: data)
+    }
+
+    let strideStep = max(1, (totalCount + 119) / 120)
+    let animCap = min(maxPixelSize, 720)
+    let thumbOptions: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: animCap,
+    ]
+    var frames: [UIImage] = []
+    var delaysNs: [UInt64] = []
+    var idx = 0
+    while idx < totalCount {
+        var stepSec = 0.0
+        for sub in idx..<min(totalCount, idx + strideStep) {
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, sub, nil) as? [CFString: Any],
+               let gifDict = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                let d = (gifDict[kCGImagePropertyGIFUnclampedDelayTime] as? NSNumber)?.doubleValue
+                    ?? (gifDict[kCGImagePropertyGIFDelayTime] as? NSNumber)?.doubleValue
+                    ?? 0.08
+                stepSec += (d >= 0.02 ? d : 0.08)
+            } else {
+                stepSec += 0.08
+            }
+        }
+        if let cg = CGImageSourceCreateThumbnailAtIndex(source, idx, thumbOptions as CFDictionary) {
+            frames.append(UIImage(cgImage: cg))
+            delaysNs.append(UInt64(max(20_000_000.0, stepSec * 1_000_000_000.0)))
+        }
+        idx += strideStep
+    }
+    guard !frames.isEmpty else { return nil }
+    return DecodedVaultImagePayload(
+        frames: frames,
+        delaysNs: delaysNs,
+        isAnimatedGif: frames.count > 1,
+        rawData: data
+    )
+}
+
 // MARK: - GFM Pipe-Table Separator Detection & OCR Session Models
 
 func containsGfmTableSeparator(_ markdown: String) -> Bool {
@@ -620,10 +681,23 @@ struct InlineVaultImageView: View {
         .frame(maxWidth: widthPercent >= 99 ? .infinity : max(96, (UIScreen.main.bounds.width - 36) * CGFloat(min(100, max(25, widthPercent))) / 100.0), alignment: .leading)
         .task(id: assetId) {
             let v = vault
-            uiImage = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return downsampledUIImage(from: data, maxPixelSize: 2400)
-            }.value
+            guard let payload = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil as DecodedVaultImagePayload? }
+                return decodeVaultImagePayload(from: data, maxPixelSize: 2400)
+            }.value else {
+                uiImage = nil
+                return
+            }
+            uiImage = payload.frames.first
+            guard payload.isAnimatedGif else { return }
+            var fIdx = 0
+            while !Task.isCancelled {
+                let waitNs = payload.delaysNs[fIdx % payload.delaysNs.count]
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled else { break }
+                fIdx = (fIdx + 1) % payload.frames.count
+                uiImage = payload.frames[fIdx]
+            }
         }
     }
 }
@@ -648,6 +722,7 @@ struct InlineEditableImageCard: View {
 
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
+    @State private var isAnimatedGif: Bool = false
     @State private var isResizing: Bool = false
     @State private var dragStartPct: Int = 100
 
@@ -795,17 +870,19 @@ struct InlineEditableImageCard: View {
                     .buttonStyle(.plain)
                     .disabled(ocrBusy)
 
-                    Button(action: onTapRectify) {
-                        Text("区域矫正")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.textPrimary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(palette.bgSurface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                    if !isAnimatedGif {
+                        Button(action: onTapRectify) {
+                            Text("区域矫正")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(palette.bgSurface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(ocrBusy)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(ocrBusy)
                 }
             }
         }
@@ -813,10 +890,25 @@ struct InlineEditableImageCard: View {
         .frame(maxWidth: fillContainerWidth ? .infinity : nil, alignment: .leading)
         .task(id: assetId) {
             let v = vault
-            uiImage = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return downsampledUIImage(from: data, maxPixelSize: 2048)
-            }.value
+            guard let payload = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil as DecodedVaultImagePayload? }
+                return decodeVaultImagePayload(from: data, maxPixelSize: 2048)
+            }.value else {
+                uiImage = nil
+                isAnimatedGif = false
+                return
+            }
+            uiImage = payload.frames.first
+            isAnimatedGif = payload.isAnimatedGif
+            guard payload.isAnimatedGif else { return }
+            var fIdx = 0
+            while !Task.isCancelled {
+                let waitNs = payload.delaysNs[fIdx % payload.delaysNs.count]
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled else { break }
+                fIdx = (fIdx + 1) % payload.frames.count
+                uiImage = payload.frames[fIdx]
+            }
         }
     }
 }
@@ -922,6 +1014,8 @@ struct FullscreenAssetImageViewer: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var uiImage: UIImage?
+    @State private var isAnimatedGif: Bool = false
+    @State private var rawGifData: Data?
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
@@ -992,7 +1086,7 @@ struct FullscreenAssetImageViewer: View {
                 }
                 Spacer()
                 if let uiImage {
-                    if let onRequestRectify {
+                    if let onRequestRectify, !isAnimatedGif {
                         Button {
                             dismiss()
                             onRequestRectify()
@@ -1018,7 +1112,13 @@ struct FullscreenAssetImageViewer: View {
                             .background(.white.opacity(0.18), in: Circle())
                     }
                     Button {
-                        sharePayload = ActivityShareItem(items: [uiImage])
+                        if isAnimatedGif, let gifBytes = rawGifData {
+                            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_\(assetId.prefix(8)).gif")
+                            try? gifBytes.write(to: tmp, options: .atomic)
+                            sharePayload = ActivityShareItem(items: [tmp])
+                        } else {
+                            sharePayload = ActivityShareItem(items: [uiImage])
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 16, weight: .semibold))
@@ -1036,10 +1136,27 @@ struct FullscreenAssetImageViewer: View {
         }
         .task(id: assetId) {
             let v = vault
-            uiImage = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return downsampledUIImage(from: data, maxPixelSize: 4096)
-            }.value
+            guard let payload = await Task.detached(priority: .userInitiated) {
+                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil as DecodedVaultImagePayload? }
+                return decodeVaultImagePayload(from: data, maxPixelSize: 4096)
+            }.value else {
+                uiImage = nil
+                isAnimatedGif = false
+                rawGifData = nil
+                return
+            }
+            uiImage = payload.frames.first
+            isAnimatedGif = payload.isAnimatedGif
+            rawGifData = payload.isAnimatedGif ? payload.rawData : nil
+            guard payload.isAnimatedGif else { return }
+            var fIdx = 0
+            while !Task.isCancelled {
+                let waitNs = payload.delaysNs[fIdx % payload.delaysNs.count]
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled else { break }
+                fIdx = (fIdx + 1) % payload.frames.count
+                uiImage = payload.frames[fIdx]
+            }
         }
     }
 
