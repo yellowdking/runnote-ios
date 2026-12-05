@@ -32,23 +32,31 @@ public struct TextNoteEditorView: View {
         case text(id: UUID, content: String)
         case image(id: UUID, assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
         case voice(id: UUID, voiceId: String)
+        case doc(id: UUID, docId: String)
 
         var id: UUID {
             switch self {
             case .text(let id, _): return id
             case .image(let id, _, _, _, _): return id
             case .voice(let id, _): return id
+            case .doc(let id, _): return id
             }
         }
     }
 
-    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice)://([A-Za-z0-9_-]+)\\)")
+    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice|doc)://([A-Za-z0-9_-]+)\\)")
 
-    private static func makeEditableSegments(markdown: String, embeds: [TextEmbedItem], voiceClips: [VoiceClipData] = []) -> [EditableSegmentItem] {
+    private static func makeEditableSegments(
+        markdown: String,
+        embeds: [TextEmbedItem],
+        voiceClips: [VoiceClipData] = [],
+        docAttachments: [DocAttachmentData] = []
+    ) -> [EditableSegmentItem] {
         let blocks = NoteCodec.parseBodyBlocks(
             markdown: markdown,
             knownAssetIds: embeds.map(\.assetId),
-            knownVoiceIds: voiceClips.map(\.id)
+            knownVoiceIds: voiceClips.map(\.id),
+            knownDocIds: docAttachments.map(\.id)
         )
         return blocks.map { block in
             switch block {
@@ -58,6 +66,8 @@ public struct TextNoteEditorView: View {
                 return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
             case .voice(let vid):
                 return .voice(id: UUID(), voiceId: vid)
+            case .doc(let did):
+                return .doc(id: UUID(), docId: did)
             }
         }
     }
@@ -71,6 +81,8 @@ public struct TextNoteEditorView: View {
                 return .image(assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
             case .voice(_, let vid):
                 return .voice(voiceId: vid)
+            case .doc(_, let did):
+                return .doc(docId: did)
             }
         }
     }
@@ -83,6 +95,7 @@ public struct TextNoteEditorView: View {
     @State private var focusedCursorOffset: Int = 0
     @State private var embeds: [TextEmbedItem]
     @State private var voiceClips: [VoiceClipData]
+    @State private var docAttachments: [DocAttachmentData]
     @State private var linkedDiagrams: [LinkedDiagramEmbed]
     @State private var editorMode: String = "edit" // "edit" | "preview"
     @State private var saveStatus: String = "已保存"
@@ -107,8 +120,10 @@ public struct TextNoteEditorView: View {
     @State private var showTableSheet: Bool = false
     @State private var showVoicePickerSheet: Bool = false
     @State private var showInlineAudioImporter: Bool = false
+    @State private var showInlineDocImporter: Bool = false
     @State private var showTranslateSheet: Bool = false
     @State private var autoRecordVoiceId: String?
+    @State private var autoOpenDocId: String?
     @State private var showPresenter: Bool = false
     @State private var debounceTask: Task<Void, Never>?
 
@@ -122,7 +137,13 @@ public struct TextNoteEditorView: View {
         )
         let initialEmbeds = NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd)
         let initialVoice = parseTextVoiceClips(note.content)
-        let initialSegments = Self.makeEditableSegments(markdown: resolvedMd, embeds: initialEmbeds, voiceClips: initialVoice)
+        let initialDocs = parseTextDocAttachments(note.content)
+        let initialSegments = Self.makeEditableSegments(
+            markdown: resolvedMd,
+            embeds: initialEmbeds,
+            voiceClips: initialVoice,
+            docAttachments: initialDocs
+        )
         let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(initialSegments))
         self._currentNote = State(initialValue: note)
         self._title = State(initialValue: note.title)
@@ -134,6 +155,7 @@ public struct TextNoteEditorView: View {
         })?.id)
         self._embeds = State(initialValue: initialEmbeds)
         self._voiceClips = State(initialValue: initialVoice)
+        self._docAttachments = State(initialValue: initialDocs)
         self._linkedDiagrams = State(initialValue: NoteCodec.extractLinkedDiagrams(content: note.content))
     }
 
@@ -249,6 +271,31 @@ public struct TextNoteEditorView: View {
                                     },
                                     onToast: { viewModel.showToast($0) }
                                 )
+                            case .singleDoc(_, let segId, let did):
+                                if let docItem = docAttachments.first(where: { $0.id == did }) {
+                                    InlineDocAttachmentCard(
+                                        doc: docItem,
+                                        vault: viewModel.vault,
+                                        readOnly: false,
+                                        autoOpenEditor: autoOpenDocId == did,
+                                        onAutoOpenConsumed: {
+                                            if autoOpenDocId == did { autoOpenDocId = nil }
+                                        },
+                                        onUpdateDoc: { updated in
+                                            var fixed = updated
+                                            fixed.id = did
+                                            if let idx = docAttachments.firstIndex(where: { $0.id == did }) {
+                                                docAttachments[idx] = fixed
+                                            } else {
+                                                docAttachments.append(fixed)
+                                            }
+                                            isDirty = true
+                                            flushSaveImmediately()
+                                        },
+                                        onRemoveDoc: { removeDocSegment(segmentId: segId) },
+                                        onToast: { viewModel.showToast($0) }
+                                    )
+                                }
                             case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
                                 let frac = CGFloat(min(65, max(20, wPct))) / 100.0
                                 let fullW = max(240, UIScreen.main.bounds.width - 36)
@@ -365,6 +412,17 @@ public struct TextNoteEditorView: View {
                             markdown: markdownBody,
                             embeds: embeds,
                             voiceClips: voiceClips,
+                            docAttachments: docAttachments,
+                            readOnly: false,
+                            onUpdateDoc: { updated in
+                                if let idx = docAttachments.firstIndex(where: { $0.id == updated.id }) {
+                                    docAttachments[idx] = updated
+                                } else {
+                                    docAttachments.append(updated)
+                                }
+                                isDirty = true
+                                flushSaveImmediately()
+                            },
                             vault: viewModel.vault,
                             onPreviewAsset: { previewAssetId = $0 },
                             onToggleTodoLine: { lineIdx in toggleTodoAtLine(lineIdx) }
@@ -423,7 +481,13 @@ public struct TextNoteEditorView: View {
                 )
                 let nextEmbeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
                 let nextVoice = parseTextVoiceClips(nextNote.content)
-                let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds, voiceClips: nextVoice)
+                let nextDocs = parseTextDocAttachments(nextNote.content)
+                let rebuiltSegs = Self.makeEditableSegments(
+                    markdown: resolvedMd,
+                    embeds: nextEmbeds,
+                    voiceClips: nextVoice,
+                    docAttachments: nextDocs
+                )
                 let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
                 currentNote = nextNote
                 if title != nextNote.title {
@@ -438,6 +502,7 @@ public struct TextNoteEditorView: View {
                 })?.id
                 embeds = nextEmbeds
                 voiceClips = nextVoice
+                docAttachments = nextDocs
                 linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
                 saveStatus = "已保存"
             }
@@ -522,6 +587,18 @@ public struct TextNoteEditorView: View {
                 importInlineAudioFile(url: first)
             }
         }
+        .background(
+            Color.clear.frame(width: 0, height: 0)
+                .fileImporter(
+                    isPresented: $showInlineDocImporter,
+                    allowedContentTypes: [.item],
+                    allowsMultipleSelection: false
+                ) { res in
+                    if case .success(let urls) = res, let first = urls.first {
+                        importInlineDocFile(url: first)
+                    }
+                }
+        )
         .sheet(isPresented: $showTranslateSheet) {
             let fullSrc = editSegments.compactMap { seg -> String? in
                 if case .text(_, let t) = seg, !t.isEmpty { return t }
@@ -798,105 +875,139 @@ public struct TextNoteEditorView: View {
 
     private var bottomMediaBar: some View {
         let charCount = NoteCodec.countVisibleBodyChars(Self.blocksFromSegments(editSegments))
-        return HStack(spacing: 14) {
-            Button {
-                requestCameraAndOpen(forRectify: false)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "camera")
-                    Text("拍照")
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-            }
-
-            PhotosPicker(selection: $selectedPhotoItem, matching: .any(of: [.images, .videos])) {
-                HStack(spacing: 4) {
-                    Image(systemName: "photo")
-                    Text("相册")
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-            }
-
-            Button {
-                showTableSheet = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "tablecells")
-                    Text("表格")
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-            }
-
-            Menu {
-                Button {
-                    let clipId = "vc-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
-                    insertVoiceClipInline(VoiceClipData(id: clipId, title: "语音片段"), autoStart: true)
-                } label: {
-                    Label("立即录音", systemImage: "mic.fill")
-                }
-                Button {
-                    showVoicePickerSheet = true
-                } label: {
-                    Label("插入语音笔记", systemImage: "waveform")
-                }
-                Button {
-                    showInlineAudioImporter = true
-                } label: {
-                    Label("导入音频", systemImage: "waveform.badge.plus")
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "mic")
-                    Text("语音")
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-            }
-
-            Button {
-                showTranslateSheet = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "character.bubble")
-                    Text("翻译")
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-            }
-
-            if embeds.count > 1 {
-                Button {
-                    showOcrPicker = true
-                } label: {
-                    ocrButtonLabel
-                }
-                .disabled(ocrBusy)
-            } else {
-                Menu {
-                    if embeds.count == 1 {
-                        Button {
-                            runOcr(assetIds: [embeds[0].assetId])
-                        } label: {
-                            Label("识图", systemImage: "photo")
+        return HStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    Button {
+                        requestCameraAndOpen(forRectify: false)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "camera")
+                            Text("拍照")
                         }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
                     }
+
+                    PhotosPicker(selection: $selectedPhotoItem, matching: .any(of: [.images, .videos])) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo")
+                            Text("相册")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    }
+
                     Button {
-                        requestCameraAndOpen(forRectify: true)
+                        showTableSheet = true
                     } label: {
-                        Label("拍照矫正", systemImage: "camera.viewfinder")
+                        HStack(spacing: 4) {
+                            Image(systemName: "tablecells")
+                            Text("表格")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
                     }
+
+                    Menu {
+                        Button {
+                            showInlineDocImporter = true
+                        } label: {
+                            Label("导入文件", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            createBlankInlineDoc(kind: "doc")
+                        } label: {
+                            Label("新建文档", systemImage: "doc.text")
+                        }
+                        Button {
+                            createBlankInlineDoc(kind: "sheet")
+                        } label: {
+                            Label("新建表格", systemImage: "tablecells")
+                        }
+                        Button {
+                            createBlankInlineDoc(kind: "ppt")
+                        } label: {
+                            Label("新建演示", systemImage: "rectangle.on.rectangle")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text")
+                            Text("文档")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    }
+
+                    Menu {
+                        Button {
+                            let clipId = "vc-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
+                            insertVoiceClipInline(VoiceClipData(id: clipId, title: "语音片段"), autoStart: true)
+                        } label: {
+                            Label("立即录音", systemImage: "mic.fill")
+                        }
+                        Button {
+                            showVoicePickerSheet = true
+                        } label: {
+                            Label("插入语音笔记", systemImage: "waveform")
+                        }
+                        Button {
+                            showInlineAudioImporter = true
+                        } label: {
+                            Label("导入音频", systemImage: "waveform.badge.plus")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic")
+                            Text("语音")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    }
+
                     Button {
-                        showOcrFileImporter = true
+                        showTranslateSheet = true
                     } label: {
-                        Label("选择文件", systemImage: "doc")
+                        HStack(spacing: 4) {
+                            Image(systemName: "character.bubble")
+                            Text("翻译")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
                     }
-                } label: {
-                    ocrButtonLabel
+
+                    if embeds.count > 1 {
+                        Button {
+                            showOcrPicker = true
+                        } label: {
+                            ocrButtonLabel
+                        }
+                        .disabled(ocrBusy)
+                    } else {
+                        Menu {
+                            if embeds.count == 1 {
+                                Button {
+                                    runOcr(assetIds: [embeds[0].assetId])
+                                } label: {
+                                    Label("识图", systemImage: "photo")
+                                }
+                            }
+                            Button {
+                                requestCameraAndOpen(forRectify: true)
+                            } label: {
+                                Label("拍照矫正", systemImage: "camera.viewfinder")
+                            }
+                            Button {
+                                showOcrFileImporter = true
+                            } label: {
+                                Label("选择文件", systemImage: "doc")
+                            }
+                        } label: {
+                            ocrButtonLabel
+                        }
+                        .disabled(ocrBusy)
+                    }
                 }
-                .disabled(ocrBusy)
             }
 
             Spacer()
@@ -1048,6 +1159,9 @@ public struct TextNoteEditorView: View {
         if !voiceClips.isEmpty {
             nextContent["voiceClips"] = .array(voiceClips.map { .object(encodeVoiceNoteContent($0, includeClipMeta: true)) })
         }
+        if !docAttachments.isEmpty {
+            nextContent["docAttachments"] = .array(docAttachments.map { .object(encodeDocAttachmentJson($0)) })
+        }
         updated.content = nextContent
         return updated
     }
@@ -1108,6 +1222,8 @@ public struct TextNoteEditorView: View {
                                 return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
                             case .voice(let vid):
                                 return .voice(id: UUID(), voiceId: vid)
+                            case .doc(let did):
+                                return .doc(id: UUID(), docId: did)
                             }
                         }
                         editSegments.replaceSubrange(idx...idx, with: expandedItems)
@@ -1198,6 +1314,7 @@ public struct TextNoteEditorView: View {
         case singleText(segIdx: Int, segId: UUID)
         case singleImage(segIdx: Int, segId: UUID, assetId: String, widthPercent: Int, wrapMode: String)
         case singleVoice(segIdx: Int, segId: UUID, voiceId: String)
+        case singleDoc(segIdx: Int, segId: UUID, docId: String)
         case wrappedPair(imgIdx: Int, imgId: UUID, assetId: String, widthPercent: Int, wrapMode: String, txtId: UUID)
 
         var id: UUID {
@@ -1205,6 +1322,7 @@ public struct TextNoteEditorView: View {
             case .singleText(_, let id): return id
             case .singleImage(_, let id, _, _, _): return id
             case .singleVoice(_, let id, _): return id
+            case .singleDoc(_, let id, _): return id
             case .wrappedPair(_, let id, _, _, _, _): return id
             }
         }
@@ -1227,6 +1345,9 @@ public struct TextNoteEditorView: View {
                 i += 1
             case .voice(let vId, let voiceId):
                 rows.append(.singleVoice(segIdx: i, segId: vId, voiceId: voiceId))
+                i += 1
+            case .doc(let dId, let docId):
+                rows.append(.singleDoc(segIdx: i, segId: dId, docId: docId))
                 i += 1
             case .text(let txtId, _):
                 rows.append(.singleText(segIdx: i, segId: txtId))
@@ -1464,6 +1585,134 @@ public struct TextNoteEditorView: View {
         insertVoiceClipInline(newClip, autoStart: false)
     }
 
+    private func insertDocAttachmentInline(_ doc: DocAttachmentData, openEditorNow: Bool) {
+        if let idx = docAttachments.firstIndex(where: { $0.id == doc.id }) {
+            docAttachments[idx] = doc
+        } else {
+            docAttachments.append(doc)
+        }
+        if openEditorNow {
+            autoOpenDocId = doc.id
+        }
+        let targetIdx: Int? = {
+            if let fid = focusedSegmentId,
+               let exact = editSegments.firstIndex(where: { $0.id == fid }),
+               case .text = editSegments[exact] {
+                return exact
+            }
+            return editSegments.lastIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            })
+        }()
+
+        let afterId = UUID()
+        if let idx = targetIdx, case .text(let segId, let rawText) = editSegments[idx] {
+            let ns = rawText as NSString
+            let clampedOffset = min(max(0, focusedCursorOffset), ns.length)
+            var before = ns.substring(to: clampedOffset)
+            if before.hasSuffix("\n") { before.removeLast() }
+            var after = ns.substring(from: clampedOffset)
+            if after.hasPrefix("\n") { after.removeFirst() }
+            editSegments[idx] = .text(id: segId, content: before)
+            editSegments.insert(.doc(id: UUID(), docId: doc.id), at: idx + 1)
+            editSegments.insert(.text(id: afterId, content: after), at: idx + 2)
+        } else {
+            editSegments.append(.doc(id: UUID(), docId: doc.id))
+            editSegments.append(.text(id: afterId, content: ""))
+        }
+        focusedSegmentId = afterId
+        focusedCursorOffset = 0
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func removeDocSegment(segmentId: UUID) {
+        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .doc(_, let removedDocId) = editSegments[idx] else {
+            return
+        }
+        editSegments.remove(at: idx)
+        if idx > 0 && idx < editSegments.count,
+           case .text(let prevId, let prevStr) = editSegments[idx - 1],
+           case .text(_, let nextStr) = editSegments[idx] {
+            let merged = prevStr.isEmpty ? nextStr : (nextStr.isEmpty ? prevStr : "\(prevStr)\n\(nextStr)")
+            editSegments[idx - 1] = .text(id: prevId, content: merged)
+            editSegments.remove(at: idx)
+            focusedSegmentId = prevId
+        }
+        if !editSegments.contains(where: {
+            if case .text = $0 { return true }
+            return false
+        }) {
+            let fallbackId = UUID()
+            editSegments.append(.text(id: fallbackId, content: ""))
+            focusedSegmentId = fallbackId
+        }
+        let stillUsed = editSegments.contains {
+            if case .doc(_, let did) = $0 { return did == removedDocId }
+            return false
+        }
+        if !stillUsed {
+            docAttachments.removeAll { $0.id == removedDocId }
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func importInlineDocFile(url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let bytes = try? Data(contentsOf: url), !bytes.isEmpty else {
+            viewModel.showToast("读取文档失败")
+            return
+        }
+        guard bytes.count <= OfficeCodec.maxOfficeRawBytes else {
+            viewModel.showToast("文档体积超出上限")
+            return
+        }
+        let rawName = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (normMime, ext) = OfficeCodec.normalizeMimeAndExt(fileName: rawName, mime: "")
+        let finalName = rawName.isEmpty ? "文档\(ext)" : rawName
+        guard let saved = try? viewModel.vault.saveAsset(rawBytes: bytes, mime: normMime, transcodeIfNeeded: false) else {
+            viewModel.showToast("保存文档失败")
+            return
+        }
+        let docId = "doc-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
+        let newDoc = DocAttachmentData(
+            id: docId,
+            assetId: saved.assetId,
+            fileName: finalName,
+            mime: saved.mime,
+            docKind: OfficeCodec.classifyDocKind(fileName: finalName, mime: saved.mime),
+            sizeBytes: Int64(bytes.count),
+            updatedAt: NoteCodec.utcNowIso()
+        )
+        insertDocAttachmentInline(newDoc, openEditorNow: false)
+        viewModel.showToast("已插入文档")
+    }
+
+    private func createBlankInlineDoc(kind: String) {
+        guard let blank = try? OfficeCodec.createBlank(kind: kind),
+              let saved = try? viewModel.vault.saveAsset(rawBytes: blank.data, mime: blank.mime, transcodeIfNeeded: false) else {
+            viewModel.showToast("创建失败")
+            return
+        }
+        let docId = "doc-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
+        let newDoc = DocAttachmentData(
+            id: docId,
+            assetId: saved.assetId,
+            fileName: blank.fileName,
+            mime: saved.mime,
+            docKind: kind,
+            sizeBytes: Int64(blank.data.count),
+            updatedAt: NoteCodec.utcNowIso()
+        )
+        insertDocAttachmentInline(newDoc, openEditorNow: true)
+    }
+
     private func insertImageData(_ rawData: Data, mime: String, toastOnSuccess: String? = nil) {
         guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) || !rawData.isEmpty else { return }
         do {
@@ -1527,13 +1776,20 @@ public struct TextNoteEditorView: View {
         )
         let nextEmbeds = NoteCodec.extractTextEmbeds(content: updatedNote.content, markdown: resolvedMd)
         let nextVoice = parseTextVoiceClips(updatedNote.content)
-        let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds, voiceClips: nextVoice)
+        let nextDocs = parseTextDocAttachments(updatedNote.content)
+        let rebuiltSegs = Self.makeEditableSegments(
+            markdown: resolvedMd,
+            embeds: nextEmbeds,
+            voiceClips: nextVoice,
+            docAttachments: nextDocs
+        )
         let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
         markdownBody = canonicalMd
         editSegments = rebuiltSegs
         currentNote = updatedNote
         embeds = nextEmbeds
         voiceClips = nextVoice
+        docAttachments = nextDocs
         linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: updatedNote.content)
         isDirty = false
         saveStatus = "已保存"
