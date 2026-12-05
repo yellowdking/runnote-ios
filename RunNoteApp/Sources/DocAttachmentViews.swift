@@ -3,6 +3,21 @@ import RunNoteCore
 import SwiftUI
 import UIKit
 
+private extension View {
+    func boxWidth(_ w: CGFloat, align: Alignment = .center) -> some View {
+        frame(width: w, alignment: align)
+    }
+
+    func boxSize(_ w: CGFloat, _ h: CGFloat) -> some View {
+        frame(width: w, height: h)
+    }
+
+    func gridCellBox(width: CGFloat, minHeight: CGFloat, alignment: Alignment = .center) -> some View {
+        frame(width: width, alignment: alignment)
+            .frame(minHeight: minHeight)
+    }
+}
+
 private func docKindLabel(_ kind: String) -> String {
     switch kind {
     case "sheet": return "表格"
@@ -65,7 +80,10 @@ private func presentShareSheetForDoc(vault: VaultManager, assetId: String, fileN
         onToast?("读取文档失败")
         return
     }
-    let cleanBase = fileName.replacingOccurrences(of: #"[<>:"/\\|?*]"#, with: "_", options: .regularExpression)
+    let ltStr = String(Unicode.Scalar(60 as UInt8))
+    let gtStr = String(Unicode.Scalar(62 as UInt8))
+    let badChars = CharacterSet(charactersIn: ltStr + gtStr + ":\"/\\|?*")
+    let cleanBase = fileName.components(separatedBy: badChars).joined(separator: "_")
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_doc_share", isDirectory: true)
     try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
     let outURL = tmpDir.appendingPathComponent(cleanBase.isEmpty ? "文档" : cleanBase)
@@ -249,7 +267,7 @@ private struct WordTableBlockView: View {
                 Text(cells[cIdx])
                     .font(.system(size: 13, weight: weight))
                     .foregroundStyle(palette.textPrimary)
-                    .frame(width: 124, alignment: .leading)
+                    .boxWidth(124, align: .leading)
                     .padding(8)
                     .border(palette.borderSubtle, width: 0.5)
             }
@@ -312,7 +330,7 @@ private struct SheetHeaderRowView: View {
             Text("#")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(palette.textMuted)
-                .frame(width: 42, height: 32)
+                .boxSize(42, 32)
                 .background(palette.bgInset)
                 .border(palette.borderSubtle, width: 0.5)
 
@@ -320,7 +338,7 @@ private struct SheetHeaderRowView: View {
                 Text(OfficeCodec.colIndexToLetters(c))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.textMuted)
-                    .frame(width: 116, height: 32)
+                    .boxSize(116, 32)
                     .background(palette.bgInset)
                     .border(palette.borderSubtle, width: 0.5)
             }
@@ -340,7 +358,7 @@ private struct SheetDataCellView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(palette.textPrimary)
                 .padding(.horizontal, 8)
-                .frame(width: 116, minHeight: 36)
+                .gridCellBox(width: 116, minHeight: 36)
                 .border(palette.borderSubtle, width: 0.5)
         } else {
             Text(textValue)
@@ -348,7 +366,7 @@ private struct SheetDataCellView: View {
                 .foregroundStyle(palette.textPrimary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .frame(width: 116, minHeight: 36, alignment: .leading)
+                .gridCellBox(width: 116, minHeight: 36, alignment: .leading)
                 .border(palette.borderSubtle, width: 0.5)
         }
     }
@@ -724,7 +742,7 @@ struct DocPreviewAndEditSheet: View {
             Text("\(rIdx + 1)")
                 .font(.system(size: 11.5))
                 .foregroundStyle(palette.textMuted)
-                .frame(width: 42, minHeight: 36)
+                .gridCellBox(width: 42, minHeight: 36)
                 .background(palette.bgInset)
                 .border(palette.borderSubtle, width: 0.5)
 
