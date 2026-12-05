@@ -1272,13 +1272,13 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.3.1` / `30301`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.4.0` / `30400`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.3.1")
+        XCTAssertEqual(verStr, "3.4.0")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.3.1""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30301""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.4.0""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30400""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -1700,5 +1700,48 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 100, totalDeltaGlobalWidth: -320.0, frozenFullWidth: 360.0), 20)
         XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 45, totalDeltaGlobalWidth: -36.0, frozenFullWidth: 360.0, wrapMode: "right"), 55)
         XCTAssertEqual(NoteCodec.computeLinearImageResizePercent(startPct: 45, totalDeltaGlobalWidth: 36.0, frozenFullWidth: 360.0, wrapMode: "right"), 35)
+
+        // v3.4.0 OfficeCodec (.docx / .xlsx / .pptx) & inline doc:// block round-trip
+        let docxRaw = try OfficeCodec.buildDocxBytes("# 方案标题\n\n第一段说明\n\n| 模块 | 进度 |\n| --- | --- |\n| 核心库 | 100% |")
+        let parsedDocx = try OfficeCodec.parseBytes(docxRaw, fileName: "方案.docx", mime: OfficeCodec.docxMime)
+        XCTAssertTrue(parsedDocx.editable)
+        XCTAssertEqual(parsedDocx.docKind, "doc")
+        XCTAssertTrue(parsedDocx.blocks.contains(where: { $0.type == "h1" && $0.text == "方案标题" }))
+        XCTAssertTrue(parsedDocx.blocks.contains(where: { $0.type == "table" && $0.rows.count == 2 }))
+
+        let xlsxRaw = try OfficeCodec.buildXlsxBytes([
+            OfficeSheetData(name: "预算表", rows: [["科目", "金额"], ["服务器", "3600"]]),
+            OfficeSheetData(name: "进度", rows: [["阶段", "状态"], ["v3.4", "完成"]]),
+        ])
+        let parsedXlsx = try OfficeCodec.parseBytes(xlsxRaw, fileName: "预算.xlsx", mime: OfficeCodec.xlsxMime)
+        XCTAssertEqual(parsedXlsx.docKind, "sheet")
+        XCTAssertEqual(parsedXlsx.sheets.count, 2)
+        XCTAssertEqual(parsedXlsx.sheets[0].rows[1], ["服务器", "3600"])
+
+        let pptxRaw = try OfficeCodec.buildPptxBytes([
+            OfficeSlideData(title: "季度总结", body: "目标达成\n下阶段计划"),
+            OfficeSlideData(title: "致谢", body: "Q&A"),
+        ])
+        let parsedPptx = try OfficeCodec.parseBytes(pptxRaw, fileName: "总结.pptx", mime: OfficeCodec.pptxMime)
+        XCTAssertEqual(parsedPptx.docKind, "ppt")
+        XCTAssertEqual(parsedPptx.slides.count, 2)
+        XCTAssertEqual(parsedPptx.slides[0].title, "季度总结")
+
+        let savedDocAsset = try restoredVault.saveAsset(rawBytes: xlsxRaw, mime: OfficeCodec.xlsxMime, transcodeIfNeeded: true)
+        XCTAssertEqual(savedDocAsset.mime, OfficeCodec.xlsxMime)
+        XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedDocAsset.assetId).data, xlsxRaw)
+
+        let docBlockMd = "前文\n![文档](doc://doc-test01)\n后文"
+        let docBlocks = NoteCodec.parseBodyBlocks(markdown: docBlockMd)
+        XCTAssertEqual(docBlocks.count, 3)
+        if case .doc(let did) = docBlocks[1] {
+            XCTAssertEqual(did, "doc-test01")
+        } else {
+            XCTFail("Expected .doc block at index 1")
+        }
+        XCTAssertEqual(NoteCodec.serializeBodyBlocks(docBlocks), docBlockMd)
+        let docHtml = NoteCodec.markdownToHtml(docBlockMd)
+        XCTAssertTrue(docHtml.contains("data-doc-id=\"doc-test01\""))
+        XCTAssertEqual(NoteCodec.htmlToMarkdown(docHtml), "前文\n\n![文档](doc://doc-test01)\n\n后文")
     }
 }
