@@ -33,12 +33,25 @@ private struct DocKindBadgeView: View {
 
     var body: some View {
         let pair = badgeColors(for: kind)
-        Text(docKindLabel(kind))
-            .font(.system(size: 11.5, weight: .bold))
-            .foregroundStyle(pair.fg)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(pair.bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        HStack(spacing: 4) {
+            Image(systemName: badgeSymbol(for: kind))
+                .font(.system(size: 11, weight: .semibold))
+            Text(docKindLabel(kind))
+                .font(.system(size: 11.5, weight: .bold))
+        }
+        .foregroundStyle(pair.fg)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(pair.bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func badgeSymbol(for kind: String) -> String {
+        switch kind {
+        case "sheet": return "tablecells"
+        case "ppt": return "play.rectangle"
+        case "pdf": return "doc.richtext"
+        default: return "doc.text"
+        }
     }
 
     private func badgeColors(for kind: String) -> (bg: Color, fg: Color) {
@@ -338,7 +351,7 @@ private struct SheetHeaderRowView: View {
                 Text(OfficeCodec.colIndexToLetters(c))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.textMuted)
-                    .boxSize(116, 32)
+                .boxSize(116, 32)
                     .background(palette.bgInset)
                     .border(palette.borderSubtle, width: 0.5)
             }
