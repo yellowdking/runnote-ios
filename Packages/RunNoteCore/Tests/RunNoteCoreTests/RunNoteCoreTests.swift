@@ -1272,13 +1272,13 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.2.0` / `30200`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.3.0` / `30300`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.2.0")
+        XCTAssertEqual(verStr, "3.3.0")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.2.0""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30200""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.3.0""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30300""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -1673,5 +1673,25 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertTrue(vSearch.contains("重点讨论"))
         XCTAssertTrue(vSearch.contains("确认跨语种翻译方案"))
         XCTAssertTrue(NoteCodec.exportNoteAsMarkdown(vNote).contains("[01:35]"))
+
+        // v3.3.0 Video (<60s) -> Animated GIF adaptive plan & Vault GIF passthrough
+        let plan8s = try VideoGifConverter.computeAdaptivePlan(width: 1920, height: 1080, durationSec: 8.0)
+        XCTAssertEqual(plan8s.outWidth, 480)
+        XCTAssertEqual(plan8s.outHeight, 270)
+        XCTAssertEqual(plan8s.frameCount, 80)
+
+        let plan58s = try VideoGifConverter.computeAdaptivePlan(width: 1080, height: 1920, durationSec: 58.0)
+        XCTAssertEqual(plan58s.outHeight, 360)
+        XCTAssertTrue((2...240).contains(plan58s.frameCount))
+
+        XCTAssertThrowsError(try VideoGifConverter.computeAdaptivePlan(width: 1280, height: 720, durationSec: 60.0)) { err in
+            XCTAssertTrue(err.localizedDescription.contains("60"))
+        }
+
+        let sampleGif = Data("GIF89a".utf8) + Data([0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x3B])
+        XCTAssertTrue(ImageTranscoder.isGifBytes(sampleGif))
+        let savedGif = try restoredVault.saveAsset(rawBytes: sampleGif, mime: "image/jpeg", transcodeIfNeeded: true)
+        XCTAssertEqual(savedGif.mime, "image/gif")
+        XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedGif.assetId).data, sampleGif)
     }
 }
