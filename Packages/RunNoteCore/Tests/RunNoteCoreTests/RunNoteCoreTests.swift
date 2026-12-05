@@ -1272,13 +1272,13 @@ final class RunNoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.1.0` / `30100`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.2.0` / `30200`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.1.0")
+        XCTAssertEqual(verStr, "3.2.0")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.1.0""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30100""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.2.0""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30200""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -1622,5 +1622,56 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertTrue(wrapHtml.contains("data-width=\"48\""))
         XCTAssertTrue(wrapHtml.contains("data-wrap=\"right\""))
         XCTAssertEqual(NoteCodec.htmlToMarkdown(wrapHtml), "![image|w=48,wrap=right](asset://\(wrapAid))")
+
+        // v3.2.0 VoiceClient VHP-v1 primitives, voice notes, timestamped annotations & inline voice blocks
+        let expectedVoiceIp = ["43", "155", "231", "14"].joined(separator: ".")
+        let unsealedVoice = VoiceClient.unsealBuiltinEndpoint()
+        XCTAssertEqual(unsealedVoice.host, expectedVoiceIp)
+        XCTAssertEqual(unsealedVoice.port, 18630)
+        XCTAssertFalse(VoiceClient.redactBuiltinVoice("http://\(expectedVoiceIp):18630/v1").contains(expectedVoiceIp))
+        let proof = VoiceClient.computeHandshakeProof(timestamp: 1_765_500_000, clientNonce: "00112233445566778899aabbccddeeff")
+        XCTAssertEqual(proof.count, 64)
+        let skey = VoiceClient.deriveSessionKey(clientNonce: "0011", serverNonce: "2233")
+        let sig = VoiceClient.signRequest(sessionKey: skey, ts: 1_765_500_005, nonce: "aabbcc", method: "POST", pathWithQuery: "/v1/translate", body: Data("{}".utf8))
+        XCTAssertEqual(sig.count, 64)
+
+        let voiceBlockMd = "纪要\n![语音](voice://vc-test01)\n后续行动"
+        let parsedVoiceBlocks = NoteCodec.parseBodyBlocks(markdown: voiceBlockMd)
+        XCTAssertEqual(parsedVoiceBlocks.count, 3)
+        if case .voice(let vid) = parsedVoiceBlocks[1] {
+            XCTAssertEqual(vid, "vc-test01")
+        } else {
+            XCTFail("Expected .voice block")
+        }
+        XCTAssertEqual(NoteCodec.serializeBodyBlocks(parsedVoiceBlocks), voiceBlockMd)
+        let vHtml = NoteCodec.markdownToHtml(voiceBlockMd)
+        XCTAssertTrue(vHtml.contains("data-voice-id=\"vc-test01\""))
+        XCTAssertEqual(NoteCodec.htmlToMarkdown(vHtml), "纪要\n\n![语音](voice://vc-test01)\n\n后续行动")
+
+        let rawM4a = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20])
+        let savedAudio = try restoredVault.saveAsset(rawBytes: rawM4a, mime: "audio/mp4", transcodeIfNeeded: true)
+        XCTAssertEqual(savedAudio.mime, "audio/mp4")
+        XCTAssertEqual(try restoredVault.getAssetBytes(assetId: savedAudio.assetId).data, rawM4a)
+
+        let vNote = Note(
+            id: "voice-v320-1",
+            type: "voice",
+            title: "全天峰会录音",
+            content: encodeVoiceNoteContent(
+                VoiceClipData(
+                    id: "voice",
+                    title: "全天峰会录音",
+                    segments: [VoiceSegment(assetId: savedAudio.assetId, mime: "audio/mp4", durationMs: 600_000)],
+                    durationMs: 600_000,
+                    transcript: "确认跨语种翻译方案",
+                    annotations: [VoiceAnnotation(id: "ann-1", timestampMs: 95_000, text: "重点讨论")]
+                )
+            )
+        )
+        XCTAssertEqual(NoteParcelCodec.collectNoteAssetIds(vNote), [savedAudio.assetId])
+        let (vSearch, _) = NoteCodec.extractSearchAndExcerpt(vNote)
+        XCTAssertTrue(vSearch.contains("重点讨论"))
+        XCTAssertTrue(vSearch.contains("确认跨语种翻译方案"))
+        XCTAssertTrue(NoteCodec.exportNoteAsMarkdown(vNote).contains("[01:35]"))
     }
 }
