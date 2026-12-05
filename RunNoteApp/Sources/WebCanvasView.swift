@@ -651,6 +651,7 @@ public struct WebCanvasEditorScreen: View {
             OcrResultEditorSheet(
                 draft: draft,
                 ocrConfig: viewModel.config.ocr,
+                voiceConfig: viewModel.config.voice,
                 primaryActionTitle: "新建图文",
                 onCopy: { txt in
                     UIPasteboard.general.string = txt
