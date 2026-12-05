@@ -250,7 +250,7 @@ public struct TextNoteEditorView: View {
                                     onToast: { viewModel.showToast($0) }
                                 )
                             case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
-                                let frac = CGFloat(min(62, max(28, wPct))) / 100.0
+                                let frac = CGFloat(min(65, max(20, wPct))) / 100.0
                                 let fullW = max(240, UIScreen.main.bounds.width - 36)
                                 HStack(alignment: .top, spacing: 12) {
                                     if wrapMode == "left" {
@@ -1256,11 +1256,11 @@ public struct TextNoteEditorView: View {
         let resolvedWrap = nextWrap ?? curWrap
         let resolvedWidth: Int
         if let nw = nextWidth {
-            resolvedWidth = min(100, max(25, nw))
+            resolvedWidth = min(100, max(20, nw))
         } else if let nwr = nextWrap, nwr != "none", curWrap == "none", curW > 65 {
             resolvedWidth = 45
         } else {
-            resolvedWidth = min(100, max(25, curW))
+            resolvedWidth = min(100, max(20, curW))
         }
         guard resolvedWidth != curW || resolvedWrap != curWrap else { return }
         editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
