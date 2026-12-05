@@ -79,6 +79,7 @@ struct OcrDraftPayload: Identifiable {
 struct OcrResultEditorSheet: View {
     let draft: OcrDraftPayload
     let ocrConfig: OcrConfig
+    var voiceConfig: VoiceConfig = VoiceConfig()
     var primaryActionTitle: String = "插入正文"
     var onReplaceAsset: ((_ oldAssetId: String, _ newBytes: Data, _ mime: String) -> String?)? = nil
     var onAutoIndexReplaced: ((_ text: String, _ assetIds: [String]) -> Void)? = nil
@@ -99,12 +100,14 @@ struct OcrResultEditorSheet: View {
     @State private var currentInitFormat: String
     @State private var currentAssetIds: [String]
     @State private var inlineRectifyReq: PerspectiveCropRequest?
+    @State private var showTranslateSheet: Bool = false
     @State private var loadingFormat: Bool = false
     @State private var errorHint: String = ""
 
     init(
         draft: OcrDraftPayload,
         ocrConfig: OcrConfig,
+        voiceConfig: VoiceConfig = VoiceConfig(),
         primaryActionTitle: String = "插入正文",
         onReplaceAsset: ((_ oldAssetId: String, _ newBytes: Data, _ mime: String) -> String?)? = nil,
         onAutoIndexReplaced: ((_ text: String, _ assetIds: [String]) -> Void)? = nil,
@@ -144,6 +147,7 @@ struct OcrResultEditorSheet: View {
 
         self.draft = draft
         self.ocrConfig = ocrConfig
+        self.voiceConfig = voiceConfig
         self.primaryActionTitle = primaryActionTitle
         self.onReplaceAsset = onReplaceAsset
         self.onAutoIndexReplaced = onAutoIndexReplaced
@@ -186,6 +190,23 @@ struct OcrResultEditorSheet: View {
                     .disabled(loadingFormat)
                     .onChange(of: selectedFormat) { nextFmt in
                         switchFormat(to: nextFmt)
+                    }
+
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            showTranslateSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "character.bubble")
+                                Text("翻译")
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .disabled(loadingFormat)
                     }
 
                     if canRectifySingleImage {
@@ -319,6 +340,16 @@ struct OcrResultEditorSheet: View {
                 PerspectiveCropSheet(request: req) { rectifiedJpeg, shouldReplace in
                     handleRectifiedResult(rectifiedJpeg: rectifiedJpeg, shouldReplace: shouldReplace)
                 }
+            }
+            .sheet(isPresented: $showTranslateSheet) {
+                TranslateTextSheetView(
+                    initialText: text,
+                    voiceConfig: voiceConfig,
+                    primaryActionTitle: "替换结果"
+                ) { translated in
+                    text = translated
+                }
+                .environment(\.runPalette, palette)
             }
         }
     }
@@ -1046,6 +1077,7 @@ struct FullscreenAssetImageViewer: View {
 struct TextMarkdownPreviewPane: View {
     let markdown: String
     let embeds: [TextEmbedItem]
+    var voiceClips: [VoiceClipData] = []
     let vault: VaultManager
     let onPreviewAsset: (String) -> Void
     let onToggleTodoLine: (Int) -> Void
@@ -1053,6 +1085,7 @@ struct TextMarkdownPreviewPane: View {
     @Environment(\.runPalette) private var palette
 
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
+    private static let inlineVoiceRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]+)\\)")
     private static let tableDelimiterCellRegex = try? NSRegularExpression(pattern: "^:?-+:?$")
 
     private enum PreviewBlock: Identifiable {
@@ -1366,6 +1399,22 @@ struct TextMarkdownPreviewPane: View {
                     onPreviewAsset(meta.assetId)
                 }
             }
+
+            ForEach(extractVoiceIds(in: trimmed), id: \.self) { vid in
+                if let vc = voiceClips.first(where: { $0.id == vid }) {
+                    VoiceClipCardView(
+                        clip: vc,
+                        voiceConfig: VoiceConfig(),
+                        vault: vault,
+                        compact: true,
+                        readOnly: true,
+                        autoStartRecord: false,
+                        onRemoveClip: nil,
+                        onUpdateClip: { _, _ in },
+                        onToast: { _ in }
+                    )
+                }
+            }
         }
     }
 
@@ -1389,10 +1438,25 @@ struct TextMarkdownPreviewPane: View {
         }
     }
 
+    private func extractVoiceIds(in line: String) -> [String] {
+        guard let regex = Self.inlineVoiceRegex else { return [] }
+        let ns = line as NSString
+        return regex.matches(in: line, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            m.numberOfRanges >= 3 ? ns.substring(with: m.range(at: 2)) : nil
+        }
+    }
+
     private func stripInlineImages(from line: String) -> String {
-        guard let regex = Self.inlineAssetRegex else { return line }
-        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-        return regex.stringByReplacingMatches(in: line, range: range, withTemplate: "").trimmingCharacters(in: .whitespaces)
+        var working = line
+        if let regex = Self.inlineAssetRegex {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = regex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+        if let vRegex = Self.inlineVoiceRegex {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = vRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+        return working.trimmingCharacters(in: .whitespaces)
     }
 }
 
