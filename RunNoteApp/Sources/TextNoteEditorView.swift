@@ -14,25 +14,33 @@ public struct TextNoteEditorView: View {
     private enum EditableSegmentItem: Identifiable, Equatable {
         case text(id: UUID, content: String)
         case image(id: UUID, assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
+        case voice(id: UUID, voiceId: String)
 
         var id: UUID {
             switch self {
             case .text(let id, _): return id
             case .image(let id, _, _, _, _): return id
+            case .voice(let id, _): return id
             }
         }
     }
 
-    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
+    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice)://([A-Za-z0-9_-]+)\\)")
 
-    private static func makeEditableSegments(markdown: String, embeds: [TextEmbedItem]) -> [EditableSegmentItem] {
-        let blocks = NoteCodec.parseBodyBlocks(markdown: markdown, knownAssetIds: embeds.map(\.assetId))
+    private static func makeEditableSegments(markdown: String, embeds: [TextEmbedItem], voiceClips: [VoiceClipData] = []) -> [EditableSegmentItem] {
+        let blocks = NoteCodec.parseBodyBlocks(
+            markdown: markdown,
+            knownAssetIds: embeds.map(\.assetId),
+            knownVoiceIds: voiceClips.map(\.id)
+        )
         return blocks.map { block in
             switch block {
             case .text(let t):
                 return .text(id: UUID(), content: t)
             case .image(let aid, let alt, let w, let wr):
                 return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
+            case .voice(let vid):
+                return .voice(id: UUID(), voiceId: vid)
             }
         }
     }
@@ -44,6 +52,8 @@ public struct TextNoteEditorView: View {
                 return .text(t)
             case .image(_, let aid, let alt, let w, let wr):
                 return .image(assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
+            case .voice(_, let vid):
+                return .voice(voiceId: vid)
             }
         }
     }
@@ -55,6 +65,7 @@ public struct TextNoteEditorView: View {
     @State private var focusedSegmentId: UUID?
     @State private var focusedCursorOffset: Int = 0
     @State private var embeds: [TextEmbedItem]
+    @State private var voiceClips: [VoiceClipData]
     @State private var linkedDiagrams: [LinkedDiagramEmbed]
     @State private var editorMode: String = "edit" // "edit" | "preview"
     @State private var saveStatus: String = "已保存"
@@ -77,6 +88,10 @@ public struct TextNoteEditorView: View {
     @State private var scopedPdfDoc: ScopedPdfDocument?
     @State private var previewAssetId: String?
     @State private var showTableSheet: Bool = false
+    @State private var showVoicePickerSheet: Bool = false
+    @State private var showInlineAudioImporter: Bool = false
+    @State private var showTranslateSheet: Bool = false
+    @State private var autoRecordVoiceId: String?
     @State private var showPresenter: Bool = false
     @State private var debounceTask: Task<Void, Never>?
 
@@ -89,7 +104,8 @@ public struct TextNoteEditorView: View {
             (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
         )
         let initialEmbeds = NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd)
-        let initialSegments = Self.makeEditableSegments(markdown: resolvedMd, embeds: initialEmbeds)
+        let initialVoice = parseTextVoiceClips(note.content)
+        let initialSegments = Self.makeEditableSegments(markdown: resolvedMd, embeds: initialEmbeds, voiceClips: initialVoice)
         let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(initialSegments))
         self._currentNote = State(initialValue: note)
         self._title = State(initialValue: note.title)
@@ -100,6 +116,7 @@ public struct TextNoteEditorView: View {
             return false
         })?.id)
         self._embeds = State(initialValue: initialEmbeds)
+        self._voiceClips = State(initialValue: initialVoice)
         self._linkedDiagrams = State(initialValue: NoteCodec.extractLinkedDiagrams(content: note.content))
     }
 
@@ -186,6 +203,34 @@ public struct TextNoteEditorView: View {
                                     onWrapChange: { wr in updateImageSegmentLayout(segmentId: segId, nextWrap: wr) },
                                     onMoveUp: { moveImageSegment(segmentId: segId, direction: -1) },
                                     onMoveDown: { moveImageSegment(segmentId: segId, direction: 1) }
+                                )
+                            case .singleVoice(_, let segId, let vid):
+                                let clip = voiceClips.first(where: { $0.id == vid }) ?? VoiceClipData(id: vid, title: "语音片段")
+                                VoiceClipCardView(
+                                    clip: clip,
+                                    voiceConfig: viewModel.config.voice,
+                                    vault: viewModel.vault,
+                                    compact: true,
+                                    readOnly: false,
+                                    autoStartRecord: autoRecordVoiceId == vid,
+                                    onRemoveClip: { removeVoiceSegment(segmentId: segId) },
+                                    onUpdateClip: { updatedClip, immediate in
+                                        if autoRecordVoiceId == vid { autoRecordVoiceId = nil }
+                                        var fixed = updatedClip
+                                        fixed.id = vid
+                                        if let idx = voiceClips.firstIndex(where: { $0.id == vid }) {
+                                            voiceClips[idx] = fixed
+                                        } else {
+                                            voiceClips.append(fixed)
+                                        }
+                                        if immediate {
+                                            isDirty = true
+                                            flushSaveImmediately()
+                                        } else {
+                                            scheduleAutoSave()
+                                        }
+                                    },
+                                    onToast: { viewModel.showToast($0) }
                                 )
                             case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
                                 let frac = CGFloat(min(62, max(28, wPct))) / 100.0
@@ -302,6 +347,7 @@ public struct TextNoteEditorView: View {
                         TextMarkdownPreviewPane(
                             markdown: markdownBody,
                             embeds: embeds,
+                            voiceClips: voiceClips,
                             vault: viewModel.vault,
                             onPreviewAsset: { previewAssetId = $0 },
                             onToggleTodoLine: { lineIdx in toggleTodoAtLine(lineIdx) }
@@ -359,7 +405,8 @@ public struct TextNoteEditorView: View {
                     (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
                 )
                 let nextEmbeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
-                let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds)
+                let nextVoice = parseTextVoiceClips(nextNote.content)
+                let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds, voiceClips: nextVoice)
                 let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
                 currentNote = nextNote
                 if title != nextNote.title {
@@ -373,6 +420,7 @@ public struct TextNoteEditorView: View {
                     return false
                 })?.id
                 embeds = nextEmbeds
+                voiceClips = nextVoice
                 linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
                 saveStatus = "已保存"
             }
@@ -416,6 +464,38 @@ public struct TextNoteEditorView: View {
             InteractiveTableEditorSheet { tableMd in
                 appendOcrTextIntoFocusedSegment(tableMd)
                 flushSaveImmediately()
+            }
+            .environment(\.runPalette, palette)
+        }
+        .sheet(isPresented: $showVoicePickerSheet) {
+            VoiceNotePickerSheetView(vault: viewModel.vault) { pickedClip in
+                insertVoiceClipInline(pickedClip, autoStart: false)
+            }
+            .environment(\.runPalette, palette)
+        }
+        .fileImporter(
+            isPresented: $showInlineAudioImporter,
+            allowedContentTypes: [.audio],
+            allowsMultipleSelection: false
+        ) { res in
+            if case .success(let urls) = res, let first = urls.first {
+                importInlineAudioFile(url: first)
+            }
+        }
+        .sheet(isPresented: $showTranslateSheet) {
+            let fullSrc = editSegments.compactMap { seg -> String? in
+                if case .text(_, let t) = seg, !t.isEmpty { return t }
+                return nil
+            }.joined(separator: "\n")
+            TranslateTextSheetView(
+                initialText: fullSrc,
+                voiceConfig: viewModel.config.voice,
+                primaryActionTitle: "插入下方"
+            ) { translated in
+                if !translated.isEmpty {
+                    appendOcrTextIntoFocusedSegment(translated)
+                    flushSaveImmediately()
+                }
             }
             .environment(\.runPalette, palette)
         }
@@ -486,6 +566,7 @@ public struct TextNoteEditorView: View {
             OcrResultEditorSheet(
                 draft: draft,
                 ocrConfig: viewModel.config.ocr,
+                voiceConfig: viewModel.config.voice,
                 primaryActionTitle: "插入正文",
                 onReplaceAsset: { oldAssetId, newBytes, mime in
                     replaceNoteAssetCleanly(oldAssetId: oldAssetId, newBytes: newBytes, mime: mime)
@@ -709,6 +790,43 @@ public struct TextNoteEditorView: View {
                 .foregroundStyle(palette.textPrimary)
             }
 
+            Menu {
+                Button {
+                    let clipId = "vc-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
+                    insertVoiceClipInline(VoiceClipData(id: clipId, title: "语音片段"), autoStart: true)
+                } label: {
+                    Label("立即录音", systemImage: "mic.fill")
+                }
+                Button {
+                    showVoicePickerSheet = true
+                } label: {
+                    Label("插入语音笔记", systemImage: "waveform")
+                }
+                Button {
+                    showInlineAudioImporter = true
+                } label: {
+                    Label("导入音频", systemImage: "waveform.badge.plus")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "mic")
+                    Text("语音")
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+            }
+
+            Button {
+                showTranslateSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "character.bubble")
+                    Text("翻译")
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+            }
+
             if embeds.count > 1 {
                 Button {
                     showOcrPicker = true
@@ -882,11 +1000,15 @@ public struct TextNoteEditorView: View {
             if !diag.updatedAt.isEmpty { obj["updatedAt"] = .string(diag.updatedAt) }
             return .object(obj)
         }
-        updated.content = [
+        var nextContent: [String: JSONValue] = [
             "html": .string(NoteCodec.markdownToHtml(finalMd)),
             "markdown": .string(finalMd),
             "embeds": .array(diagramsArray),
         ]
+        if !voiceClips.isEmpty {
+            nextContent["voiceClips"] = .array(voiceClips.map { .object(encodeVoiceNoteContent($0, includeClipMeta: true)) })
+        }
+        updated.content = nextContent
         return updated
     }
 
@@ -944,6 +1066,8 @@ public struct TextNoteEditorView: View {
                                     embeds.append(TextEmbedItem(assetId: aid, mime: "image/jpeg", name: "image"))
                                 }
                                 return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
+                            case .voice(let vid):
+                                return .voice(id: UUID(), voiceId: vid)
                             }
                         }
                         editSegments.replaceSubrange(idx...idx, with: expandedItems)
@@ -1033,12 +1157,14 @@ public struct TextNoteEditorView: View {
     private enum EditDisplayRow {
         case singleText(segIdx: Int, segId: UUID)
         case singleImage(segIdx: Int, segId: UUID, assetId: String, widthPercent: Int, wrapMode: String)
+        case singleVoice(segIdx: Int, segId: UUID, voiceId: String)
         case wrappedPair(imgIdx: Int, imgId: UUID, assetId: String, widthPercent: Int, wrapMode: String, txtId: UUID)
 
         var id: UUID {
             switch self {
             case .singleText(_, let id): return id
             case .singleImage(_, let id, _, _, _): return id
+            case .singleVoice(_, let id, _): return id
             case .wrappedPair(_, let id, _, _, _, _): return id
             }
         }
@@ -1058,6 +1184,9 @@ public struct TextNoteEditorView: View {
                     continue
                 }
                 rows.append(.singleImage(segIdx: i, segId: imgId, assetId: aid, widthPercent: wPct, wrapMode: wrapMode))
+                i += 1
+            case .voice(let vId, let voiceId):
+                rows.append(.singleVoice(segIdx: i, segId: vId, voiceId: voiceId))
                 i += 1
             case .text(let txtId, _):
                 rows.append(.singleText(segIdx: i, segId: txtId))
@@ -1183,6 +1312,118 @@ public struct TextNoteEditorView: View {
         flushSaveImmediately()
     }
 
+    private func insertVoiceClipInline(_ clip: VoiceClipData, autoStart: Bool) {
+        if let idx = voiceClips.firstIndex(where: { $0.id == clip.id }) {
+            voiceClips[idx] = clip
+        } else {
+            voiceClips.append(clip)
+        }
+        if autoStart {
+            autoRecordVoiceId = clip.id
+        }
+        let targetIdx: Int? = {
+            if let fid = focusedSegmentId,
+               let exact = editSegments.firstIndex(where: { $0.id == fid }),
+               case .text = editSegments[exact] {
+                return exact
+            }
+            return editSegments.lastIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            })
+        }()
+
+        let afterId = UUID()
+        if let idx = targetIdx, case .text(let segId, let rawText) = editSegments[idx] {
+            let ns = rawText as NSString
+            let clampedOffset = min(max(0, focusedCursorOffset), ns.length)
+            var before = ns.substring(to: clampedOffset)
+            if before.hasSuffix("\n") { before.removeLast() }
+            var after = ns.substring(from: clampedOffset)
+            if after.hasPrefix("\n") { after.removeFirst() }
+            editSegments[idx] = .text(id: segId, content: before)
+            editSegments.insert(.voice(id: UUID(), voiceId: clip.id), at: idx + 1)
+            editSegments.insert(.text(id: afterId, content: after), at: idx + 2)
+        } else {
+            editSegments.append(.voice(id: UUID(), voiceId: clip.id))
+            editSegments.append(.text(id: afterId, content: ""))
+        }
+        focusedSegmentId = afterId
+        focusedCursorOffset = 0
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func removeVoiceSegment(segmentId: UUID) {
+        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .voice(_, let removedVoiceId) = editSegments[idx] else {
+            return
+        }
+        editSegments.remove(at: idx)
+        if idx > 0 && idx < editSegments.count,
+           case .text(let prevId, let prevStr) = editSegments[idx - 1],
+           case .text(_, let nextStr) = editSegments[idx] {
+            let merged = prevStr.isEmpty ? nextStr : (nextStr.isEmpty ? prevStr : "\(prevStr)\n\(nextStr)")
+            editSegments[idx - 1] = .text(id: prevId, content: merged)
+            editSegments.remove(at: idx)
+            focusedSegmentId = prevId
+        }
+        if !editSegments.contains(where: {
+            if case .text = $0 { return true }
+            return false
+        }) {
+            let fallbackId = UUID()
+            editSegments.append(.text(id: fallbackId, content: ""))
+            focusedSegmentId = fallbackId
+        }
+        let stillUsed = editSegments.contains {
+            if case .voice(_, let vid) = $0 { return vid == removedVoiceId }
+            return false
+        }
+        if !stillUsed {
+            voiceClips.removeAll { $0.id == removedVoiceId }
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func importInlineAudioFile(url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let bytes = try? Data(contentsOf: url), !bytes.isEmpty else {
+            viewModel.showToast("读取音频失败")
+            return
+        }
+        guard bytes.count <= VoiceClient.maxAudioUploadBytes else {
+            viewModel.showToast("音频过大（上限 50MB）")
+            return
+        }
+        let ext = url.pathExtension.lowercased().isEmpty ? "m4a" : url.pathExtension.lowercased()
+        let mime: String
+        switch ext {
+        case "mp3": mime = "audio/mpeg"
+        case "wav": mime = "audio/wav"
+        case "aac": mime = "audio/aac"
+        case "ogg": mime = "audio/ogg"
+        default: mime = "audio/mp4"
+        }
+        let durMs = probeAudioDurationMs(data: bytes, fileExtension: ext)
+        guard let saved = try? viewModel.vault.saveAsset(rawBytes: bytes, mime: mime, transcodeIfNeeded: false) else {
+            viewModel.showToast("导入音频失败")
+            return
+        }
+        let clipId = "vc-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
+        let newClip = VoiceClipData(
+            id: clipId,
+            title: "语音片段",
+            segments: [VoiceSegment(assetId: saved.assetId, mime: saved.mime, durationMs: durMs, createdAt: NoteCodec.utcNowIso())],
+            durationMs: durMs
+        )
+        insertVoiceClipInline(newClip, autoStart: false)
+    }
+
     private func insertImageData(_ rawData: Data, mime: String) {
         guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) || !rawData.isEmpty else { return }
         do {
@@ -1242,12 +1483,14 @@ public struct TextNoteEditorView: View {
             (nextMdRaw?.isEmpty == false) ? nextMdRaw! : NoteCodec.htmlToMarkdown(nextHtmlRaw)
         )
         let nextEmbeds = NoteCodec.extractTextEmbeds(content: updatedNote.content, markdown: resolvedMd)
-        let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds)
+        let nextVoice = parseTextVoiceClips(updatedNote.content)
+        let rebuiltSegs = Self.makeEditableSegments(markdown: resolvedMd, embeds: nextEmbeds, voiceClips: nextVoice)
         let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
         markdownBody = canonicalMd
         editSegments = rebuiltSegs
         currentNote = updatedNote
         embeds = nextEmbeds
+        voiceClips = nextVoice
         linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: updatedNote.content)
         isDirty = false
         saveStatus = "已保存"
@@ -1556,3 +1799,4 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
+
