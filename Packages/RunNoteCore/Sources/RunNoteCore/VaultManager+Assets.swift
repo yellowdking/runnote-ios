@@ -9,7 +9,7 @@ extension VaultManager {
 
         // Perform CPU-heavy HEIC/48MP transcoding & SHA-256 outside `lockObj` so UI reads never stall
         let cleanMimeHint = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let shouldTranscodeImage = transcodeIfNeeded && !cleanMimeHint.hasPrefix("audio/")
+        let shouldTranscodeImage = transcodeIfNeeded && cleanMimeHint.hasPrefix("image/")
         let (finalBytes, finalMime): (Data, String)
         if shouldTranscodeImage {
             (finalBytes, finalMime) = try ImageTranscoder.normalizeForVault(rawBytes, preferredMime: mime)

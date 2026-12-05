@@ -294,6 +294,8 @@ private struct HistoryVersionPreviewSheet: View {
                     markdown: resolvedMd,
                     embeds: embeds,
                     voiceClips: parseTextVoiceClips(record.note.content),
+                    docAttachments: parseTextDocAttachments(record.note.content),
+                    readOnly: true,
                     vault: viewModel.vault,
                     onPreviewAsset: { previewAssetId = $0 },
                     onToggleTodoLine: { _ in }
