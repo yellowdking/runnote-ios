@@ -4,6 +4,7 @@ public enum NoteBodyBlock: Equatable, Sendable {
     case text(String)
     case image(assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
     case voice(voiceId: String)
+    case doc(docId: String)
 }
 
 public enum NoteCodec {
@@ -17,7 +18,9 @@ public enum NoteCodec {
     private static let mdInlineAssetImgRegex = try! NSRegularExpression(pattern: "!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", options: [.caseInsensitive])
     private static let mdVoiceLineRegex = try! NSRegularExpression(pattern: "^!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]{1,96})\\)$")
     private static let mdInlineVoiceRegex = try! NSRegularExpression(pattern: "!\\[[^\\]]*\\]\\(voice://[A-Za-z0-9_-]{1,96}\\)", options: [.caseInsensitive])
-    private static let mdInlineMediaBlockRegex = try! NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice)://([A-Za-z0-9_-]+)\\)")
+    private static let mdDocLineRegex = try! NSRegularExpression(pattern: "^!\\[([^\\]]*)\\]\\(doc://([A-Za-z0-9_-]{1,96})\\)$")
+    private static let mdInlineDocRegex = try! NSRegularExpression(pattern: "!\\[[^\\]]*\\]\\(doc://[A-Za-z0-9_-]{1,96}\\)", options: [.caseInsensitive])
+    private static let mdInlineMediaBlockRegex = try! NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice|doc)://([A-Za-z0-9_-]+)\\)")
     private static let mdLinkedDiagramFooterRegex = try! NSRegularExpression(
         pattern: "(?:^|\\n+)(?:---\\s*\\n+)?##\\s*关联图示\\s*\\n+(?:-\\s*\\[[^\\]]*\\]\\(runnote://note/[^\\)]*\\)(?:\\s*\\([^\\)]*\\))?\\s*\\n*)+",
         options: [.anchorsMatchLines]
@@ -586,6 +589,14 @@ public enum NoteCodec {
                 continue
             }
 
+            if let groups = regexGroups(mdDocLineRegex, in: stripped) {
+                closeList()
+                let did = escapeHtml(groups[2].trimmingCharacters(in: .whitespacesAndNewlines))
+                out.append("<div class=\"rn-doc-block\" contenteditable=\"false\" data-doc-id=\"\(did)\"></div>")
+                lineIdx += 1
+                continue
+            }
+
             if let groups = regexGroups(mdAssetLineRegex, in: stripped) {
                 closeList()
                 let parsed = parseImageAltMeta(groups[1])
@@ -696,6 +707,9 @@ public enum NoteCodec {
         s = replaceDotAll(#"<div[^>]*data-voice-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>"#, in: s) { g in
             "\n![语音](voice://\(g[1].trimmingCharacters(in: .whitespacesAndNewlines)))\n"
         }
+        s = replaceDotAll(#"<div[^>]*data-doc-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>"#, in: s) { g in
+            "\n![文档](doc://\(g[1].trimmingCharacters(in: .whitespacesAndNewlines)))\n"
+        }
         let figWidthRe = try! NSRegularExpression(pattern: #"data-width=["'](\d+)["']"#, options: [.caseInsensitive])
         let figWrapRe = try! NSRegularExpression(pattern: #"data-wrap=["'](none|left|right)["']"#, options: [.caseInsensitive])
         let figAltRe = try! NSRegularExpression(pattern: #"<img[^>]*\balt=["']([^"']*)["']"#, options: [.caseInsensitive])
@@ -747,13 +761,21 @@ public enum NoteCodec {
             let htmlStr = sanitized["html"]?.stringValue ?? ""
             let mdStr = sanitized["markdown"]?.stringValue ?? ""
             let rawPlain = stripHtml(htmlStr).isEmpty ? stripHtml(markdownToHtml(mdStr)) : stripHtml(htmlStr)
-            let strippedMedia = regexReplace(mdInlineVoiceRegex, in: regexReplace(mdInlineAssetImgRegex, in: rawPlain, with: " "), with: " ")
+            let strippedMedia = regexReplace(
+                mdInlineDocRegex,
+                in: regexReplace(mdInlineVoiceRegex, in: regexReplace(mdInlineAssetImgRegex, in: rawPlain, with: " "), with: " "),
+                with: " "
+            )
             let plain = regexReplace(wsRegex, in: strippedMedia, with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !plain.isEmpty { parts.append(plain) }
             let diagrams = extractLinkedDiagrams(content: sanitized)
             for emb in diagrams where !emb.title.isEmpty {
                 parts.append(emb.title)
+            }
+            let docAtts = parseTextDocAttachments(sanitized)
+            for doc in docAtts where !doc.fileName.isEmpty {
+                parts.append(doc.fileName)
             }
             let voiceClips = parseTextVoiceClips(sanitized)
             for vc in voiceClips {
@@ -773,6 +795,8 @@ public enum NoteCodec {
             let imgCount = uniqueAssets.count
             if !plain.isEmpty {
                 excerpt = String(plain.prefix(96))
+            } else if !docAtts.isEmpty {
+                excerpt = "[文档 · \(docAtts.count)]"
             } else if !voiceClips.isEmpty {
                 if let firstTx = voiceClips.first(where: { !$0.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.transcript {
                     excerpt = String(firstTx.prefix(96))
@@ -1027,13 +1051,15 @@ public enum NoteCodec {
     public static func parseBodyBlocks(
         markdown: String,
         knownAssetIds: [String] = [],
-        knownVoiceIds: [String] = []
+        knownVoiceIds: [String] = [],
+        knownDocIds: [String] = []
     ) -> [NoteBodyBlock] {
         let norm = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let ns = norm as NSString
         let matches = mdInlineMediaBlockRegex.matches(in: norm, range: NSRange(location: 0, length: ns.length))
         var referenced = Set<String>()
         var referencedVoice = Set<String>()
+        var referencedDoc = Set<String>()
         var out: [NoteBodyBlock] = []
 
         if matches.isEmpty {
@@ -1053,7 +1079,15 @@ public enum NoteCodec {
                     voiceExtras.append(clean)
                 }
             }
-            if extras.isEmpty && voiceExtras.isEmpty {
+            var docExtras: [String] = []
+            var seenDocExtras = Set<String>()
+            for raw in knownDocIds {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, seenDocExtras.insert(clean).inserted {
+                    docExtras.append(clean)
+                }
+            }
+            if extras.isEmpty && voiceExtras.isEmpty && docExtras.isEmpty {
                 return [.text(norm)]
             }
             let lead = norm.hasSuffix("\n") ? String(norm.dropLast()) : norm
@@ -1064,6 +1098,10 @@ public enum NoteCodec {
             }
             for vid in voiceExtras {
                 out.append(.voice(voiceId: vid))
+                out.append(.text(""))
+            }
+            for did in docExtras {
+                out.append(.doc(docId: did))
                 out.append(.text(""))
             }
             return out
@@ -1086,6 +1124,10 @@ public enum NoteCodec {
                 let vid = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
                 referencedVoice.insert(vid)
                 out.append(.voice(voiceId: vid))
+            } else if scheme == "doc" {
+                let did = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                referencedDoc.insert(did)
+                out.append(.doc(docId: did))
             } else {
                 let rawAlt = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let parsed = parseImageAltMeta(rawAlt)
@@ -1116,6 +1158,13 @@ public enum NoteCodec {
                 out.append(.text(""))
             }
         }
+        for rawDid in knownDocIds {
+            let cleanDid = rawDid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanDid.isEmpty, referencedDoc.insert(cleanDid).inserted {
+                out.append(.doc(docId: cleanDid))
+                out.append(.text(""))
+            }
+        }
         return out
     }
 
@@ -1123,7 +1172,7 @@ public enum NoteCodec {
         guard !blocks.isEmpty else { return "" }
         let hasMedia = blocks.contains {
             switch $0 {
-            case .image, .voice: return true
+            case .image, .voice, .doc: return true
             case .text: return false
             }
         }
@@ -1151,6 +1200,11 @@ public enum NoteCodec {
                 let cleanVid = vid.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanVid.isEmpty {
                     parts.append("![语音](voice://\(cleanVid))")
+                }
+            case .doc(let did):
+                let cleanDid = did.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanDid.isEmpty {
+                    parts.append("![文档](doc://\(cleanDid))")
                 }
             }
         }
