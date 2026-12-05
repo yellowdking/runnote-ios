@@ -9,7 +9,6 @@ import ImageIO
 import UniformTypeIdentifiers
 #endif
 
-private typealias JSONValue = RunNoteCore.JSONValue
 
 extension RunNoteCoreTests {
     func testV300LtsHardeningSuite() async throws {
