@@ -39,6 +39,13 @@ public struct SettingsSheet: View {
     @State private var ocrStatusLabel: String = "官方中继"
     @State private var ocrPingOk: Bool?
 
+    // Voice & Translation state
+    @State private var voiceChoice: String = "builtin"
+    @State private var voiceHostDraft: String = ""
+    @State private var voicePortDraft: String = "18630"
+    @State private var voiceStatusLabel: String = "官方中继"
+    @State private var voicePingOk: Bool?
+
     // Sync Relay state
     @State private var relayStatus: SyncBridge.RelayStatus?
     @State private var relayChoice: String = "builtin"
@@ -71,6 +78,7 @@ public struct SettingsSheet: View {
                     appearanceCard
                     securityCard
                     ocrCard
+                    voiceCard
                     syncRelayCard
                     backupCard
                 }
@@ -361,6 +369,87 @@ public struct SettingsSheet: View {
         }
     }
 
+    private var voiceCard: some View {
+        let isCustomSaved = viewModel.config.voice.mode == "custom"
+        return settingsCard(title: "语音与翻译") {
+            PillSegmentedControl(
+                options: [("builtin", "官方中继"), ("custom", "自定义中继")],
+                selectedKey: voiceChoice
+            ) { next in
+                voiceChoice = next
+                voicePingOk = nil
+                if next == "builtin" {
+                    voiceStatusLabel = "官方中继"
+                    if isCustomSaved {
+                        let portNum = Int(voicePortDraft) ?? 18630
+                        if let saved = try? viewModel.vault.saveVoiceConfig(
+                            host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                            port: portNum,
+                            mode: "builtin"
+                        ) {
+                            viewModel.config.voice = saved
+                            viewModel.showToast("已切换为官方中继")
+                        }
+                    }
+                } else {
+                    voiceStatusLabel = (isCustomSaved && !viewModel.config.voice.host.isEmpty) ? "自定义中继" : "未配置自定义中继"
+                }
+            }
+
+            HStack {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(voicePingOk == false ? palette.danger : palette.success)
+                        .frame(width: 8, height: 8)
+                    Text(voiceStatusLabel)
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                Spacer()
+                Button("测试") {
+                    pingVoiceAction()
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.accent)
+            }
+
+            if voiceChoice == "custom" {
+                HStack(spacing: 8) {
+                    TextField("IP 地址或域名", text: $voiceHostDraft)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .modifier(RunInputBoxModifier())
+
+                    TextField("18630", text: $voicePortDraft)
+                        .textFieldStyle(.plain)
+                        .keyboardType(.numberPad)
+                        .frame(width: 88)
+                        .modifier(RunInputBoxModifier())
+                }
+
+                Button {
+                    saveCustomVoiceAction()
+                } label: {
+                    Text("保存")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(palette.accent, in: Capsule())
+                }
+
+                DeployCommandGuideBox(
+                    title: "自建部署命令",
+                    command: VoiceClient.deployCommand
+                ) {
+                    UIPasteboard.general.string = VoiceClient.deployCommand
+                    viewModel.showToast("已复制命令")
+                }
+            }
+        }
+    }
+
     private var syncRelayCard: some View {
         let isCustomSaved = relayStatus?.mode == .custom
         let isCnSaved = relayStatus?.mode == .builtinCn
@@ -642,6 +731,12 @@ public struct SettingsSheet: View {
         }
         ocrStatusLabel = ocrChoice == "builtin" ? "官方中继" : (ocr.host.isEmpty ? "未配置自定义中继" : "自定义中继")
 
+        let voice = viewModel.config.voice
+        voiceChoice = voice.mode == "custom" ? "custom" : "builtin"
+        voiceHostDraft = voice.host
+        voicePortDraft = "\(voice.port)"
+        voiceStatusLabel = voiceChoice == "builtin" ? "官方中继" : (voice.host.isEmpty ? "未配置自定义中继" : "自定义中继")
+
         Task {
             let st = await viewModel.syncBridge.getRelayStatus()
             relayStatus = st
@@ -744,6 +839,52 @@ public struct SettingsSheet: View {
             viewModel.config.ocr = saved
             ocrStatusLabel = "自定义中继"
             ocrPingOk = nil
+            viewModel.showToast("已保存")
+        } catch {
+            viewModel.showToast("服务地址无效")
+        }
+    }
+
+    private func pingVoiceAction() {
+        let mode = voiceChoice
+        let host = voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(voicePortDraft) ?? 18630
+        if mode == "custom" && host.isEmpty {
+            voicePingOk = false
+            voiceStatusLabel = "请输入服务地址"
+            return
+        }
+        voiceStatusLabel = "测试中…"
+        voicePingOk = nil
+        Task {
+            let res = await VoiceClient.ping(
+                host: mode == "builtin" ? "" : host,
+                port: port,
+                mode: mode
+            )
+            voicePingOk = res.ok
+            voiceStatusLabel = res.ok
+                ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
+                : (res.error.isEmpty ? "连接失败" : res.error)
+        }
+    }
+
+    private func saveCustomVoiceAction() {
+        let cleanHost = voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPort = Int(voicePortDraft) ?? 18630
+        guard !cleanHost.isEmpty else {
+            viewModel.showToast("请输入服务地址")
+            return
+        }
+        do {
+            let saved = try viewModel.vault.saveVoiceConfig(
+                host: cleanHost,
+                port: cleanPort,
+                mode: "custom"
+            )
+            viewModel.config.voice = saved
+            voiceStatusLabel = "自定义中继"
+            voicePingOk = nil
             viewModel.showToast("已保存")
         } catch {
             viewModel.showToast("服务地址无效")
