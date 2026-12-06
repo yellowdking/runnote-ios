@@ -12,6 +12,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
     public var voiceText: String
     public var excerpt: String
     public var updatedAt: String
+    public var isLocked: Bool
 
     public init(
         noteId: String,
@@ -23,7 +24,8 @@ public struct FtsIndexedDocument: Sendable, Equatable {
         attachmentText: String = "",
         voiceText: String = "",
         excerpt: String = "",
-        updatedAt: String = ""
+        updatedAt: String = "",
+        isLocked: Bool = false
     ) {
         self.noteId = noteId
         self.noteType = noteType
@@ -35,6 +37,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
         self.voiceText = voiceText
         self.excerpt = excerpt
         self.updatedAt = updatedAt
+        self.isLocked = isLocked
     }
 }
 
@@ -619,58 +622,61 @@ public final class FtsSearchEngine: @unchecked Sendable {
             }
         }
 
+        let fallbackExcerpt = doc.excerpt.isEmpty ? summary.excerpt : doc.excerpt
         let matchSource: String
-        let snippet: String
+        let rawSnippet: String
 
         switch scope {
         case "attachment":
             matchSource = "attachment"
-            snippet = extractContextualSnippet(in: doc.attachmentText, terms: probeTerms, fallback: summary.excerpt)
+            rawSnippet = extractContextualSnippet(in: doc.attachmentText, terms: probeTerms, fallback: fallbackExcerpt)
         case "ocr":
             matchSource = "ocr"
-            snippet = extractContextualSnippet(in: doc.ocrText, terms: probeTerms, fallback: summary.excerpt)
+            rawSnippet = extractContextualSnippet(in: doc.ocrText, terms: probeTerms, fallback: fallbackExcerpt)
         case "voice":
             matchSource = "voice"
-            snippet = extractContextualSnippet(in: doc.voiceText, terms: probeTerms, fallback: summary.excerpt)
+            rawSnippet = extractContextualSnippet(in: doc.voiceText, terms: probeTerms, fallback: fallbackExcerpt)
         case "text":
             if terms.allSatisfy(\.isTagOnly) || (inTags && !inTitle && !inBody) {
                 matchSource = "tag"
-                snippet = summary.excerpt
+                rawSnippet = fallbackExcerpt
             } else if inTitle {
                 matchSource = "title"
-                snippet = inBody
-                    ? extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: summary.excerpt)
-                    : summary.excerpt
+                rawSnippet = inBody
+                    ? extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: fallbackExcerpt)
+                    : fallbackExcerpt
             } else {
                 matchSource = "content"
-                snippet = extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: summary.excerpt)
+                rawSnippet = extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: fallbackExcerpt)
             }
         default:
             if terms.allSatisfy(\.isTagOnly) {
                 matchSource = "tag"
-                snippet = summary.excerpt
+                rawSnippet = fallbackExcerpt
             } else if inAttachment && !(inTitle || inTags || inBody) {
                 matchSource = "attachment"
-                snippet = extractContextualSnippet(in: doc.attachmentText, terms: probeTerms, fallback: summary.excerpt)
+                rawSnippet = extractContextualSnippet(in: doc.attachmentText, terms: probeTerms, fallback: fallbackExcerpt)
             } else if inVoice && !(inTitle || inTags || inBody) {
                 matchSource = "voice"
-                snippet = extractContextualSnippet(in: doc.voiceText, terms: probeTerms, fallback: summary.excerpt)
+                rawSnippet = extractContextualSnippet(in: doc.voiceText, terms: probeTerms, fallback: fallbackExcerpt)
             } else if inOcr && !(inTitle || inTags || inBody) {
                 matchSource = "ocr"
-                snippet = extractContextualSnippet(in: doc.ocrText, terms: probeTerms, fallback: summary.excerpt)
+                rawSnippet = extractContextualSnippet(in: doc.ocrText, terms: probeTerms, fallback: fallbackExcerpt)
             } else if inTitle {
                 matchSource = "title"
-                snippet = inBody
-                    ? extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: summary.excerpt)
-                    : summary.excerpt
+                rawSnippet = inBody
+                    ? extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: fallbackExcerpt)
+                    : fallbackExcerpt
             } else if inTags && !inBody {
                 matchSource = "tag"
-                snippet = summary.excerpt
+                rawSnippet = fallbackExcerpt
             } else {
                 matchSource = "content"
-                snippet = extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: summary.excerpt)
+                rawSnippet = extractContextualSnippet(in: doc.bodyText, terms: probeTerms, fallback: fallbackExcerpt)
             }
         }
+
+        let snippet = doc.isLocked ? "已加锁" : rawSnippet
 
         return (
             SearchResultItem(summary: summary, snippet: snippet, matchSource: matchSource),
