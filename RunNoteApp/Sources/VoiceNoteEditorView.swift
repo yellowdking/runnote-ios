@@ -1505,7 +1505,8 @@ struct VoiceClipCardView: View {
     private func runTranscribeAll() {
         guard !clip.segments.isEmpty, !asrBusy else { return }
         guard voiceConfig.configured else {
-            onToast("请先在设置中配置语音服务")
+            let isCustomUnset = voiceConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom"
+            onToast(isCustomUnset ? "请先在设置中配置语音服务" : "连接失败")
             return
         }
         asrBusy = true
@@ -1565,7 +1566,8 @@ struct VoiceClipCardView: View {
         let src = clip.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !src.isEmpty, !translateBusy else { return }
         guard voiceConfig.configured else {
-            onToast("请先在设置中配置翻译服务")
+            let isCustomUnset = voiceConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom"
+            onToast(isCustomUnset ? "请先在设置中配置翻译服务" : "连接失败")
             return
         }
         translateBusy = true
@@ -1787,7 +1789,8 @@ struct TranslateTextSheetView: View {
         let clean = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !busy else { return }
         guard voiceConfig.configured else {
-            errorText = "请先在设置中配置翻译服务"
+            let isCustomUnset = voiceConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom"
+            errorText = isCustomUnset ? "请先在设置中配置翻译服务" : "连接失败"
             return
         }
         busy = true
