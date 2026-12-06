@@ -36,6 +36,7 @@ let package = Package(
             path: "Sources/RunNoteCore",
             linkerSettings: [
                 .linkedLibrary("z"),
+                .linkedLibrary("sqlite3"),
             ]
         ),
         .testTarget(
