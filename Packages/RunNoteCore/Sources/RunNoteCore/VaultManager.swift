@@ -1,8 +1,14 @@
 import Foundation
+import PDFKit
 
 internal struct IndexEnvelope: Codable {
     var version: Int = 2
     var notes: [String: NoteSummary] = [:]
+}
+
+internal struct DocTextCacheEnvelope: Codable {
+    var version: Int = 1
+    var entries: [String: String] = [:]
 }
 
 internal struct AssetHeaderMeta: Codable {
@@ -46,13 +52,19 @@ public final class VaultManager: @unchecked Sendable {
     public let manifestFile: URL
     public let configFile: URL
     public let indexFile: URL
+    public let docTextCacheFile: URL
     public let syncStateFile: URL
 
+    internal let ftsEngine = FtsSearchEngine()
     internal var dek: Data?
     internal var manifest: VaultManifest?
     internal var config: AppConfig = AppConfig()
     internal var index: [String: NoteSummary] = [:]
+    internal var docTextCache: [String: String] = [:]
+    internal var nonDocAssetIds: Set<String> = []
     internal var lastSnapshotMeta: [String: (ts: TimeInterval, hash: String)] = [:]
+    internal var lastLocalSnapSecKey: String = ""
+    internal var lastLocalSnapSubSeq: Int = 0
     internal var pendingMigratedSyncState: Data?
     internal var stateEpochInternal: UInt64 = 1
 
@@ -80,6 +92,7 @@ public final class VaultManager: @unchecked Sendable {
         self.manifestFile = dataDir.appendingPathComponent("vault.json")
         self.configFile = dataDir.appendingPathComponent("config.enc")
         self.indexFile = dataDir.appendingPathComponent("index.enc")
+        self.docTextCacheFile = dataDir.appendingPathComponent("doc_text_cache.enc")
         self.syncStateFile = dataDir.appendingPathComponent("sync_state.enc")
 
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
@@ -149,6 +162,39 @@ public final class VaultManager: @unchecked Sendable {
         let env = IndexEnvelope(version: 2, notes: index)
         let blob = try VaultCrypto.encryptCodable(env, dek: key, kind: VaultCrypto.kindIndex, fileId: "index")
         try VaultCrypto.atomicWriteBytes(to: indexFile, data: blob)
+    }
+
+    internal func persistDocTextCache() throws {
+        let key = try requireUnlocked()
+        let env = DocTextCacheEnvelope(version: 1, entries: docTextCache)
+        let blob = try VaultCrypto.encryptCodable(env, dek: key, kind: VaultCrypto.kindIndex, fileId: "doc_text_cache")
+        try VaultCrypto.atomicWriteBytes(to: docTextCacheFile, data: blob)
+    }
+
+    internal func loadDocTextCacheUnlocked(key: Data) {
+        docTextCache.removeAll()
+        nonDocAssetIds.removeAll()
+        guard FileManager.default.fileExists(atPath: docTextCacheFile.path),
+              let blob = try? Data(contentsOf: docTextCacheFile) else {
+            return
+        }
+        if let env = try? VaultCrypto.decryptCodable(
+            DocTextCacheEnvelope.self,
+            blob: blob,
+            dek: key,
+            expectedKind: VaultCrypto.kindIndex,
+            fileId: "doc_text_cache"
+        ) {
+            docTextCache = env.entries
+        } else if let plainMap = try? VaultCrypto.decryptCodable(
+            [String: String].self,
+            blob: blob,
+            dek: key,
+            expectedKind: VaultCrypto.kindIndex,
+            fileId: "doc_text_cache"
+        ) {
+            docTextCache = plainMap
+        }
     }
 
     internal func noteFile(_ noteId: String) throws -> URL {
@@ -273,6 +319,9 @@ public final class VaultManager: @unchecked Sendable {
             bumpStateEpochUnlocked()
             config = AppConfig()
             index.removeAll()
+            docTextCache.removeAll()
+            nonDocAssetIds.removeAll()
+            ftsEngine.close()
             lastSnapshotMeta.removeAll()
 
             var firstId: String?
@@ -283,6 +332,7 @@ public final class VaultManager: @unchecked Sendable {
             config.lastNoteId = firstId
             try persistConfig()
             try persistIndex()
+            rebuildFtsIndexUnlocked(persistDocCache: true)
             return status()
         }
     }
@@ -362,6 +412,7 @@ public final class VaultManager: @unchecked Sendable {
         }
 
         index.removeAll()
+        loadDocTextCacheUnlocked(key: unwrapped)
         var needRebuild = false
         if FileManager.default.fileExists(atPath: indexFile.path) {
             do {
@@ -377,8 +428,14 @@ public final class VaultManager: @unchecked Sendable {
 
         if needRebuild {
             try rebuildIndexFromNotes()
+        } else {
+            _ = try? purgeExpiredTrashUnlocked(retentionDays: Self.trashRetentionDays, now: Date())
+            rebuildFtsIndexUnlocked(persistDocCache: true)
         }
-        _ = try? purgeExpiredTrashUnlocked(retentionDays: Self.trashRetentionDays, now: Date())
+        if needRebuild {
+            _ = try? purgeExpiredTrashUnlocked(retentionDays: Self.trashRetentionDays, now: Date())
+        }
+        maybeCreateAutoLocalSnapshotUnlocked()
         DiagLogger.shared.record(domain: "vault", code: "OK", stage: "unlock", ok: true, detail: dataDir.path)
         return status()
     }
@@ -407,6 +464,7 @@ public final class VaultManager: @unchecked Sendable {
             index[note.id] = NoteCodec.makeNoteSummary(note: note, prevOcrText: savedOcr, fallbackSortOrder: Double(idx) * sortStep)
         }
         try persistIndex()
+        rebuildFtsIndexUnlocked(persistDocCache: true)
     }
 
     @discardableResult
@@ -416,6 +474,9 @@ public final class VaultManager: @unchecked Sendable {
             if mf?.authMode == "local" {
                 throw VaultError.invalidArgument("尚未设置密码")
             }
+            ftsEngine.close()
+            docTextCache.removeAll(keepingCapacity: false)
+            nonDocAssetIds.removeAll(keepingCapacity: false)
             VaultCrypto.zeroData(&dek)
             bumpStateEpochUnlocked()
             index.removeAll()
@@ -427,6 +488,9 @@ public final class VaultManager: @unchecked Sendable {
 
     public func forceClearMemory() {
         synchronized {
+            ftsEngine.close()
+            docTextCache.removeAll(keepingCapacity: false)
+            nonDocAssetIds.removeAll(keepingCapacity: false)
             VaultCrypto.zeroData(&dek)
             VaultCrypto.zeroData(&pendingMigratedSyncState)
             bumpStateEpochUnlocked()
@@ -547,8 +611,11 @@ public final class VaultManager: @unchecked Sendable {
 
     internal func scrubLocalKeyManifestBackups() {
         let files = (try? FileManager.default.contentsOfDirectory(at: backupsDir, includingPropertiesForKeys: nil)) ?? []
-        for f in files where f.lastPathComponent.hasSuffix(".json.bak") {
-            try? FileManager.default.removeItem(at: f)
+        for f in files {
+            let name = f.lastPathComponent
+            if name.hasSuffix(".json.bak") || (name.hasPrefix("snap_") && name.hasSuffix(".rnbak")) {
+                try? FileManager.default.removeItem(at: f)
+            }
         }
     }
 
@@ -784,8 +851,12 @@ public final class VaultManager: @unchecked Sendable {
         cleanNote.syncMeta = sm
 
         try writeEncryptedNote(cleanNote, key: key)
-        index[nid] = NoteCodec.makeNoteSummary(note: cleanNote, prevOcrText: cleanOcr)
-        if persistIdx { try persistIndex() }
+        let summary = NoteCodec.makeNoteSummary(note: cleanNote, prevOcrText: cleanOcr)
+        index[nid] = summary
+        if persistIdx {
+            try persistIndex()
+            syncFtsForNoteUnlocked(cleanNote, summary: summary, persistDocCache: true)
+        }
         return cleanNote
     }
 
@@ -873,6 +944,7 @@ public final class VaultManager: @unchecked Sendable {
             let summary = NoteCodec.makeNoteSummary(note: cleanBase, prevOcrText: prevOcr)
             index[cleanBase.id] = summary
             try persistIndex()
+            syncFtsForNoteUnlocked(cleanBase, summary: summary, persistDocCache: true)
 
             if !skipAutoHistory && !cleanBase.trashed {
                 try? maybeAutoSnapshot(cleanBase)
@@ -890,6 +962,7 @@ public final class VaultManager: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: try noteHistoryDir(noteId))
                 lastSnapshotMeta.removeValue(forKey: noteId)
                 index.removeValue(forKey: noteId)
+                ftsEngine.remove(noteId: noteId)
                 try persistIndex()
                 _ = try? pruneOrphanAssets(minAgeSec: 300)
             } else {
@@ -972,6 +1045,7 @@ public final class VaultManager: @unchecked Sendable {
                 if let hd = try? noteHistoryDir(nid) { try? FileManager.default.removeItem(at: hd) }
                 lastSnapshotMeta.removeValue(forKey: nid)
                 index.removeValue(forKey: nid)
+                ftsEngine.remove(noteId: nid)
                 purgedCount += 1
             }
         }
@@ -996,6 +1070,7 @@ public final class VaultManager: @unchecked Sendable {
                 if let hd = try? noteHistoryDir(nid) { try? FileManager.default.removeItem(at: hd) }
                 lastSnapshotMeta.removeValue(forKey: nid)
                 index.removeValue(forKey: nid)
+                ftsEngine.remove(noteId: nid)
             }
             try persistIndex()
             _ = try? pruneOrphanAssets(minAgeSec: 300)
