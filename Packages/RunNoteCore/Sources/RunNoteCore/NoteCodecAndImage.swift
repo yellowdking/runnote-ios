@@ -496,7 +496,10 @@ public enum NoteCodec {
                     listMode = "checklist"
                 }
                 let checked = groups[1].lowercased() == "x" ? "true" : "false"
-                out.append("<li data-checked=\"\(checked)\">\(formatInline(groups[2].trimmingCharacters(in: .whitespaces)))</li>")
+                let rawBody = groups[2].trimmingCharacters(in: .whitespaces)
+                let parsedDue = TodoAggregator.extractInlineDue(from: rawBody).dueAt
+                let dueAttr = parsedDue.isEmpty ? "" : " data-due=\"\(escapeHtml(parsedDue))\""
+                out.append("<li data-checked=\"\(checked)\"\(dueAttr)>\(formatInline(rawBody))</li>")
                 lineIdx += 1
                 continue
             }
@@ -637,14 +640,39 @@ public enum NoteCodec {
         s = replaceDotAll("<blockquote[^>]*>(.*?)</blockquote>", in: s) { g in
             "\n> \(stripHtml(g[1]))\n"
         }
+        let liDueAttrRe = try! NSRegularExpression(pattern: #"\bdata-due=["']([^"']+)["']"#, options: [.caseInsensitive])
+        let liCheckboxInputRe = try! NSRegularExpression(pattern: #"^\s*<input\b([^>]*\btype=["']checkbox["'][^>]*)>\s*"#, options: [.caseInsensitive])
+        let liInputCheckedRe = try! NSRegularExpression(pattern: #"\bchecked\b"#, options: [.caseInsensitive])
+        func appendHtmlDueIfMissing(_ bodyMd: String, liFullTag: String) -> String {
+            guard let dueMatch = regexGroups(liDueAttrRe, in: liFullTag) else { return bodyMd }
+            let normDue = TodoAggregator.normalizeDueString(unescapeHtml(dueMatch[1]))
+            guard !normDue.isEmpty else { return bodyMd }
+            if !TodoAggregator.extractInlineDue(from: bodyMd).dueAt.isEmpty {
+                return bodyMd
+            }
+            return bodyMd.isEmpty ? "@\(normDue)" : "\(bodyMd) @\(normDue)"
+        }
         s = replaceDotAll(#"<li[^>]*data-checked=["']true["'][^>]*>(.*?)</li>"#, in: s) { g in
-            "\n- [x] \(inlineHtmlToMd(g[1]))"
+            let strippedInput = regexReplace(liCheckboxInputRe, in: g[1], with: "")
+            let bodyMd = appendHtmlDueIfMissing(inlineHtmlToMd(strippedInput), liFullTag: g[0])
+            return "\n- [x] \(bodyMd)"
         }
         s = replaceDotAll(#"<li[^>]*data-checked=["']false["'][^>]*>(.*?)</li>"#, in: s) { g in
-            "\n- [ ] \(inlineHtmlToMd(g[1]))"
+            let strippedInput = regexReplace(liCheckboxInputRe, in: g[1], with: "")
+            let bodyMd = appendHtmlDueIfMissing(inlineHtmlToMd(strippedInput), liFullTag: g[0])
+            return "\n- [ ] \(bodyMd)"
         }
         s = replaceDotAll("<li[^>]*>(.*?)</li>", in: s) { g in
-            "\n- \(inlineHtmlToMd(g[1]))"
+            if let inputGroups = regexGroups(liCheckboxInputRe, in: g[1]) {
+                let isChecked = liInputCheckedRe.firstMatch(
+                    in: inputGroups[1],
+                    range: NSRange(inputGroups[1].startIndex..<inputGroups[1].endIndex, in: inputGroups[1])
+                ) != nil
+                let rest = regexReplace(liCheckboxInputRe, in: g[1], with: "")
+                let bodyMd = appendHtmlDueIfMissing(inlineHtmlToMd(rest), liFullTag: g[0])
+                return "\n- [\(isChecked ? "x" : " ")] \(bodyMd)"
+            }
+            return "\n- \(inlineHtmlToMd(g[1]))"
         }
         s = replaceDotAll(#"<div[^>]*data-voice-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>"#, in: s) { g in
             "\n![语音](voice://\(g[1].trimmingCharacters(in: .whitespacesAndNewlines)))\n"
