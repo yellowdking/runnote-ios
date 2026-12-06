@@ -68,7 +68,7 @@ public final class DiagLogger: @unchecked Sendable {
         options: [.caseInsensitive]
     )
     private static let windowsPathRegex = try! NSRegularExpression(
-        pattern: #"[A-Za-z]:[\\/][^\s"'`<>|,;)]+"#
+        pattern: #"\b[A-Za-z]:[\\/][^\s"'`<>|,;)]+"#
     )
     private static let unixPathRegex = try! NSRegularExpression(
         pattern: #"(?<![A-Za-z0-9_:])/(?:private/var|var|Users|Volumes|Library|System|Applications|tmp|etc|opt|home|root|mnt|proc|dev)(?:/[^\s"'`<>|,;)]*)*"#
@@ -184,7 +184,6 @@ public final class DiagLogger: @unchecked Sendable {
 
         var out = OcrClient.redactBuiltinOcr(trimmed)
         out = VoiceClient.redactBuiltinVoice(out)
-        out = SyncBridge.redactSecrets(out)
 
         out = replaceRegex(synctoolUriRegex, in: out, with: "[REDACTED]")
         out = replaceRegex(bearerRegex, in: out, with: "Bearer [REDACTED]")
@@ -193,6 +192,7 @@ public final class DiagLogger: @unchecked Sendable {
         out = replaceRegex(unixPathRegex, in: out, with: "[PATH]")
         out = replaceRegex(ipv6BracketRegex, in: out, with: "[IP]")
         out = replaceRegex(ipv4Regex, in: out, with: "[IP]")
+        out = SyncBridge.redactSecrets(out)
         out = replaceRegex(hexTokenRegex, in: out, with: "[REDACTED]")
         out = replaceRegex(opaqueTokenRegex, in: out, with: "[REDACTED]")
         return out
