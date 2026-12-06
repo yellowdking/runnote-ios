@@ -234,7 +234,9 @@ public enum QuickCaptureService {
             )
 
             let activeTextNotes = try vault.listNotes(trashed: false, type: "text")
-            if let existingSummary = activeTextNotes.first(where: { $0.title == targetTitle }) {
+            if let existingSummary = activeTextNotes.first(where: {
+                $0.title == targetTitle && !vault.isNoteLockedEffective($0.id)
+            }) {
                 var existingNote = try vault.getNote(noteId: existingSummary.id)
                 let prevMdRaw = existingNote.content["markdown"]?.stringValue ?? ""
                 let prevHtmlRaw = existingNote.content["html"]?.stringValue ?? ""
