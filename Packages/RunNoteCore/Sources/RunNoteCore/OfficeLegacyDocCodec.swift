@@ -612,9 +612,8 @@ enum OfficeLegacyDocCodec {
                                         for idx in 0..<nPieces {
                                             let rawCp0 = u32le(plc, idx * 4)
                                             let rawCp1 = u32le(plc, (idx + 1) * 4)
-                                            guard rawCp0 <= UInt32(Int.max), rawCp1 <= UInt32(Int.max) else { break }
-                                            let cp0 = Int(rawCp0)
-                                            var cp1 = Int(rawCp1)
+                                            guard let cp0 = Int(exactly: rawCp0),
+                                                  var cp1 = Int(exactly: rawCp1) else { break }
                                             guard cp0 >= prevCp else { break }
                                             if cp0 >= ccpText { break }
                                             if cp1 > ccpText { cp1 = ccpText }
