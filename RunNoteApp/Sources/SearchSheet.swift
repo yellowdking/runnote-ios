@@ -7,18 +7,27 @@ public struct SearchSheet: View {
     @Environment(\.runPalette) private var palette
 
     @State private var query: String = ""
+    @State private var scope: String = "all"
     @State private var results: [SearchResult] = []
     @State private var searchTask: Task<Void, Never>?
+
+    private static let scopeOptions: [(key: String, label: String)] = [
+        ("all", "全部"),
+        ("text", "图文"),
+        ("voice", "语音"),
+        ("attachment", "附件"),
+        ("ocr", "图片"),
+    ]
 
     public init() {}
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(palette.textMuted)
-                    TextField("搜索标题、正文、标签或识图文字", text: $query)
+                    TextField("搜索笔记", text: $query)
                         .textFieldStyle(.plain)
                         .autocorrectionDisabled()
                     if !query.isEmpty {
@@ -37,6 +46,14 @@ public struct SearchSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
+                PillSegmentedControl(
+                    options: Self.scopeOptions,
+                    selectedKey: scope
+                ) { nextScope in
+                    scope = nextScope
+                }
+                .padding(.horizontal, 16)
+
                 if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Spacer()
                     Text("输入关键词即时检索")
@@ -54,8 +71,8 @@ public struct SearchSheet: View {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 NoteTypeBadgeView(type: item.summary.type)
-                                if item.matchSource == "ocr" {
-                                    Text("识图")
+                                if let badgeLabel = sourceBadgeLabel(for: item.matchSource) {
+                                    Text(badgeLabel)
                                         .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(palette.accent)
                                         .padding(.horizontal, 6)
@@ -107,28 +124,51 @@ public struct SearchSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
-            .onChange(of: query) { next in
-                searchTask?.cancel()
-                let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                if clean.isEmpty {
-                    results = []
-                    return
-                }
-                let vault = viewModel.vault
-                searchTask = Task {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    guard !Task.isCancelled else { return }
-                    let found = await Task.detached(priority: .userInitiated) {
-                        (try? vault.searchNotes(query: clean)) ?? []
-                    }.value
-                    guard !Task.isCancelled else { return }
-                    results = found
-                }
+            .onChange(of: query) { _ in
+                scheduleSearch(debounced: true)
+            }
+            .onChange(of: scope) { _ in
+                scheduleSearch(debounced: false)
             }
             .onDisappear {
                 searchTask?.cancel()
                 searchTask = nil
             }
+        }
+    }
+
+    private func sourceBadgeLabel(for matchSource: String) -> String? {
+        switch matchSource {
+        case "attachment":
+            return "附件"
+        case "ocr":
+            return "图片"
+        case "voice":
+            return "语音"
+        default:
+            return nil
+        }
+    }
+
+    private func scheduleSearch(debounced: Bool) {
+        searchTask?.cancel()
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            results = []
+            return
+        }
+        let currentScope = scope
+        let vault = viewModel.vault
+        searchTask = Task {
+            if debounced {
+                try? await Task.sleep(nanoseconds: 140_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            let found = await Task.detached(priority: .userInitiated) {
+                (try? vault.searchNotes(query: clean, scope: currentScope)) ?? []
+            }.value
+            guard !Task.isCancelled else { return }
+            results = found
         }
     }
 }
