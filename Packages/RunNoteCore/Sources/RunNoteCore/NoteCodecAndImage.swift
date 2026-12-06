@@ -300,7 +300,8 @@ public enum NoteCodec {
                 lastSyncedHash: info.lastSyncedHash,
                 peerLastHash: info.peerLastHash,
                 lastSyncedAt: info.lastSyncedAt,
-                autoPush: info.autoPush
+                autoPush: info.autoPush,
+                syncedAssetIds: SyncPeerInfo.sanitizeAssetIds(info.syncedAssetIds)
             )
         }
         var seen = Set<String>()
