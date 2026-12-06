@@ -21,7 +21,18 @@ extension VaultManager {
                     case "text":
                         return entry.type != "voice"
                     case "ocr":
-                        return !entry.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if isNoteLockedEffectiveUnlocked(entry.id) {
+                            return false
+                        }
+                        if !entry.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return true
+                        }
+                        if let key = dek,
+                           let f = try? noteFile(entry.id),
+                           let diskNote = try? readEncryptedNote(f, noteId: entry.id, key: key) {
+                            return !diskNote.syncMeta.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        }
+                        return false
                     default:
                         return true
                     }
@@ -52,18 +63,20 @@ extension VaultManager {
             guard let f = try? noteFile(nid),
                   FileManager.default.fileExists(atPath: f.path),
                   let note = try? readEncryptedNote(f, noteId: nid, key: key) else {
+                let lockedFallback = isNoteLockedEffectiveUnlocked(summary.id)
                 docs.append(
                     FtsIndexedDocument(
                         noteId: summary.id,
                         noteType: summary.type,
                         title: summary.title,
                         tags: summary.tags,
-                        bodyText: summary.type == "voice" ? "" : summary.searchText,
-                        ocrText: summary.ocrText,
+                        bodyText: lockedFallback ? "" : (summary.type == "voice" ? "" : summary.searchText),
+                        ocrText: lockedFallback ? "" : summary.ocrText,
                         attachmentText: "",
-                        voiceText: summary.type == "voice" ? summary.searchText : "",
-                        excerpt: summary.excerpt,
-                        updatedAt: summary.updatedAt
+                        voiceText: lockedFallback ? "" : (summary.type == "voice" ? summary.searchText : ""),
+                        excerpt: lockedFallback ? "已加锁" : summary.excerpt,
+                        updatedAt: summary.updatedAt,
+                        isLocked: lockedFallback
                     )
                 )
                 continue
@@ -97,22 +110,42 @@ extension VaultManager {
         summary: NoteSummary,
         key: Data
     ) -> (doc: FtsIndexedDocument, cacheDirtied: Bool) {
+        let normType = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isNoteLockedEffectiveUnlocked(note.id, note: note) {
+            let maskedDoc = FtsIndexedDocument(
+                noteId: note.id,
+                noteType: normType,
+                title: note.title,
+                tags: note.tags,
+                bodyText: "",
+                ocrText: "",
+                attachmentText: "",
+                voiceText: "",
+                excerpt: "已加锁",
+                updatedAt: summary.updatedAt,
+                isLocked: true
+            )
+            return (maskedDoc, false)
+        }
+
         let bodyText = NoteBlockRegistry.shared.extractBodySearchTextExcludingAttachmentsAndVoice(for: note)
         let voiceText = Self.extractVoiceSearchText(for: note)
         let (attachmentText, cacheDirtied) = extractAttachmentSearchTextUnlocked(for: note, key: key)
-        let effOcr = summary.ocrText.isEmpty ? note.syncMeta.ocrText : summary.ocrText
+        let effOcr = note.syncMeta.ocrText.isEmpty ? summary.ocrText : note.syncMeta.ocrText
+        let (_, liveExcerpt) = NoteCodec.extractSearchAndExcerpt(note)
 
         let doc = FtsIndexedDocument(
             noteId: note.id,
-            noteType: note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            noteType: normType,
             title: note.title,
             tags: note.tags,
             bodyText: bodyText,
             ocrText: effOcr,
             attachmentText: attachmentText,
             voiceText: voiceText,
-            excerpt: summary.excerpt,
-            updatedAt: summary.updatedAt
+            excerpt: liveExcerpt,
+            updatedAt: summary.updatedAt,
+            isLocked: false
         )
         return (doc, cacheDirtied)
     }
@@ -393,8 +426,19 @@ extension VaultManager {
 
     public func getNoteOcrText(noteId: String) throws -> String {
         try synchronized {
-            _ = try requireUnlocked()
-            return index[noteId]?.ocrText ?? ""
+            let key = try requireUnlocked()
+            if isNoteLockedEffectiveUnlocked(noteId) {
+                return ""
+            }
+            if let metaOcr = index[noteId]?.ocrText, !metaOcr.isEmpty {
+                return metaOcr
+            }
+            if let f = try? noteFile(noteId),
+               FileManager.default.fileExists(atPath: f.path),
+               let diskNote = try? readEncryptedNote(f, noteId: noteId, key: key) {
+                return diskNote.syncMeta.ocrText
+            }
+            return ""
         }
     }
 
@@ -403,26 +447,31 @@ extension VaultManager {
         try synchronized {
             let key = try requireUnlocked()
             guard var entry = index[noteId] else { throw VaultError.notFound("找不到该笔记") }
+            let f = try noteFile(noteId)
+            let diskNote: Note? = FileManager.default.fileExists(atPath: f.path)
+                ? (try? readEncryptedNote(f, noteId: noteId, key: key))
+                : nil
+            let existingOcr = (diskNote?.syncMeta.ocrText.isEmpty == false)
+                ? diskNote!.syncMeta.ocrText
+                : entry.ocrText
             let cleaned = ocrText.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             let merged: String
-            if append && !entry.ocrText.isEmpty {
-                merged = (!cleaned.isEmpty && !entry.ocrText.contains(cleaned)) ? "\(entry.ocrText) \(cleaned)" : entry.ocrText
+            if append && !existingOcr.isEmpty {
+                merged = (!cleaned.isEmpty && !existingOcr.contains(cleaned)) ? "\(existingOcr) \(cleaned)" : existingOcr
             } else {
                 merged = cleaned
             }
             let capped = String(merged.prefix(4000))
-            if capped != entry.ocrText {
-                let f = try noteFile(noteId)
+            if capped != existingOcr || entry.ocrText != (entry.noteLocked ? "" : capped) {
                 var updatedNote: Note?
-                if FileManager.default.fileExists(atPath: f.path),
-                   var cur = try? readEncryptedNote(f, noteId: noteId, key: key) {
+                if var cur = diskNote {
                     var sm = NoteCodec.normalizeSyncMeta(cur.syncMeta, note: cur)
                     sm.ocrText = capped
                     cur.syncMeta = sm
                     try? writeEncryptedNote(cur, key: key)
                     updatedNote = cur
                 }
-                entry.ocrText = capped
+                entry.ocrText = entry.noteLocked ? "" : capped
                 index[noteId] = entry
                 try persistIndex()
                 if let updatedNote {
@@ -457,7 +506,8 @@ extension VaultManager {
         let tsMs = Int64(Date().timeIntervalSince1970 * 1000)
         let randHex = VaultCrypto.randomBytes(4).map { String(format: "%02x", $0) }.joined()
         let vid = "\(tsMs)_\(randHex)"
-        let (_, excerpt) = NoteCodec.extractSearchAndExcerpt(note)
+        let (_, rawExcerpt) = NoteCodec.extractSearchAndExcerpt(note)
+        let excerpt = (note.noteLock?.enabled == true) ? "已加锁" : rawExcerpt
         let fp = NoteCodec.computeNoteContentHash(note)
         let rec = NoteVersion(
             versionId: vid,
@@ -514,6 +564,7 @@ extension VaultManager {
     public func listNoteHistory(noteId: String) throws -> [NoteVersionSummary] {
         try synchronized {
             let key = try requireUnlocked()
+            let lockedNow = isNoteLockedEffectiveUnlocked(noteId)
             let hdir = try noteHistoryDir(noteId)
             let files = (try? FileManager.default.contentsOfDirectory(at: hdir, includingPropertiesForKeys: nil)) ?? []
             let sorted = files.filter { $0.pathExtension == "rnh" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
@@ -522,7 +573,8 @@ extension VaultManager {
                 guard let blob = try? Data(contentsOf: file),
                       let jv = try? VaultCrypto.decryptJSONValue(blob: blob, dek: key, expectedKind: VaultCrypto.kindHistory, fileId: "hist:\(noteId):\(vid)"),
                       let rec = try? NoteVersion.fromJSONValue(jv) else { return nil }
-                return NoteVersionSummary(versionId: rec.versionId, createdAt: rec.createdAt, label: rec.label, auto: rec.auto, title: rec.title, excerpt: rec.excerpt)
+                let safeExcerpt = (lockedNow || rec.note.noteLock?.enabled == true) ? "已加锁" : rec.excerpt
+                return NoteVersionSummary(versionId: rec.versionId, createdAt: rec.createdAt, label: rec.label, auto: rec.auto, title: rec.title, excerpt: safeExcerpt)
             }
         }
     }
@@ -549,6 +601,9 @@ extension VaultManager {
 
     public func restoreNoteVersion(noteId: String, versionId: String) throws -> Note {
         try synchronized {
+            if isNoteLockedEffectiveUnlocked(noteId) {
+                throw VaultError.locked
+            }
             let current = try getNote(noteId: noteId)
             let ver = try getNoteVersion(noteId: noteId, versionId: versionId)
             _ = try writeHistorySnapshot(current, label: "恢复前", auto: true)
@@ -591,7 +646,7 @@ extension VaultManager {
             var peerInfo = sm.peers[cleanPeer] ?? SyncPeerInfo(label: "已配对设备")
             peerInfo.autoPush = enabled
             sm.peers[cleanPeer] = peerInfo
-            let prevOcr = String((index[noteId]?.ocrText ?? sm.ocrText).prefix(4000))
+            let prevOcr = String((!sm.ocrText.isEmpty ? sm.ocrText : (index[noteId]?.ocrText ?? "")).prefix(4000))
             sm.ocrText = prevOcr
             note.syncMeta = sm
             try writeEncryptedNote(note, key: key)
@@ -624,7 +679,7 @@ extension VaultManager {
                 pinfo.label = cleanLabel
                 if !cleanPlat.isEmpty { pinfo.platform = cleanPlat }
                 sm.peers[matchedKey] = pinfo
-                let prevOcr = String((index[nid]?.ocrText ?? sm.ocrText).prefix(4000))
+                let prevOcr = String((!sm.ocrText.isEmpty ? sm.ocrText : (index[nid]?.ocrText ?? "")).prefix(4000))
                 sm.ocrText = prevOcr
                 note.syncMeta = sm
                 try writeEncryptedNote(note, key: key)
@@ -722,7 +777,7 @@ extension VaultManager {
                 autoPush: autoPush ?? (prevPeer?.autoPush ?? false),
                 syncedAssetIds: mergedSyncedAssets
             )
-            let prevOcr = String((index[noteId]?.ocrText ?? sm.ocrText).prefix(4000))
+            let prevOcr = String((!sm.ocrText.isEmpty ? sm.ocrText : (index[noteId]?.ocrText ?? "")).prefix(4000))
             sm.contentHash = localHash
             sm.baseHash = curHash
             if !localDeviceId.isEmpty { sm.lastModifiedBy = localDeviceId }
@@ -852,7 +907,7 @@ extension VaultManager {
                 updated.syncMeta = sm
                 try writeEncryptedNote(updated, key: key)
                 if metadataChanged {
-                    let prevOcr = String((index[cleanId]?.ocrText ?? sm.ocrText).prefix(4000))
+                    let prevOcr = String((!sm.ocrText.isEmpty ? sm.ocrText : (index[cleanId]?.ocrText ?? "")).prefix(4000))
                     index[cleanId] = NoteCodec.makeNoteSummary(note: updated, prevOcrText: prevOcr)
                     try persistIndex()
                 }
@@ -891,6 +946,14 @@ extension VaultManager {
                 merged.title = cleanIncTitle.isEmpty ? localNote.title : cleanIncTitle
                 merged.tags = inc.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 merged.content = inc.content
+                merged.noteLock = inc.noteLock
+                if let nextLock = merged.noteLock, nextLock.enabled {
+                    if localNote.noteLock?.enabled != true || localNote.noteLock?.verifier != nextLock.verifier {
+                        unlockedNoteIds.remove(cleanId)
+                    }
+                } else {
+                    unlockedNoteIds.remove(cleanId)
+                }
                 merged.trashed = inc.trashed
                 merged.trashedAt = resolvedIncTrashedAt
                 if inc.trashed {
@@ -899,7 +962,7 @@ extension VaultManager {
                 merged.updatedAt = inc.updatedAt.isEmpty ? NoteCodec.utcNowIso() : inc.updatedAt
                 let savedHash = NoteCodec.computeNoteContentHash(merged)
                 let mergedRev = max(localSync.rev, incRev)
-                let prevOcr = String((index[cleanId]?.ocrText ?? localSync.ocrText).prefix(4000))
+                let prevOcr = String((!localSync.ocrText.isEmpty ? localSync.ocrText : (index[cleanId]?.ocrText ?? "")).prefix(4000))
                 let mergedOcr = incOcr.isEmpty ? prevOcr : incOcr
                 var nextSm = localSync
                 nextSm.rev = mergedRev
@@ -937,7 +1000,7 @@ extension VaultManager {
                 }
                 return inc.updatedAt >= localNote.updatedAt
             }()
-            let existingOcr = String((index[cleanId]?.ocrText ?? localSync.ocrText).prefix(4000))
+            let existingOcr = String((!localSync.ocrText.isEmpty ? localSync.ocrText : (index[cleanId]?.ocrText ?? "")).prefix(4000))
 
             if incomingWinsMain {
                 let copyNote = try createNoteInternal(
@@ -950,7 +1013,8 @@ extension VaultManager {
                         pinned: false,
                         sortOrder: localNote.sortOrder + 1.0,
                         content: localNote.content,
-                        conflictOf: cleanId
+                        conflictOf: cleanId,
+                        noteLock: localNote.noteLock
                     ),
                     prevOcrText: existingOcr,
                     persistIdx: true
@@ -962,6 +1026,14 @@ extension VaultManager {
                 mainNote.title = cleanIncTitle.isEmpty ? localNote.title : cleanIncTitle
                 mainNote.tags = inc.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 mainNote.content = inc.content
+                mainNote.noteLock = inc.noteLock
+                if let nextLock = mainNote.noteLock, nextLock.enabled {
+                    if localNote.noteLock?.enabled != true || localNote.noteLock?.verifier != nextLock.verifier {
+                        unlockedNoteIds.remove(cleanId)
+                    }
+                } else {
+                    unlockedNoteIds.remove(cleanId)
+                }
                 mainNote.trashed = inc.trashed
                 mainNote.trashedAt = resolvedIncTrashedAt
                 if inc.trashed {
@@ -1008,7 +1080,8 @@ extension VaultManager {
                         pinned: false,
                         sortOrder: localNote.sortOrder + 1.0,
                         content: inc.content,
-                        conflictOf: cleanId
+                        conflictOf: cleanId,
+                        noteLock: inc.noteLock
                     ),
                     prevOcrText: incOcr,
                     persistIdx: true
