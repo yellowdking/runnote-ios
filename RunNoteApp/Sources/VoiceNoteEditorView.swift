@@ -847,6 +847,18 @@ public struct VoiceNoteEditorView: View {
                 }
                 Button {
                     flushSaveImmediately()
+                    Task { await viewModel.presentPdfShare(for: buildSnapshot()) }
+                } label: {
+                    Label("导出 PDF", systemImage: "doc.richtext")
+                }
+                Button {
+                    flushSaveImmediately()
+                    Task { await viewModel.presentLongImageShare(for: buildSnapshot()) }
+                } label: {
+                    Label("导出长图", systemImage: "photo")
+                }
+                Button {
+                    flushSaveImmediately()
                     Task { await viewModel.presentMarkdownShare(for: buildSnapshot()) }
                 } label: {
                     Label("导出 Markdown", systemImage: "square.and.arrow.up")
