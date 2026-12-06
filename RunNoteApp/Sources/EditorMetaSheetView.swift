@@ -8,6 +8,7 @@ public struct EditorMetaSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.runPalette) private var palette
+    @EnvironmentObject private var viewModel: AppViewModel
     @State private var newTagInput: String = ""
 
     public init(
@@ -95,6 +96,78 @@ public struct EditorMetaSheetView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                             .background(palette.accent, in: Capsule())
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                    )
+
+                    // Per-Note Privacy Lock
+                    let hasLock = note.noteLock?.enabled == true
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            Image(systemName: hasLock ? "lock.open" : "lock")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                            Text(hasLock ? "已加锁" : "加锁")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(palette.textPrimary)
+                        }
+
+                        HStack(spacing: 10) {
+                            if hasLock {
+                                Button {
+                                    let targetId = note.id
+                                    appendDraftTag()
+                                    dismiss()
+                                    Task { await viewModel.relockNoteNow(noteId: targetId) }
+                                } label: {
+                                    Text("立即锁定")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(palette.onAccent)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(palette.accent, in: Capsule())
+                                }
+
+                                Button {
+                                    let targetId = note.id
+                                    appendDraftTag()
+                                    dismiss()
+                                    Task {
+                                        try? await Task.sleep(nanoseconds: 220_000_000)
+                                        await viewModel.openNoteLockSetup(forNoteId: targetId)
+                                    }
+                                } label: {
+                                    Text("修改口令")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(palette.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(palette.bgInset, in: Capsule())
+                                }
+                            } else {
+                                Button {
+                                    let targetId = note.id
+                                    appendDraftTag()
+                                    dismiss()
+                                    Task {
+                                        try? await Task.sleep(nanoseconds: 220_000_000)
+                                        await viewModel.openNoteLockSetup(forNoteId: targetId)
+                                    }
+                                } label: {
+                                    Text("加锁")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(palette.onAccent)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(palette.accent, in: Capsule())
+                                }
+                            }
                         }
                     }
                     .padding(16)
