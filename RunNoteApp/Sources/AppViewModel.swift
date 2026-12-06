@@ -34,6 +34,9 @@ public final class AppViewModel: ObservableObject {
     @Published public var toastMessage: String?
 
     // Modal Presentation States
+    @Published public var showQuickCaptureSheet: Bool = false
+    @Published public var quickCaptureLaunchMode: QuickCaptureLaunchMode = .text
+    @Published public var quickCaptureLaunchToken: UUID = UUID()
     @Published public var showSearchSheet: Bool = false
     @Published public var showSettingsSheet: Bool = false
     @Published public var showSyncSheet: Bool = false
@@ -55,9 +58,10 @@ public final class AppViewModel: ObservableObject {
     private var openNoteGeneration: UInt64 = 0
     private var lastTrashPurgeAt: Date?
     private var toastTask: Task<Void, Never>?
+    private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "3.6.0")
+        let v = VaultManager(appVersion: "3.7.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -232,6 +236,7 @@ public final class AppViewModel: ObservableObject {
         activeNote = nil
         selectedNoteId = nil
         notes = []
+        showQuickCaptureSheet = false
         shareSheetPayload = nil
         Self.cleanupTemporaryExports()
     }
@@ -294,6 +299,10 @@ public final class AppViewModel: ObservableObject {
         refreshNotes()
         _ = await syncBridge.pruneInactiveDevices(force: false)
         await refreshInboxSilently()
+        if let pendingMode = pendingQuickCaptureMode {
+            pendingQuickCaptureMode = nil
+            presentQuickCapture(mode: pendingMode)
+        }
     }
 
     private func restartForegroundIdleTimer() {
@@ -661,6 +670,76 @@ public final class AppViewModel: ObservableObject {
         return try await Task.detached(priority: .userInitiated) {
             try v.exportBackupData()
         }.value
+    }
+
+    // MARK: - Global Quick Capture & URL Routing
+
+    public func presentQuickCapture(mode: QuickCaptureLaunchMode = .text) {
+        recordUserActivity()
+        guard vaultStatus.unlocked else {
+            pendingQuickCaptureMode = mode
+            return
+        }
+        showSearchSheet = false
+        showSettingsSheet = false
+        showSyncSheet = false
+        historyTargetNoteId = nil
+        shareSheetPayload = nil
+        quickCaptureLaunchMode = mode
+        quickCaptureLaunchToken = UUID()
+        showQuickCaptureSheet = true
+    }
+
+    public func handleIncomingURL(_ url: URL) async {
+        if url.pathExtension.lowercased() == "rnbak" {
+            await handleImportedBackupURL(url)
+            return
+        }
+        if let mode = QuickCaptureLaunchMode.fromURL(url) {
+            presentQuickCapture(mode: mode)
+            return
+        }
+        if url.scheme?.lowercased() == "runnote",
+           url.host?.lowercased() == "note" {
+            let noteId = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if NoteCodec.isValidSafeId(noteId), vaultStatus.unlocked {
+                await openNote(id: noteId)
+            }
+        }
+    }
+
+    @discardableResult
+    public func submitQuickCapture(
+        text: String,
+        imagePayloads: [(data: Data, mime: String)] = [],
+        audioPayload: (data: Data, mime: String, durationMs: Int)? = nil,
+        appendToDaily: Bool = false
+    ) async throws -> NoteDetail {
+        recordUserActivity()
+        await flushActiveEditorIfNeeded()
+        let saved = try QuickCaptureService.submitQuickCapture(
+            vault: vault,
+            text: text,
+            imagePayloads: imagePayloads,
+            audioPayload: audioPayload,
+            appendToDaily: appendToDaily
+        )
+        trashedOnly = false
+        refreshNotes()
+        reloadActiveNoteIfAffected(updatedIds: [saved.id])
+
+        if notes.first(where: { $0.id == saved.id })?.autoPush == true {
+            let noteId = saved.id
+            let bgToken = BackgroundTaskToken(name: "RunNoteQuickCaptureAutoPush")
+            Task.detached(priority: .utility) { [syncBridge] in
+                _ = await syncBridge.pushNoteToAutoPeers(noteId: noteId)
+                await MainActor.run {
+                    bgToken.end()
+                }
+            }
+        }
+        showToast("已保存")
+        return saved
     }
 
     public func handleImportedBackupURL(_ url: URL) async {
