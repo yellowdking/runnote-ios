@@ -570,16 +570,25 @@ public final class VaultManager: @unchecked Sendable {
             _ = try requireUnlocked()
             let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effMode = rawMode.isEmpty ? (cleanHostInput.isEmpty ? "builtin" : "custom") : (rawMode == "custom" ? "custom" : "builtin")
+            let effMode: String
+            if rawMode.isEmpty {
+                effMode = cleanHostInput.isEmpty ? "builtin" : "custom"
+            } else if rawMode == "custom" {
+                effMode = "custom"
+            } else if rawMode == "builtin_cn" {
+                effMode = "builtin_cn"
+            } else {
+                effMode = "builtin"
+            }
 
             let next: OcrConfig
-            if effMode == "builtin" {
+            if effMode == "builtin" || effMode == "builtin_cn" {
                 if !cleanHostInput.isEmpty, let parsed = try? OcrClient.parseEndpoint(cleanHostInput, port: port) {
                     let savedHost = OcrClient.isBuiltinOcrHost(parsed.host) ? "" : parsed.host
-                    next = OcrConfig(mode: "builtin", host: savedHost, port: parsed.port, autoIndex: autoIndex)
+                    next = OcrConfig(mode: effMode, host: savedHost, port: parsed.port, autoIndex: autoIndex)
                 } else {
                     let safePort = (1...65535).contains(port) ? port : config.ocr.port
-                    next = OcrConfig(mode: "builtin", host: config.ocr.host, port: safePort, autoIndex: autoIndex)
+                    next = OcrConfig(mode: effMode, host: config.ocr.host, port: safePort, autoIndex: autoIndex)
                 }
             } else {
                 if cleanHostInput.isEmpty {

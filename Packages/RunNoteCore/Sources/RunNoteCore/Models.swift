@@ -49,21 +49,37 @@ public struct OcrConfig: Codable, Sendable, Equatable {
     public var autoIndex: Bool
 
     public var configured: Bool {
-        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "custom" {
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return OcrClient.hasBuiltinOcr
+        if m == "builtin_cn" {
+            return OcrClient.hasBuiltinOcr
+        }
+        return false
     }
 
     public var statusText: String {
-        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "custom" {
             return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置自定义中继" : "自定义中继"
+        }
+        if m == "builtin_cn" {
+            return "真·官方中继"
         }
         return "官方中继"
     }
 
     public init(mode: String = "builtin", host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true) {
-        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" ? "custom" : "builtin"
+        let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode: String
+        if rawMode == "custom" {
+            cleanMode = "custom"
+        } else if rawMode == "builtin_cn" {
+            cleanMode = "builtin_cn"
+        } else {
+            cleanMode = "builtin"
+        }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         self.mode = cleanMode
         self.host = OcrClient.isBuiltinOcrHost(cleanHost) ? "" : cleanHost
@@ -81,7 +97,7 @@ public struct OcrConfig: Codable, Sendable, Equatable {
         let safeHost = OcrClient.isBuiltinOcrHost(rawHost) ? "" : rawHost
         let rawMode = (try? c.decodeIfPresent(String.self, forKey: .mode))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let resolvedMode: String
-        if rawMode == "builtin" || rawMode == "custom" {
+        if rawMode == "builtin" || rawMode == "builtin_cn" || rawMode == "custom" {
             resolvedMode = (rawMode == "custom" && OcrClient.isBuiltinOcrHost(rawHost)) ? "builtin" : rawMode
         } else {
             resolvedMode = safeHost.isEmpty ? "builtin" : "custom"
