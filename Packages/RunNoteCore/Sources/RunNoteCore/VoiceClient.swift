@@ -17,21 +17,37 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
     public var port: Int
 
     public var configured: Bool {
-        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "custom" {
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return VoiceClient.hasBuiltinVoice
+        if m == "builtin_cn" {
+            return VoiceClient.hasBuiltinVoice
+        }
+        return false
     }
 
     public var statusText: String {
-        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "custom" {
             return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置自定义中继" : "自定义中继"
+        }
+        if m == "builtin_cn" {
+            return "真·官方中继"
         }
         return "官方中继"
     }
 
     public init(mode: String = "builtin", host: String = "", port: Int = defaultVoicePort) {
-        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom" ? "custom" : "builtin"
+        let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode: String
+        if rawMode == "custom" {
+            cleanMode = "custom"
+        } else if rawMode == "builtin_cn" {
+            cleanMode = "builtin_cn"
+        } else {
+            cleanMode = "builtin"
+        }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         self.mode = cleanMode
         self.host = VoiceClient.isBuiltinVoiceHost(cleanHost) ? "" : cleanHost
@@ -48,7 +64,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         let safeHost = VoiceClient.isBuiltinVoiceHost(rawHost) ? "" : rawHost
         let rawMode = (try? c.decodeIfPresent(String.self, forKey: .mode))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let resolvedMode: String
-        if rawMode == "builtin" || rawMode == "custom" {
+        if rawMode == "builtin" || rawMode == "builtin_cn" || rawMode == "custom" {
             resolvedMode = (rawMode == "custom" && VoiceClient.isBuiltinVoiceHost(rawHost)) ? "builtin" : rawMode
         } else {
             resolvedMode = safeHost.isEmpty ? "builtin" : "custom"
@@ -806,15 +822,26 @@ public enum VoiceClient {
     }
 
     public static func ping(config: VoiceConfig) async -> PingResult {
-        await ping(host: config.host, port: config.port, mode: config.mode)
+        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanMode != "builtin_cn" && cleanMode != "custom" {
+            return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+        }
+        return await ping(host: cleanMode == "custom" ? config.host : "", port: config.port, mode: cleanMode)
     }
 
     public static func ping(host: String = "", port: Int = defaultVoicePort, mode: String = "builtin") async -> PingResult {
+        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let (effHost, effPort): (String, Int)
-        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "builtin" {
+        if cleanMode == "builtin_cn" {
             (effHost, effPort) = unsealBuiltinEndpoint()
+        } else if cleanMode == "custom" {
+            (effHost, effPort) = (cleanHost, port)
         } else {
-            (effHost, effPort) = (host, port)
+            if cleanHost.isEmpty {
+                return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+            }
+            (effHost, effPort) = (cleanHost, port)
         }
         guard !effHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return PingResult(ok: false, error: "未配置语音服务", code: "NOT_CONFIGURED")
@@ -852,13 +879,21 @@ public enum VoiceClient {
         config: VoiceConfig = VoiceConfig(),
         lang: String = "zh"
     ) async -> TranscribeResult {
+        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let (effHost, effPort): (String, Int)
+        if cleanMode == "builtin_cn" {
+            (effHost, effPort) = unsealBuiltinEndpoint()
+        } else if cleanMode == "custom" {
+            (effHost, effPort) = (config.host, config.port)
+        } else {
+            return TranscribeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+        }
         guard !audioBytes.isEmpty else {
             return TranscribeResult(ok: false, error: "录音数据为空", code: "EMPTY")
         }
         guard audioBytes.count <= maxAudioUploadBytes else {
             return TranscribeResult(ok: false, error: "单段音频过大", code: "TOO_LARGE")
         }
-        let (effHost, effPort): (String, Int) = config.mode == "custom" ? (config.host, config.port) : unsealBuiltinEndpoint()
         guard !effHost.isEmpty, let ep = try? parseEndpoint(effHost, port: effPort) else {
             return TranscribeResult(ok: false, error: "请先配置语音服务", code: "NOT_CONFIGURED")
         }
@@ -906,6 +941,15 @@ public enum VoiceClient {
         sourceLang: String = "auto",
         config: VoiceConfig = VoiceConfig()
     ) async -> TranslateResult {
+        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let (effHost, effPort): (String, Int)
+        if cleanMode == "builtin_cn" {
+            (effHost, effPort) = unsealBuiltinEndpoint()
+        } else if cleanMode == "custom" {
+            (effHost, effPort) = (config.host, config.port)
+        } else {
+            return TranslateResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+        }
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else {
             return TranslateResult(ok: false, error: "待翻译内容为空", code: "EMPTY")
@@ -914,7 +958,6 @@ public enum VoiceClient {
         guard ["zh", "en", "ja", "ko"].contains(cleanTarget) else {
             return TranslateResult(ok: false, error: "不支持的目标语言", code: "INVALID_LANG")
         }
-        let (effHost, effPort): (String, Int) = config.mode == "custom" ? (config.host, config.port) : unsealBuiltinEndpoint()
         guard !effHost.isEmpty, let ep = try? parseEndpoint(effHost, port: effPort) else {
             return TranslateResult(ok: false, error: "请先配置翻译服务", code: "NOT_CONFIGURED")
         }

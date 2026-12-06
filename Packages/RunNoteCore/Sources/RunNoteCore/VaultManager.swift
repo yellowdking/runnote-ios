@@ -613,16 +613,25 @@ public final class VaultManager: @unchecked Sendable {
             _ = try requireUnlocked()
             let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effMode = rawMode.isEmpty ? (cleanHostInput.isEmpty ? "builtin" : "custom") : (rawMode == "custom" ? "custom" : "builtin")
+            let effMode: String
+            if rawMode.isEmpty {
+                effMode = cleanHostInput.isEmpty ? "builtin" : "custom"
+            } else if rawMode == "custom" {
+                effMode = "custom"
+            } else if rawMode == "builtin_cn" {
+                effMode = "builtin_cn"
+            } else {
+                effMode = "builtin"
+            }
 
             let next: VoiceConfig
-            if effMode == "builtin" {
+            if effMode == "builtin" || effMode == "builtin_cn" {
                 if !cleanHostInput.isEmpty, let parsed = try? VoiceClient.parseEndpoint(cleanHostInput, port: port) {
                     let savedHost = VoiceClient.isBuiltinVoiceHost(parsed.host) ? "" : parsed.host
-                    next = VoiceConfig(mode: "builtin", host: savedHost, port: parsed.port)
+                    next = VoiceConfig(mode: effMode, host: savedHost, port: parsed.port)
                 } else {
                     let safePort = (1...65535).contains(port) ? port : config.voice.port
-                    next = VoiceConfig(mode: "builtin", host: config.voice.host, port: safePort)
+                    next = VoiceConfig(mode: effMode, host: config.voice.host, port: safePort)
                 }
             } else {
                 if cleanHostInput.isEmpty {
