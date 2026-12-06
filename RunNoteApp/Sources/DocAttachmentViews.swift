@@ -88,35 +88,37 @@ private struct InlinePdfKitRepresentable: UIViewRepresentable {
     }
 }
 
-private func presentShareSheetForDoc(vault: VaultManager, assetId: String, fileName: String, onToast: ((String) -> Void)?) {
+private struct DocShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private func prepareDocShareItem(
+    vault: VaultManager,
+    assetId: String,
+    fileName: String,
+    onToast: ((String) -> Void)?
+) -> DocShareItem? {
     guard let (raw, _) = try? vault.getAssetBytes(assetId: assetId), !raw.isEmpty else {
         onToast?("读取文档失败")
-        return
+        return nil
     }
     let ltStr = String(Unicode.Scalar(60 as UInt8))
     let gtStr = String(Unicode.Scalar(62 as UInt8))
     let badChars = CharacterSet(charactersIn: ltStr + gtStr + ":\"/\\|?*")
     let cleanBase = fileName.components(separatedBy: badChars).joined(separator: "_")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_doc_share", isDirectory: true)
     try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-    let outURL = tmpDir.appendingPathComponent(cleanBase.isEmpty ? "文档" : cleanBase)
-    try? raw.write(to: outURL, options: .atomic)
-
-    guard let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-          let rootVC = scene.keyWindow?.rootViewController else {
-        return
+    let safeName = (cleanBase.isEmpty || cleanBase == "." || cleanBase == "..") ? "文档" : cleanBase
+    let outURL = tmpDir.appendingPathComponent(safeName)
+    do {
+        try raw.write(to: outURL, options: .atomic)
+        return DocShareItem(url: outURL)
+    } catch {
+        onToast?("导出文档失败")
+        return nil
     }
-    var topVC = rootVC
-    while let presented = topVC.presentedViewController {
-        topVC = presented
-    }
-    let ac = UIActivityViewController(activityItems: [outURL], applicationActivities: nil)
-    if let pop = ac.popoverPresentationController {
-        pop.sourceView = topVC.view
-        pop.sourceRect = CGRect(x: topVC.view.bounds.midX, y: topVC.view.bounds.midY, width: 1, height: 1)
-        pop.permittedArrowDirections = []
-    }
-    topVC.present(ac, animated: true)
 }
 
 struct InlineDocAttachmentCard: View {
@@ -129,14 +131,17 @@ struct InlineDocAttachmentCard: View {
     var onRemoveDoc: (() -> Void)? = nil
     var onToast: ((String) -> Void)? = nil
 
+    @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
     @State private var showModal: Bool = false
     @State private var startInEdit: Bool = false
+    @State private var shareItem: DocShareItem?
 
     var body: some View {
         cardRow
             .contentShape(Rectangle())
             .onTapGesture {
+                viewModel.recordUserActivity()
                 startInEdit = false
                 showModal = true
             }
@@ -154,6 +159,9 @@ struct InlineDocAttachmentCard: View {
                     onAutoOpenConsumed?()
                 }
             }
+            .sheet(item: $shareItem) { item in
+                ActivityShareSheet(items: [item.url])
+            }
             .fullScreenCover(isPresented: $showModal) {
                 DocPreviewAndEditSheet(
                     doc: doc,
@@ -169,6 +177,7 @@ struct InlineDocAttachmentCard: View {
                     },
                     onToast: onToast
                 )
+                .environmentObject(viewModel)
                 .environment(\.runPalette, palette)
             }
     }
@@ -192,7 +201,7 @@ struct InlineDocAttachmentCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
-                presentShareSheetForDoc(vault: vault, assetId: doc.assetId, fileName: doc.fileName, onToast: onToast)
+                shareItem = prepareDocShareItem(vault: vault, assetId: doc.assetId, fileName: doc.fileName, onToast: onToast)
             } label: {
                 Text("导出")
                     .font(.system(size: 12.5, weight: .medium))
@@ -351,7 +360,7 @@ private struct SheetHeaderRowView: View {
                 Text(OfficeCodec.colIndexToLetters(c))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.textMuted)
-                .boxSize(116, 32)
+                    .boxSize(116, 32)
                     .background(palette.bgInset)
                     .border(palette.borderSubtle, width: 0.5)
             }
@@ -394,6 +403,7 @@ struct DocPreviewAndEditSheet: View {
     let onDismiss: () -> Void
     let onToast: ((String) -> Void)?
 
+    @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
     @State private var activeDoc: DocAttachmentData
     @State private var loading: Bool = true
@@ -402,6 +412,7 @@ struct DocPreviewAndEditSheet: View {
     @State private var pdfRawData: Data?
     @State private var isEditing: Bool = false
     @State private var saving: Bool = false
+    @State private var shareItem: DocShareItem?
 
     @State private var draftName: String
     @State private var draftText: String = ""
@@ -445,6 +456,15 @@ struct DocPreviewAndEditSheet: View {
             Divider().overlay(palette.borderSubtle)
             mainBodyArea
         }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: [item.url])
+        }
+        .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
+            if !unlocked {
+                shareItem = nil
+                onDismiss()
+            }
+        }
         .task(id: activeDoc.assetId) {
             await loadDocumentTask()
         }
@@ -470,6 +490,7 @@ struct DocPreviewAndEditSheet: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(palette.bgInset, in: RoundedRectangle(cornerRadius: 8))
+                .onChange(of: draftName) { _ in viewModel.recordUserActivity() }
         } else {
             Text(activeDoc.fileName)
                 .font(.system(size: 15, weight: .semibold))
@@ -503,6 +524,7 @@ struct DocPreviewAndEditSheet: View {
         } else {
             if parsed?.editable == true && !readOnly {
                 Button {
+                    viewModel.recordUserActivity()
                     if let p = parsed { syncDraftFromParsed(p) }
                     isEditing = true
                 } label: {
@@ -513,7 +535,7 @@ struct DocPreviewAndEditSheet: View {
             }
 
             Button {
-                presentShareSheetForDoc(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
+                shareItem = prepareDocShareItem(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
             } label: {
                 Text("导出")
                     .font(.system(size: 13.5))
@@ -599,7 +621,7 @@ struct DocPreviewAndEditSheet: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(palette.textPrimary)
             Button {
-                presentShareSheetForDoc(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
+                shareItem = prepareDocShareItem(vault: vault, assetId: activeDoc.assetId, fileName: activeDoc.fileName, onToast: onToast)
             } label: {
                 Text("外部打开")
                     .font(.system(size: 14, weight: .semibold))
@@ -634,6 +656,7 @@ struct DocPreviewAndEditSheet: View {
                     RoundedRectangle(cornerRadius: 12)
                         .strokeBorder(palette.borderSubtle, lineWidth: 1)
                 )
+                .onChange(of: draftText) { _ in viewModel.recordUserActivity() }
         } else {
             wordPreviewScroll(blocks: p.blocks)
         }
@@ -673,6 +696,7 @@ struct DocPreviewAndEditSheet: View {
                 return draftSheets[sheetIdx].rows[rIdx][cIdx]
             },
             set: { nextVal in
+                viewModel.recordUserActivity()
                 guard draftSheets.indices.contains(sheetIdx) else { return }
                 while draftSheets[sheetIdx].rows.count <= rIdx {
                     draftSheets[sheetIdx].rows.append(Array(repeating: "", count: colCount))
@@ -709,18 +733,23 @@ struct DocPreviewAndEditSheet: View {
             HStack(spacing: 6) {
                 ForEach(0..<sheets.count, id: \.self) { idx in
                     SheetTabPillButton(title: sheets[idx].name, active: idx == safeShIdx) {
+                        viewModel.recordUserActivity()
                         curSheetIdx = idx
                     }
                 }
 
                 if isEditing {
                     SheetActionPillButton(title: "+ 行") {
-                        guard draftSheets.indices.contains(safeShIdx) else { return }
+                        viewModel.recordUserActivity()
+                        guard draftSheets.indices.contains(safeShIdx),
+                              draftSheets[safeShIdx].rows.count < OfficeCodec.maxSheetRows else { return }
                         draftSheets[safeShIdx].rows.append(Array(repeating: "", count: colCount))
                     }
 
                     SheetActionPillButton(title: "+ 列") {
-                        guard draftSheets.indices.contains(safeShIdx) else { return }
+                        viewModel.recordUserActivity()
+                        guard draftSheets.indices.contains(safeShIdx),
+                              colCount < OfficeCodec.maxSheetCols else { return }
                         draftSheets[safeShIdx].rows = rows.map { r in
                             r + Array(repeating: "", count: max(0, colCount - r.count)) + [""]
                         }
@@ -728,6 +757,7 @@ struct DocPreviewAndEditSheet: View {
 
                     if format == "xlsx" {
                         SheetActionPillButton(title: "+ 表") {
+                            viewModel.recordUserActivity()
                             draftSheets.append(OfficeSheetData(name: "Sheet\(draftSheets.count + 1)", rows: [["", ""], ["", ""]]))
                             curSheetIdx = draftSheets.count - 1
                         }
@@ -738,13 +768,15 @@ struct DocPreviewAndEditSheet: View {
     }
 
     private func sheetGrid(safeShIdx: Int, rows: [[String]], colCount: Int) -> some View {
-        ScrollView([.vertical, .horizontal]) {
-            VStack(spacing: 0) {
+        let totalWidth = 42 + CGFloat(colCount) * 116
+        return ScrollView([.vertical, .horizontal]) {
+            LazyVStack(spacing: 0) {
                 SheetHeaderRowView(colCount: colCount)
                 ForEach(0..<rows.count, id: \.self) { rIdx in
                     sheetDataRow(safeShIdx: safeShIdx, rIdx: rIdx, row: rows[rIdx], colCount: colCount)
                 }
             }
+            .boxWidth(totalWidth)
             .background(palette.bgSurface)
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
@@ -771,6 +803,7 @@ struct DocPreviewAndEditSheet: View {
         Binding<String>(
             get: { draftSlides.indices.contains(safeIdx) ? draftSlides[safeIdx].title : "" },
             set: { next in
+                viewModel.recordUserActivity()
                 if draftSlides.indices.contains(safeIdx) {
                     draftSlides[safeIdx].title = next
                 }
@@ -782,6 +815,7 @@ struct DocPreviewAndEditSheet: View {
         Binding<String>(
             get: { draftSlides.indices.contains(safeIdx) ? draftSlides[safeIdx].body : "" },
             set: { next in
+                viewModel.recordUserActivity()
                 if draftSlides.indices.contains(safeIdx) {
                     draftSlides[safeIdx].body = next
                 }
@@ -815,6 +849,7 @@ struct DocPreviewAndEditSheet: View {
 
                 if isEditing {
                     SheetActionPillButton(title: "+ 页") {
+                        viewModel.recordUserActivity()
                         let insertIdx = min(draftSlides.count, safeIdx + 1)
                         draftSlides.insert(OfficeSlideData(title: "", body: ""), at: insertIdx)
                         curSlideIdx = insertIdx
@@ -822,6 +857,7 @@ struct DocPreviewAndEditSheet: View {
 
                     if draftSlides.count > 1 {
                         SheetActionPillButton(title: "删页", isDanger: true) {
+                            viewModel.recordUserActivity()
                             guard draftSlides.indices.contains(safeIdx) else { return }
                             draftSlides.remove(at: safeIdx)
                             curSlideIdx = max(0, safeIdx - 1)
@@ -887,6 +923,7 @@ struct DocPreviewAndEditSheet: View {
     }
 
     private func saveEditedDocument() {
+        viewModel.recordUserActivity()
         guard let p = parsed else { return }
         saving = true
         let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)

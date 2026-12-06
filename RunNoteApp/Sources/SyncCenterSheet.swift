@@ -277,7 +277,7 @@ public struct SyncCenterSheet: View {
             HStack {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(pingOk == false ? palette.danger : palette.success)
+                        .fill(pingOk == nil ? palette.textMuted : (pingOk == true ? palette.success : palette.danger))
                         .frame(width: 8, height: 8)
                     Text(pingStatusText)
                         .font(.system(size: 13))
@@ -696,7 +696,9 @@ public struct SyncCenterSheet: View {
                             if let pulled = try? await viewModel.syncBridge.pullAllInbox() {
                                 lastReceivedNote = pulled.first?.summary
                                 statusHint = "已接收 \(pulled.count) 篇笔记"
+                                let affected = Set(pulled.flatMap { [$0.note.id, $0.conflictCopy?.id].compactMap { $0 } })
                                 viewModel.refreshNotes()
+                                viewModel.reloadActiveNoteIfAffected(updatedIds: affected)
                                 await refreshAll()
                             }
                             busy = false
@@ -737,7 +739,9 @@ public struct SyncCenterSheet: View {
                                 if let merged = try? await viewModel.syncBridge.pullInboxItem(itemId: item.itemId) {
                                     lastReceivedNote = merged.summary
                                     statusHint = "已接收：\(merged.summary.title)"
+                                    let affected = Set([merged.note.id, merged.conflictCopy?.id].compactMap { $0 })
                                     viewModel.refreshNotes()
+                                    viewModel.reloadActiveNoteIfAffected(updatedIds: affected)
                                     await refreshAll()
                                 }
                                 busy = false
@@ -1115,11 +1119,13 @@ public struct SyncCenterSheet: View {
                 coordinator.resetSession()
                 incomingLivePreview = nil
                 smartInputText = ""
+                var affectedIds = Set<String>()
                 switch outcome {
                 case .paired(let dev, let pulled):
                     if let first = pulled.first?.summary {
                         lastReceivedNote = first
                     }
+                    affectedIds = Set(pulled.flatMap { [$0.note.id, $0.conflictCopy?.id].compactMap { $0 } })
                     if !pulled.isEmpty {
                         statusHint = "已配对 \(dev.label)，同步 \(pulled.count) 篇笔记"
                     } else {
@@ -1127,9 +1133,11 @@ public struct SyncCenterSheet: View {
                     }
                 case .received(let merged):
                     lastReceivedNote = merged.summary
+                    affectedIds = Set([merged.note.id, merged.conflictCopy?.id].compactMap { $0 })
                     statusHint = "已接收：\(merged.summary.title)"
                 }
                 viewModel.refreshNotes()
+                viewModel.reloadActiveNoteIfAffected(updatedIds: affectedIds)
                 await refreshAll()
             } catch {
                 guard sessionGeneration == gen else { return }

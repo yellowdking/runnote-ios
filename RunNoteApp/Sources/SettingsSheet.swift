@@ -3,8 +3,11 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private let backupUTType: UTType =
+    UTType("com.yellowdking.runnote.backup") ?? UTType(filenameExtension: "rnbak") ?? .data
+
 private struct BackupArchiveDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.data] }
+    static var readableContentTypes: [UTType] { [backupUTType, .data] }
     var data: Data
 
     init(data: Data) {
@@ -71,6 +74,14 @@ public struct SettingsSheet: View {
         viewModel.vaultStatus.authMode == "password"
     }
 
+    private func statusDotColor(_ ok: Bool?) -> Color {
+        switch ok {
+        case .some(true): return palette.success
+        case .some(false): return palette.danger
+        case .none: return palette.textMuted
+        }
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollView {
@@ -95,22 +106,35 @@ public struct SettingsSheet: View {
             .onAppear {
                 loadInitialStates()
             }
+            .background(backupExporterAnchor)
+            .background(backupImporterAnchor)
+        }
+    }
+
+    private var backupExporterAnchor: some View {
+        Color.clear.frame(width: 0, height: 0)
             .fileExporter(
                 isPresented: $showExporter,
                 document: exportDocument,
-                contentType: .data,
+                contentType: backupUTType,
                 defaultFilename: backupDefaultFilename()
             ) { result in
                 switch result {
                 case .success:
                     viewModel.showToast("已导出备份")
                 case .failure(let err):
-                    viewModel.showToast(err.localizedDescription)
+                    if (err as NSError).code != NSUserCancelledError {
+                        viewModel.showToast(err.localizedDescription)
+                    }
                 }
             }
+    }
+
+    private var backupImporterAnchor: some View {
+        Color.clear.frame(width: 0, height: 0)
             .fileImporter(
                 isPresented: $showImporter,
-                allowedContentTypes: [.data, .item],
+                allowedContentTypes: [backupUTType, .data, .item],
                 allowsMultipleSelection: false
             ) { result in
                 switch result {
@@ -120,10 +144,11 @@ public struct SettingsSheet: View {
                         Task { await viewModel.handleImportedBackupURL(first) }
                     }
                 case .failure(let err):
-                    viewModel.showToast(err.localizedDescription)
+                    if (err as NSError).code != NSUserCancelledError {
+                        viewModel.showToast(err.localizedDescription)
+                    }
                 }
             }
-        }
     }
 
     // MARK: - Sections
@@ -237,13 +262,13 @@ public struct SettingsSheet: View {
         let isCustomSaved = viewModel.config.ocr.mode == "custom"
         return settingsCard(title: "文字识别") {
             PillSegmentedControl(
-                options: [("builtin", "官方中继"), ("custom", "自定义中继")],
+                options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: ocrChoice
             ) { next in
                 ocrChoice = next
                 ocrPingOk = nil
                 if next == "builtin" {
-                    ocrStatusLabel = "官方中继"
+                    ocrStatusLabel = "官方默认"
                     if isCustomSaved {
                         let portNum = Int(ocrPortDraft) ?? 18620
                         if let saved = try? viewModel.vault.saveOcrConfig(
@@ -253,18 +278,18 @@ public struct SettingsSheet: View {
                             mode: "builtin"
                         ) {
                             viewModel.config.ocr = saved
-                            viewModel.showToast("已切换为官方中继")
+                            viewModel.showToast("已切换为官方默认")
                         }
                     }
                 } else {
-                    ocrStatusLabel = (isCustomSaved && !viewModel.config.ocr.host.isEmpty) ? "自定义中继" : "未配置自定义中继"
+                    ocrStatusLabel = (isCustomSaved && !viewModel.config.ocr.host.isEmpty) ? "自定义中继" : "未配置"
                 }
             }
 
             HStack {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(ocrPingOk == false ? palette.danger : palette.success)
+                        .fill(statusDotColor(ocrPingOk))
                         .frame(width: 8, height: 8)
                     Text(ocrStatusLabel)
                         .font(.system(size: 13))
@@ -335,11 +360,11 @@ public struct SettingsSheet: View {
                 }
 
                 DeployCommandGuideBox(
-                    title: "自建部署命令",
+                    title: "部署命令",
                     command: OcrClient.deployCommand
                 ) {
                     UIPasteboard.general.string = OcrClient.deployCommand
-                    viewModel.showToast("已复制命令")
+                    viewModel.showToast("已复制")
                 }
             }
 
@@ -373,13 +398,13 @@ public struct SettingsSheet: View {
         let isCustomSaved = viewModel.config.voice.mode == "custom"
         return settingsCard(title: "语音与翻译") {
             PillSegmentedControl(
-                options: [("builtin", "官方中继"), ("custom", "自定义中继")],
+                options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: voiceChoice
             ) { next in
                 voiceChoice = next
                 voicePingOk = nil
                 if next == "builtin" {
-                    voiceStatusLabel = "官方中继"
+                    voiceStatusLabel = "官方默认"
                     if isCustomSaved {
                         let portNum = Int(voicePortDraft) ?? 18630
                         if let saved = try? viewModel.vault.saveVoiceConfig(
@@ -388,18 +413,18 @@ public struct SettingsSheet: View {
                             mode: "builtin"
                         ) {
                             viewModel.config.voice = saved
-                            viewModel.showToast("已切换为官方中继")
+                            viewModel.showToast("已切换为官方默认")
                         }
                     }
                 } else {
-                    voiceStatusLabel = (isCustomSaved && !viewModel.config.voice.host.isEmpty) ? "自定义中继" : "未配置自定义中继"
+                    voiceStatusLabel = (isCustomSaved && !viewModel.config.voice.host.isEmpty) ? "自定义中继" : "未配置"
                 }
             }
 
             HStack {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(voicePingOk == false ? palette.danger : palette.success)
+                        .fill(statusDotColor(voicePingOk))
                         .frame(width: 8, height: 8)
                     Text(voiceStatusLabel)
                         .font(.system(size: 13))
@@ -440,11 +465,11 @@ public struct SettingsSheet: View {
                 }
 
                 DeployCommandGuideBox(
-                    title: "自建部署命令",
+                    title: "部署命令",
                     command: VoiceClient.deployCommand
                 ) {
                     UIPasteboard.general.string = VoiceClient.deployCommand
-                    viewModel.showToast("已复制命令")
+                    viewModel.showToast("已复制")
                 }
             }
         }
@@ -453,10 +478,10 @@ public struct SettingsSheet: View {
     private var syncRelayCard: some View {
         let isCustomSaved = relayStatus?.mode == .custom
         let isCnSaved = relayStatus?.mode == .builtinCn
-        let defaultBuiltinLabel = isCnSaved ? "真·官方中继" : "官方中继"
+        let defaultBuiltinLabel = isCnSaved ? "真·官方中继" : "官方默认"
         let statusText = !relayPingText.isEmpty
             ? relayPingText
-            : (relayChoice == "builtin" ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置自定义中继"))
+            : (relayChoice == "builtin" ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置"))
 
         return settingsCard(title: "同步中继") {
             PillSegmentedControl(
@@ -529,7 +554,7 @@ public struct SettingsSheet: View {
             HStack {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(relayPingOk == false ? palette.danger : palette.success)
+                        .fill(statusDotColor(relayPingOk))
                         .frame(width: 8, height: 8)
                     Text(statusText)
                         .font(.system(size: 13))
@@ -657,11 +682,11 @@ public struct SettingsSheet: View {
                 }
 
                 DeployCommandGuideBox(
-                    title: "自建部署命令",
+                    title: "部署命令",
                     command: SyncBridge.relayDeployCommand
                 ) {
                     UIPasteboard.general.string = SyncBridge.relayDeployCommand
-                    viewModel.showToast("已复制命令")
+                    viewModel.showToast("已复制")
                 }
             }
         }
@@ -707,7 +732,7 @@ public struct SettingsSheet: View {
 
             Button {
                 let pruned = (try? viewModel.vault.pruneOrphanAssets()) ?? 0
-                viewModel.showToast(pruned > 0 ? "已清理 \(pruned) 个无用附件" : "无需清理")
+                viewModel.showToast(pruned > 0 ? "已清理 \(pruned) 项" : "无需清理")
             } label: {
                 Text("清理缓存")
                     .font(.system(size: 13))
@@ -729,13 +754,13 @@ public struct SettingsSheet: View {
             suppressOcrAutoIndexSave = true
             ocrAutoIndex = ocr.autoIndex
         }
-        ocrStatusLabel = ocrChoice == "builtin" ? "官方中继" : (ocr.host.isEmpty ? "未配置自定义中继" : "自定义中继")
+        ocrStatusLabel = ocrChoice == "builtin" ? "官方默认" : (ocr.host.isEmpty ? "未配置" : "自定义中继")
 
         let voice = viewModel.config.voice
         voiceChoice = voice.mode == "custom" ? "custom" : "builtin"
         voiceHostDraft = voice.host
         voicePortDraft = "\(voice.port)"
-        voiceStatusLabel = voiceChoice == "builtin" ? "官方中继" : (voice.host.isEmpty ? "未配置自定义中继" : "自定义中继")
+        voiceStatusLabel = voiceChoice == "builtin" ? "官方默认" : (voice.host.isEmpty ? "未配置" : "自定义中继")
 
         Task {
             let st = await viewModel.syncBridge.getRelayStatus()
@@ -937,7 +962,7 @@ public struct DeployCommandGuideBox: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.textSecondary)
                 Spacer()
-                Button("复制命令", action: onCopy)
+                Button("复制", action: onCopy)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.accent)
             }
