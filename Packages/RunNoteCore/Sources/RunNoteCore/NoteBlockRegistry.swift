@@ -230,6 +230,52 @@ public final class NoteBlockRegistry: @unchecked Sendable {
         return (String(joined.prefix(4000)), excerpt)
     }
 
+    internal func extractBodySearchTextExcludingAttachmentsAndVoice(for note: Note) -> String {
+        let normalizedType = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedType == "voice" {
+            return ""
+        }
+        let (desc, extractors): (NoteTypeDescriptor?, [NoteBlockExtractor]) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let d = typeDescriptors[normalizedType]
+            let list = blockExtractorOrder.compactMap { blockExtractorsById[$0] }
+            return (d, list)
+        }()
+
+        var parts: [String] = []
+        if let desc {
+            let base = desc.searchAndExcerptExtractor(note)
+            if !base.searchText.isEmpty {
+                parts.append(base.searchText)
+            }
+        }
+
+        let effectiveContent: [String: JSONValue] = (normalizedType == "text")
+            ? NoteCodec.sanitizeTextNoteContent(note.content)
+            : note.content
+        let htmlStr = effectiveContent["html"]?.stringValue ?? ""
+        let mdStr = effectiveContent["markdown"]?.stringValue ?? ""
+
+        for ext in extractors {
+            if ext.id == "builtin.text.voiceClips" || ext.id == "builtin.text.docs" {
+                continue
+            }
+            if normalizedType != "text" && ext.id.hasPrefix("builtin.text.") {
+                continue
+            }
+            let extracted = ext.extractSearchTerms(effectiveContent, htmlStr, mdStr)
+            for term in extracted {
+                let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    parts.append(clean)
+                }
+            }
+        }
+
+        return String(Self.collapseWhitespace(parts.joined(separator: " ")).prefix(16_000))
+    }
+
     public func exportMarkdownBody(for note: Note) -> String? {
         descriptor(forType: note.type)?.markdownExporter?(note)
     }
