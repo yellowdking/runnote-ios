@@ -178,6 +178,17 @@ extension VaultManager {
     }
 
     @discardableResult
+    public func indexPdfAttachment(noteId: String, assetId: String, pdfData: Data) throws -> (pageCount: Int, extractedText: String) {
+        let meta = PdfAndImageExporter.inspectPdfMetadata(pdfData)
+        let clean = meta.extractedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            _ = try updateNoteOcrText(noteId: noteId, ocrText: clean, append: true)
+            try recordNoteOcrAsset(noteId: noteId, assetId: assetId)
+        }
+        return meta
+    }
+
+    @discardableResult
     public func pruneOrphanAssets(minAgeSec: TimeInterval = 0, now: Date = Date()) throws -> Int {
         try synchronized {
             let key = try requireUnlocked()

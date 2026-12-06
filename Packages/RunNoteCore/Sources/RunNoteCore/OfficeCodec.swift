@@ -8,6 +8,8 @@ public struct DocAttachmentData: Codable, Equatable, Sendable, Identifiable {
     public var docKind: String
     public var sizeBytes: Int64
     public var updatedAt: String
+    public var pageCount: Int
+    public var annotationsByPage: [Int: [PdfInkStroke]]
 
     public init(
         id: String,
@@ -16,7 +18,9 @@ public struct DocAttachmentData: Codable, Equatable, Sendable, Identifiable {
         mime: String = OfficeCodec.docxMime,
         docKind: String = "doc",
         sizeBytes: Int64 = 0,
-        updatedAt: String = ""
+        updatedAt: String = "",
+        pageCount: Int = 0,
+        annotationsByPage: [Int: [PdfInkStroke]] = [:]
     ) {
         self.id = id
         self.assetId = assetId
@@ -25,6 +29,60 @@ public struct DocAttachmentData: Codable, Equatable, Sendable, Identifiable {
         self.docKind = docKind
         self.sizeBytes = sizeBytes
         self.updatedAt = updatedAt
+        self.pageCount = max(0, pageCount)
+        self.annotationsByPage = annotationsByPage
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, assetId, fileName, mime, docKind, sizeBytes, updatedAt, pageCount, annotationsByPage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.assetId = (try? c.decodeIfPresent(String.self, forKey: .assetId)) ?? ""
+        self.fileName = (try? c.decodeIfPresent(String.self, forKey: .fileName)) ?? "未命名文档.docx"
+        self.mime = (try? c.decodeIfPresent(String.self, forKey: .mime)) ?? OfficeCodec.docxMime
+        self.docKind = (try? c.decodeIfPresent(String.self, forKey: .docKind)) ?? "doc"
+        self.sizeBytes = (try? c.decodeIfPresent(Int64.self, forKey: .sizeBytes)) ?? 0
+        self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+        self.pageCount = max(0, (try? c.decodeIfPresent(Int.self, forKey: .pageCount)) ?? 0)
+        if let strKeyMap = try? c.decodeIfPresent([String: [PdfInkStroke]].self, forKey: .annotationsByPage) {
+            var mapped: [Int: [PdfInkStroke]] = [:]
+            for (k, v) in strKeyMap {
+                if let pIdx = Int(k), pIdx >= 0, !v.isEmpty {
+                    mapped[pIdx] = v
+                }
+            }
+            self.annotationsByPage = mapped
+        } else {
+            self.annotationsByPage = (try? c.decodeIfPresent([Int: [PdfInkStroke]].self, forKey: .annotationsByPage)) ?? [:]
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(assetId, forKey: .assetId)
+        try c.encode(fileName, forKey: .fileName)
+        try c.encode(mime, forKey: .mime)
+        try c.encode(docKind, forKey: .docKind)
+        try c.encode(sizeBytes, forKey: .sizeBytes)
+        if !updatedAt.isEmpty {
+            try c.encode(updatedAt, forKey: .updatedAt)
+        }
+        if pageCount > 0 {
+            try c.encode(pageCount, forKey: .pageCount)
+        }
+        if !annotationsByPage.isEmpty {
+            var strKeyMap: [String: [PdfInkStroke]] = [:]
+            for (pIdx, strokes) in annotationsByPage where pIdx >= 0 && !strokes.isEmpty {
+                strKeyMap["\(pIdx)"] = strokes
+            }
+            if !strKeyMap.isEmpty {
+                try c.encode(strKeyMap, forKey: .annotationsByPage)
+            }
+        }
     }
 }
 
@@ -72,6 +130,8 @@ public struct ParsedOfficeDocument: Equatable, Sendable {
     public var editableText: String
     public var sheets: [OfficeSheetData]
     public var slides: [OfficeSlideData]
+    public var pageCount: Int
+    public var extractedText: String
 
     public init(
         docKind: String,
@@ -84,7 +144,9 @@ public struct ParsedOfficeDocument: Equatable, Sendable {
         blocks: [OfficeDocBlock] = [],
         editableText: String = "",
         sheets: [OfficeSheetData] = [],
-        slides: [OfficeSlideData] = []
+        slides: [OfficeSlideData] = [],
+        pageCount: Int = 0,
+        extractedText: String = ""
     ) {
         self.docKind = docKind
         self.format = format
@@ -97,6 +159,8 @@ public struct ParsedOfficeDocument: Equatable, Sendable {
         self.editableText = editableText
         self.sheets = sheets
         self.slides = slides
+        self.pageCount = max(0, pageCount)
+        self.extractedText = extractedText
     }
 }
 
@@ -117,7 +181,51 @@ public func parseTextDocAttachments(_ content: [String: JSONValue]) -> [DocAttac
         let kind = rawKind.isEmpty ? OfficeCodec.classifyDocKind(fileName: fname, mime: normMime) : rawKind
         let sz = obj["sizeBytes"]?.int64Value ?? 0
         let upd = (obj["updatedAt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        out.append(DocAttachmentData(id: id, assetId: aid, fileName: fname, mime: normMime, docKind: kind, sizeBytes: sz, updatedAt: upd))
+        let pgCount = max(0, obj["pageCount"]?.intValue ?? 0)
+        var annsByPage: [Int: [PdfInkStroke]] = [:]
+        if let rawAnns = obj["annotationsByPage"]?.objectValue {
+            for (pageKey, strokesVal) in rawAnns {
+                guard let pageIdx = Int(pageKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      pageIdx >= 0,
+                      let strokeArr = strokesVal.arrayValue else {
+                    continue
+                }
+                var parsedStrokes: [PdfInkStroke] = []
+                for sVal in strokeArr {
+                    guard let sObj = sVal.objectValue else { continue }
+                    let tool = sObj["tool"]?.stringValue ?? "pen"
+                    let hex = sObj["colorHex"]?.stringValue ?? "#D94B4B"
+                    let lw = sObj["lineWidth"]?.doubleValue ?? 2.8
+                    let pts: [[Double]] = (sObj["points"]?.arrayValue ?? []).compactMap { ptVal in
+                        guard let pair = ptVal.arrayValue, pair.count >= 2,
+                              let px = pair[0].doubleValue, let py = pair[1].doubleValue,
+                              px.isFinite, py.isFinite else {
+                            return nil
+                        }
+                        return [px, py]
+                    }
+                    if !pts.isEmpty {
+                        parsedStrokes.append(PdfInkStroke(tool: tool, colorHex: hex, lineWidth: lw, points: pts))
+                    }
+                }
+                if !parsedStrokes.isEmpty {
+                    annsByPage[pageIdx] = parsedStrokes
+                }
+            }
+        }
+        out.append(
+            DocAttachmentData(
+                id: id,
+                assetId: aid,
+                fileName: fname,
+                mime: normMime,
+                docKind: kind,
+                sizeBytes: sz,
+                updatedAt: upd,
+                pageCount: pgCount,
+                annotationsByPage: annsByPage
+            )
+        )
     }
     return out
 }
@@ -133,6 +241,35 @@ public func encodeDocAttachmentJson(_ doc: DocAttachmentData) -> [String: JSONVa
     ]
     if !doc.updatedAt.isEmpty {
         obj["updatedAt"] = .string(doc.updatedAt)
+    }
+    if doc.pageCount > 0 {
+        obj["pageCount"] = .int(Int64(doc.pageCount))
+    }
+    if !doc.annotationsByPage.isEmpty {
+        var annsObj: [String: JSONValue] = [:]
+        for pageIdx in doc.annotationsByPage.keys.sorted() where pageIdx >= 0 {
+            guard let strokes = doc.annotationsByPage[pageIdx], !strokes.isEmpty else { continue }
+            let encodedStrokes: [JSONValue] = strokes.compactMap { s in
+                guard !s.points.isEmpty else { return nil }
+                let ptsJson: [JSONValue] = s.points.compactMap { pair in
+                    guard pair.count >= 2, pair[0].isFinite, pair[1].isFinite else { return nil }
+                    return .array([.double(pair[0]), .double(pair[1])])
+                }
+                guard !ptsJson.isEmpty else { return nil }
+                return .object([
+                    "tool": .string(s.tool),
+                    "colorHex": .string(s.colorHex),
+                    "lineWidth": .double(s.lineWidth),
+                    "points": .array(ptsJson),
+                ])
+            }
+            if !encodedStrokes.isEmpty {
+                annsObj["\(pageIdx)"] = .array(encodedStrokes)
+            }
+        }
+        if !annsObj.isEmpty {
+            obj["annotationsByPage"] = .object(annsObj)
+        }
     }
     return obj
 }
@@ -855,7 +992,14 @@ public enum OfficeCodec {
             parsed = ParsedOfficeDocument(docKind: "doc", format: String(ext.dropFirst()), editable: true, blocks: blks, editableText: txt)
         default:
             if kind == "pdf" {
-                parsed = ParsedOfficeDocument(docKind: "pdf", format: "pdf", editable: false)
+                let meta = PdfAndImageExporter.inspectPdfMetadata(raw)
+                parsed = ParsedOfficeDocument(
+                    docKind: "pdf",
+                    format: "pdf",
+                    editable: false,
+                    pageCount: meta.pageCount,
+                    extractedText: meta.extractedText
+                )
             } else {
                 parsed = ParsedOfficeDocument(docKind: kind, format: ext.isEmpty ? "bin" : String(ext.dropFirst()), editable: false, externalOnly: true)
             }
