@@ -57,7 +57,7 @@ public final class AppViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
 
     public init() {
-        let v = VaultManager()
+        let v = VaultManager(appVersion: "3.5.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()

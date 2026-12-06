@@ -7,6 +7,21 @@ import UniformTypeIdentifiers
 private let maxRecordSegmentSec: TimeInterval = 600.0 // 10 minutes per encrypted .m4a segment
 private let playbackRates: [Float] = [1.0, 1.25, 1.5, 2.0]
 
+private func voiceRelayBlockedMessage(config: VoiceConfig, customUnsetMessage: String) -> String? {
+    guard !config.configured else { return nil }
+    let mode = RelayGate.normalizeMode(config.mode)
+    if mode == RelayGate.modeOffline {
+        return RelayGate.statusLabel(mode: mode)
+    }
+    if RelayGate.isDefaultBlocked(mode) {
+        return "连接失败"
+    }
+    if mode == RelayGate.modeCustom {
+        return customUnsetMessage
+    }
+    return "连接失败"
+}
+
 internal func probeAudioDurationMs(data: Data, fileExtension: String = "m4a") -> Int64 {
     let tmp = FileManager.default.temporaryDirectory
         .appendingPathComponent("probe_\(UUID().uuidString.prefix(8)).\(fileExtension)")
@@ -1504,15 +1519,16 @@ struct VoiceClipCardView: View {
 
     private func runTranscribeAll() {
         guard !clip.segments.isEmpty, !asrBusy else { return }
-        guard voiceConfig.configured else {
-            let isCustomUnset = voiceConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom"
-            onToast(isCustomUnset ? "请先在设置中配置语音服务" : "连接失败")
+        if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置语音服务") {
+            DiagLogger.shared.record(domain: "voice", code: "RELAY_GATE", stage: "transcribe", ok: false, detail: blockedMsg)
+            onToast(blockedMsg)
             return
         }
         asrBusy = true
         let segsSnapshot = clip.segments
         let cfg = voiceConfig
         let v = vault
+        let startNs = DispatchTime.now().uptimeNanoseconds
         Task {
             var texts: [String] = []
             var timed: [TranscriptSegment] = []
@@ -1546,6 +1562,16 @@ struct VoiceClipCardView: View {
                 cumMs += max(0, step)
             }
 
+            let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(
+                domain: "voice",
+                code: texts.isEmpty ? "EMPTY_OR_ERR" : "OK",
+                stage: "transcribe",
+                ok: !texts.isEmpty,
+                durationMs: elapsedMs,
+                detail: texts.isEmpty ? lastErr : ""
+            )
+
             await MainActor.run {
                 asrBusy = false
                 asrProgressText = ""
@@ -1565,15 +1591,25 @@ struct VoiceClipCardView: View {
     private func runTranslateTranscript(lang: String) {
         let src = clip.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !src.isEmpty, !translateBusy else { return }
-        guard voiceConfig.configured else {
-            let isCustomUnset = voiceConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom"
-            onToast(isCustomUnset ? "请先在设置中配置翻译服务" : "连接失败")
+        if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置翻译服务") {
+            DiagLogger.shared.record(domain: "voice", code: "RELAY_GATE", stage: "translate", ok: false, detail: blockedMsg)
+            onToast(blockedMsg)
             return
         }
         translateBusy = true
         let cfg = voiceConfig
+        let startNs = DispatchTime.now().uptimeNanoseconds
         Task {
             let res = await VoiceClient.translateText(text: src, targetLang: lang, sourceLang: "auto", config: cfg)
+            let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(
+                domain: "voice",
+                code: res.ok ? "OK" : (res.code.isEmpty ? "ERR" : res.code),
+                stage: "translate",
+                ok: res.ok,
+                durationMs: elapsedMs,
+                detail: res.ok ? "" : res.error
+            )
             await MainActor.run {
                 translateBusy = false
                 if res.ok && !res.text.isEmpty {
@@ -1788,16 +1824,26 @@ struct TranslateTextSheetView: View {
     private func runTranslate(lang: String) {
         let clean = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !busy else { return }
-        guard voiceConfig.configured else {
-            let isCustomUnset = voiceConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom"
-            errorText = isCustomUnset ? "请先在设置中配置翻译服务" : "连接失败"
+        if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置翻译服务") {
+            DiagLogger.shared.record(domain: "voice", code: "RELAY_GATE", stage: "translate_sheet", ok: false, detail: blockedMsg)
+            errorText = blockedMsg
             return
         }
         busy = true
         errorText = ""
         let cfg = voiceConfig
+        let startNs = DispatchTime.now().uptimeNanoseconds
         Task {
             let res = await VoiceClient.translateText(text: clean, targetLang: lang, sourceLang: "auto", config: cfg)
+            let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(
+                domain: "voice",
+                code: res.ok ? "OK" : (res.code.isEmpty ? "ERR" : res.code),
+                stage: "translate_sheet",
+                ok: res.ok,
+                durationMs: elapsedMs,
+                detail: res.ok ? "" : res.error
+            )
             await MainActor.run {
                 busy = false
                 if res.ok && !res.text.isEmpty {
