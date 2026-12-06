@@ -1,0 +1,111 @@
+import Foundation
+
+public let defaultOcrPort: Int = 18620
+public let sortStep: Double = 1000.0
+public let validNoteTypes: Set<String> = ["text", "sketch", "mindmap", "topology", "voice"]
+
+public enum VaultError: LocalizedError, Sendable, Equatable {
+    case locked
+    case wrongPassword
+    case corrupt(String)
+    case notFound(String)
+    case invalidArgument(String)
+    case ioError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .locked:
+            return "请先解锁"
+        case .wrongPassword:
+            return "密码不正确"
+        case .corrupt(let msg):
+            return msg.isEmpty ? "文件已损坏" : msg
+        case .notFound(let msg):
+            return msg.isEmpty ? "找不到目标内容" : msg
+        case .invalidArgument(let msg):
+            return msg.isEmpty ? "参数无效" : msg
+        case .ioError(let msg):
+            return msg.isEmpty ? "存储读写失败" : msg
+        }
+    }
+}
+
+public struct Notebook: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var color: String
+
+    public init(id: String, name: String, color: String = "#4B8B78") {
+        self.id = id
+        self.name = name
+        self.color = color
+    }
+}
+
+public struct OcrConfig: Codable, Sendable, Equatable {
+    public var mode: String
+    public var host: String
+    public var port: Int
+    public var autoIndex: Bool
+
+    public var configured: Bool {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "custom" {
+            return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if m == "builtin_cn" {
+            return OcrClient.hasBuiltinOcr
+        }
+        return false
+    }
+
+    public var statusText: String {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "custom" {
+            return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置自定义中继" : "自定义中继"
+        }
+        if m == "builtin_cn" {
+            return "真·官方中继"
+        }
+        return "官方中继"
+    }
+
+    public init(mode: String = "builtin", host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true) {
+        let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode: String
+        if rawMode == "custom" {
+            cleanMode = "custom"
+        } else if rawMode == "builtin_cn" {
+            cleanMode = "builtin_cn"
+        } else {
+            cleanMode = "builtin"
+        }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.mode = cleanMode
+        self.host = OcrClient.isBuiltinOcrHost(cleanHost) ? "" : cleanHost
+        self.port = (1...65535).contains(port) ? port : defaultOcrPort
+        self.autoIndex = autoIndex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mode, host, port, autoIndex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawHost = (try? c.decodeIfPresent(String.self, forKey: .host))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeHost = OcrClient.isBuiltinOcrHost(rawHost) ? "" : rawHost
+        let rawMode = (try? c.decodeIfPresent(String.self, forKey: .mode))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let resolvedMode: String
+        if rawMode == "builtin" || rawMode == "builtin_cn" || rawMode == "custom" {
+            resolvedMode = (rawMode == "custom" && OcrClient.isBuiltinOcrHost(rawHost)) ? "builtin" : rawMode
+        } else {
+            resolvedMode = safeHost.isEmpty ? "builtin" : "custom"
+        }
+        let rawPort = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? defaultOcrPort
+        self.mode = resolvedMode
+        self.host = safeHost
+        self.port = (1...65535).contains(rawPort) ? portValueOrDefault(rawPort) : defaultOcrPort
+        self.autoIndex = (try? c.decodeIfPresent(Bool.self, forKey: .autoIndex)) ?? true
+    }
+}
