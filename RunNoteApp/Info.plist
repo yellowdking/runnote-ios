@@ -33,6 +33,19 @@
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.yellowdking.runnote</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>runnote</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -76,6 +89,33 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>bolt.horizontal.circle</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>速记</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.yellowdking.runnote.quick.text</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>doc.on.clipboard</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>剪贴板速记</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.yellowdking.runnote.quick.clipboard</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>mic</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>一键录音</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.yellowdking.runnote.quick.voice</string>
+		</dict>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchScreen</key>

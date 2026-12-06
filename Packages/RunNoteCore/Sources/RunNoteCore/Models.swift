@@ -426,6 +426,8 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public typealias NoteDetail = Note
+
 public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var type: String
