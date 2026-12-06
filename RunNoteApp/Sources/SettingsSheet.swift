@@ -35,39 +35,27 @@ public struct SettingsSheet: View {
     @State private var pwdError: String = ""
 
     // OCR state
-    @State private var ocrChoice: String = "builtin"
+    @State private var ocrChoice: String = RelayGate.modeBuiltin
     @State private var ocrHostDraft: String = ""
     @State private var ocrPortDraft: String = "18620"
     @State private var ocrAutoIndex: Bool = true
-    @State private var ocrStatusLabel: String = "官方中继"
+    @State private var ocrStatusLabel: String = RelayGate.statusLabel(mode: RelayGate.modeBuiltin)
     @State private var ocrPingOk: Bool?
-    @State private var ocrBuiltinTapCount: Int = 0
-    @State private var ocrBuiltinLastTapAt: Date = .distantPast
-    @State private var showOcrCnPrompt: Bool = false
-    @State private var ocrCnPassDraft: String = ""
 
     // Voice & Translation state
-    @State private var voiceChoice: String = "builtin"
+    @State private var voiceChoice: String = RelayGate.modeBuiltin
     @State private var voiceHostDraft: String = ""
     @State private var voicePortDraft: String = "18630"
-    @State private var voiceStatusLabel: String = "官方中继"
+    @State private var voiceStatusLabel: String = RelayGate.statusLabel(mode: RelayGate.modeBuiltin)
     @State private var voicePingOk: Bool?
-    @State private var voiceBuiltinTapCount: Int = 0
-    @State private var voiceBuiltinLastTapAt: Date = .distantPast
-    @State private var showVoiceCnPrompt: Bool = false
-    @State private var voiceCnPassDraft: String = ""
 
     // Sync Relay state
     @State private var relayStatus: SyncBridge.RelayStatus?
-    @State private var relayChoice: String = "builtin"
+    @State private var relayChoice: String = RelayGate.modeBuiltin
     @State private var deviceLabelDraft: String = SyncBridge.defaultDeviceLabel
     @State private var customRelayUriDraft: String = ""
     @State private var relayPingText: String = ""
     @State private var relayPingOk: Bool?
-    @State private var relayBuiltinTapCount: Int = 0
-    @State private var relayBuiltinLastTapAt: Date = .distantPast
-    @State private var showCnRelayPrompt: Bool = false
-    @State private var cnRelayPassDraft: String = ""
 
     // Backup export / import
     @State private var exportDocument: BackupArchiveDocument?
@@ -80,14 +68,6 @@ public struct SettingsSheet: View {
 
     private var isProtected: Bool {
         viewModel.vaultStatus.authMode == "password"
-    }
-
-    private func statusDotColor(_ ok: Bool?) -> Color {
-        switch ok {
-        case .some(true): return palette.success
-        case .some(false): return palette.danger
-        case .none: return palette.textMuted
-        }
     }
 
     public var body: some View {
@@ -267,352 +247,196 @@ public struct SettingsSheet: View {
     }
 
     private var ocrCard: some View {
-        let isCustomSaved = viewModel.config.ocr.mode == "custom"
-        return settingsCard(title: "文字识别") {
-            PillSegmentedControl(
-                options: [("builtin", "官方默认"), ("custom", "自定义中继")],
-                selectedKey: ocrChoice
-            ) { next in
-                handleOcrModeSelection(next)
-            }
-            .alert("口令验证", isPresented: $showOcrCnPrompt) {
-                SecureField("输入验证口令", text: $ocrCnPassDraft)
-                Button("取消", role: .cancel) {}
-                Button("确认") {
-                    confirmOcrCnPasscodeAction()
-                }
-            }
-
-            HStack {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusDotColor(ocrPingOk))
-                        .frame(width: 8, height: 8)
-                    Text(ocrStatusLabel)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Spacer()
-                Button("测试") {
-                    pingOcrAction()
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.accent)
-            }
-
-            if ocrChoice == "custom" {
-                HStack(spacing: 8) {
-                    TextField("IP 地址或域名", text: $ocrHostDraft)
-                        .textFieldStyle(.plain)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .onChange(of: ocrHostDraft) { newVal in
-                            splitHostPortIfNeeded(newVal)
-                        }
-                        .modifier(RunInputBoxModifier())
-
-                    TextField("18620", text: $ocrPortDraft)
-                        .textFieldStyle(.plain)
-                        .keyboardType(.numberPad)
-                        .frame(width: 88)
-                        .modifier(RunInputBoxModifier())
-                }
-
-                HStack(spacing: 8) {
-                    if isCustomSaved {
-                        Button {
-                            restoreDefaultOcrAction()
-                        } label: {
-                            Text("恢复默认")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(palette.bgInset, in: Capsule())
-                        }
-                    }
-
-                    Button {
-                        saveCustomOcrAction()
-                    } label: {
-                        Text("保存")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(palette.accent, in: Capsule())
-                    }
-                }
-
-                DeployCommandGuideBox(
-                    title: "部署命令",
-                    command: OcrClient.deployCommand
-                ) {
+        settingsCard(title: "文字识别") {
+            RelayServiceSectionView(
+                selectedChoice: $ocrChoice,
+                savedMode: viewModel.config.ocr.mode,
+                statusText: ocrStatusLabel,
+                pingOk: ocrPingOk,
+                hostDraft: $ocrHostDraft,
+                portBinding: $ocrPortDraft,
+                hostPlaceholder: "IP 地址或域名",
+                portPlaceholder: "18620",
+                saveButtonTitle: "保存",
+                deployCommandTitle: "部署命令",
+                deployCommand: OcrClient.deployCommand,
+                onCopyDeployCommand: {
                     UIPasteboard.general.string = OcrClient.deployCommand
                     viewModel.showToast("已复制")
+                },
+                onHostChanged: { newVal in
+                    splitHostPortIfNeeded(newVal)
+                },
+                onSelectBuiltin: {
+                    selectBuiltinOcrAction()
+                },
+                onSelectCustom: {
+                    ocrPingOk = nil
+                    let saved = viewModel.config.ocr
+                    let isCustomSaved = RelayGate.normalizeMode(saved.mode) == RelayGate.modeCustom
+                    ocrStatusLabel = (isCustomSaved && !saved.host.isEmpty) ? "自定义中继" : "未配置"
+                },
+                onResetCnToDefault: {
+                    restoreDefaultOcrAction()
+                },
+                onUnlockCnPasscode: { _ in
+                    unlockOcrCnAction()
+                },
+                onInvalidPasscode: {
+                    viewModel.showToast("口令错误")
+                },
+                onPing: {
+                    pingOcrAction()
+                },
+                onSaveCustom: {
+                    saveCustomOcrAction()
+                },
+                onRestoreDefault: {
+                    restoreDefaultOcrAction()
+                },
+                footerContent: {
+                    Toggle(isOn: $ocrAutoIndex) {
+                        Text("自动索引图片")
+                            .font(.system(size: 14))
+                            .foregroundStyle(palette.textPrimary)
+                    }
+                    .tint(palette.accent)
+                    .onChange(of: ocrAutoIndex) { nextVal in
+                        handleOcrAutoIndexChanged(nextVal)
+                    }
                 }
-            }
-
-            Toggle(isOn: $ocrAutoIndex) {
-                Text("自动索引图片")
-                    .font(.system(size: 14))
-                    .foregroundStyle(palette.textPrimary)
-            }
-            .tint(palette.accent)
-            .onChange(of: ocrAutoIndex) { nextVal in
-                handleOcrAutoIndexChanged(nextVal)
-            }
+            )
         }
     }
 
     private var voiceCard: some View {
-        let isCustomSaved = viewModel.config.voice.mode == "custom"
-        return settingsCard(title: "语音与翻译") {
-            PillSegmentedControl(
-                options: [("builtin", "官方默认"), ("custom", "自定义中继")],
-                selectedKey: voiceChoice
-            ) { next in
-                handleVoiceModeSelection(next)
-            }
-            .alert("口令验证", isPresented: $showVoiceCnPrompt) {
-                SecureField("输入验证口令", text: $voiceCnPassDraft)
-                Button("取消", role: .cancel) {}
-                Button("确认") {
-                    confirmVoiceCnPasscodeAction()
-                }
-            }
-
-            HStack {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusDotColor(voicePingOk))
-                        .frame(width: 8, height: 8)
-                    Text(voiceStatusLabel)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Spacer()
-                Button("测试") {
-                    pingVoiceAction()
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.accent)
-            }
-
-            if voiceChoice == "custom" {
-                HStack(spacing: 8) {
-                    TextField("IP 地址或域名", text: $voiceHostDraft)
-                        .textFieldStyle(.plain)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .modifier(RunInputBoxModifier())
-
-                    TextField("18630", text: $voicePortDraft)
-                        .textFieldStyle(.plain)
-                        .keyboardType(.numberPad)
-                        .frame(width: 88)
-                        .modifier(RunInputBoxModifier())
-                }
-
-                HStack(spacing: 8) {
-                    if isCustomSaved {
-                        Button {
-                            restoreDefaultVoiceAction()
-                        } label: {
-                            Text("恢复默认")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(palette.bgInset, in: Capsule())
-                        }
-                    }
-
-                    Button {
-                        saveCustomVoiceAction()
-                    } label: {
-                        Text("保存")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(palette.accent, in: Capsule())
-                    }
-                }
-
-                DeployCommandGuideBox(
-                    title: "部署命令",
-                    command: VoiceClient.deployCommand
-                ) {
+        settingsCard(title: "语音与翻译") {
+            RelayServiceSectionView(
+                selectedChoice: $voiceChoice,
+                savedMode: viewModel.config.voice.mode,
+                statusText: voiceStatusLabel,
+                pingOk: voicePingOk,
+                hostDraft: $voiceHostDraft,
+                portBinding: $voicePortDraft,
+                hostPlaceholder: "IP 地址或域名",
+                portPlaceholder: "18630",
+                saveButtonTitle: "保存",
+                deployCommandTitle: "部署命令",
+                deployCommand: VoiceClient.deployCommand,
+                onCopyDeployCommand: {
                     UIPasteboard.general.string = VoiceClient.deployCommand
                     viewModel.showToast("已复制")
+                },
+                onSelectBuiltin: {
+                    selectBuiltinVoiceAction()
+                },
+                onSelectCustom: {
+                    voicePingOk = nil
+                    let saved = viewModel.config.voice
+                    let isCustomSaved = RelayGate.normalizeMode(saved.mode) == RelayGate.modeCustom
+                    voiceStatusLabel = (isCustomSaved && !saved.host.isEmpty) ? "自定义中继" : "未配置"
+                },
+                onResetCnToDefault: {
+                    restoreDefaultVoiceAction()
+                },
+                onUnlockCnPasscode: { _ in
+                    unlockVoiceCnAction()
+                },
+                onInvalidPasscode: {
+                    viewModel.showToast("口令错误")
+                },
+                onPing: {
+                    pingVoiceAction()
+                },
+                onSaveCustom: {
+                    saveCustomVoiceAction()
+                },
+                onRestoreDefault: {
+                    restoreDefaultVoiceAction()
                 }
-            }
+            )
         }
     }
 
     private var syncRelayCard: some View {
+        let savedRelayMode = relayStatus?.mode.rawValue ?? RelayGate.modeBuiltin
         let isCustomSaved = relayStatus?.mode == .custom
         let isCnSaved = relayStatus?.mode == .builtinCn
-        let defaultBuiltinLabel = isCnSaved ? "真·官方中继" : "官方中继"
-        let statusText = !relayPingText.isEmpty
+        let defaultBuiltinLabel = RelayGate.statusLabel(mode: isCnSaved ? RelayGate.modeBuiltinCn : RelayGate.modeBuiltin)
+        let computedStatusText = !relayPingText.isEmpty
             ? relayPingText
-            : (relayChoice == "builtin" ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置"))
+            : (relayChoice == RelayGate.modeBuiltin ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置"))
 
         return settingsCard(title: "同步中继") {
-            PillSegmentedControl(
-                options: [("builtin", "官方默认"), ("custom", "自定义中继")],
-                selectedKey: relayChoice
-            ) { next in
-                handleRelayModeSelection(next)
-            }
-            .alert("口令验证", isPresented: $showCnRelayPrompt) {
-                SecureField("输入验证口令", text: $cnRelayPassDraft)
-                Button("取消", role: .cancel) {}
-                Button("确认") {
-                    confirmSyncCnPasscodeAction()
-                }
-            }
-
-            HStack {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusDotColor(relayPingOk))
-                        .frame(width: 8, height: 8)
-                    Text(statusText)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Spacer()
-                Button("测试") {
-                    Task {
-                        if relayChoice == "custom" {
-                            let draftUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !draftUri.isEmpty {
-                                relayPingText = "测试中…"
-                                let res = await viewModel.syncBridge.pingRelayDraft(rawUri: draftUri)
-                                relayPingOk = res.ok
-                                relayPingText = res.ok ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText) : (res.error.isEmpty ? "连接失败" : res.error)
-                                return
-                            } else if !isCustomSaved {
-                                relayPingOk = false
-                                relayPingText = "请粘贴中继链接"
-                                return
-                            }
-                        }
-                        relayPingText = "测试中…"
-                        let res = await viewModel.syncBridge.ping()
-                        relayPingOk = res.ok
-                        if res.ok {
-                            let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
-                            relayPingText = (relayStatus?.mode == .builtinCn && relayChoice == "builtin") ? "真·官方中继 · \(base)" : base
-                        } else {
-                            relayPingText = res.error.isEmpty ? "连接失败" : res.error
-                        }
-                    }
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.accent)
-            }
-
-            HStack(spacing: 8) {
-                TextField("本机名称", text: $deviceLabelDraft)
-                    .textFieldStyle(.plain)
-                    .modifier(RunInputBoxModifier())
-
-                Button {
-                    let clean = deviceLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty else {
-                        viewModel.showToast("请输入本机名称")
-                        return
-                    }
-                    Task {
-                        let saved = await viewModel.syncBridge.setDeviceLabel(clean)
-                        deviceLabelDraft = saved
-                        relayStatus = await viewModel.syncBridge.getRelayStatus()
-                        viewModel.showToast("已保存")
-                    }
-                } label: {
-                    Text("保存")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.onAccent)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(palette.accent, in: Capsule())
-                }
-            }
-
-            if relayChoice == "custom" {
-                TextField("粘贴中继链接", text: $customRelayUriDraft)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .modifier(RunInputBoxModifier())
-
-                HStack(spacing: 8) {
-                    if isCustomSaved {
-                        Button {
-                            Task {
-                                _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-                                relayStatus = await viewModel.syncBridge.getRelayStatus()
-                                relayChoice = "builtin"
-                                relayPingOk = nil
-                                relayPingText = ""
-                                viewModel.showToast("已切换为官方中继")
-                            }
-                        } label: {
-                            Text("恢复默认")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(palette.bgInset, in: Capsule())
-                        }
-                    }
-
-                    Button {
-                        Task {
-                            let cleanUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if cleanUri.isEmpty && isCustomSaved {
-                                await viewModel.syncBridge.setDeviceLabel(deviceLabelDraft)
-                                relayStatus = await viewModel.syncBridge.getRelayStatus()
-                                viewModel.showToast("已保存")
-                                return
-                            }
-                            guard !cleanUri.isEmpty else {
-                                viewModel.showToast("请粘贴中继链接")
-                                return
-                            }
-                            let res = await viewModel.syncBridge.configureCustomRelay(
-                                rawUri: cleanUri,
-                                deviceLabel: deviceLabelDraft
-                            )
-                            relayPingOk = res.ok
-                            relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : (res.error.isEmpty ? "配置失败" : res.error)
-                            relayStatus = await viewModel.syncBridge.getRelayStatus()
-                            if res.ok {
-                                customRelayUriDraft = ""
-                                viewModel.showToast("已保存自定义中继")
-                            }
-                        }
-                    } label: {
-                        Text("保存中继")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(palette.accent, in: Capsule())
-                    }
-                }
-
-                DeployCommandGuideBox(
-                    title: "部署命令",
-                    command: SyncBridge.relayDeployCommand
-                ) {
+            RelayServiceSectionView(
+                selectedChoice: $relayChoice,
+                savedMode: savedRelayMode,
+                statusText: computedStatusText,
+                pingOk: relayPingOk,
+                hostDraft: $customRelayUriDraft,
+                portBinding: nil,
+                hostPlaceholder: "粘贴中继链接",
+                saveButtonTitle: "保存中继",
+                deployCommandTitle: "部署命令",
+                deployCommand: SyncBridge.relayDeployCommand,
+                onCopyDeployCommand: {
                     UIPasteboard.general.string = SyncBridge.relayDeployCommand
                     viewModel.showToast("已复制")
+                },
+                onSelectBuiltin: {
+                    selectBuiltinSyncRelayAction()
+                },
+                onSelectCustom: {
+                    relayPingText = ""
+                    relayPingOk = nil
+                },
+                onResetCnToDefault: {
+                    restoreDefaultSyncRelayAction()
+                },
+                onUnlockCnPasscode: { pass in
+                    unlockSyncCnPasscodeAction(pass)
+                },
+                onInvalidPasscode: {
+                    viewModel.showToast("口令错误")
+                },
+                onPing: {
+                    pingSyncRelayAction()
+                },
+                onSaveCustom: {
+                    saveCustomSyncRelayAction()
+                },
+                onRestoreDefault: {
+                    restoreDefaultSyncRelayAction()
+                },
+                middleContent: {
+                    HStack(spacing: 8) {
+                        TextField("本机名称", text: $deviceLabelDraft)
+                            .textFieldStyle(.plain)
+                            .modifier(RunInputBoxModifier())
+
+                        Button {
+                            let clean = deviceLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else {
+                                viewModel.showToast("请输入本机名称")
+                                return
+                            }
+                            Task {
+                                let saved = await viewModel.syncBridge.setDeviceLabel(clean)
+                                deviceLabelDraft = saved
+                                relayStatus = await viewModel.syncBridge.getRelayStatus()
+                                viewModel.showToast("已保存")
+                            }
+                        } label: {
+                            Text("保存")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.onAccent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(palette.accent, in: Capsule())
+                        }
+                    }
                 }
-            }
+            )
         }
     }
 
@@ -654,15 +478,28 @@ public struct SettingsSheet: View {
                 }
             }
 
-            Button {
-                let pruned = (try? viewModel.vault.pruneOrphanAssets()) ?? 0
-                viewModel.showToast(pruned > 0 ? "已清理 \(pruned) 项" : "无需清理")
-            } label: {
-                Text("清理缓存")
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+            HStack(spacing: 10) {
+                Button {
+                    let pruned = (try? viewModel.vault.pruneOrphanAssets()) ?? 0
+                    viewModel.showToast(pruned > 0 ? "已清理 \(pruned) 项" : "无需清理")
+                } label: {
+                    Text("清理缓存")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+
+                Button {
+                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "3.5.0")
+                    viewModel.showToast("已复制诊断信息")
+                } label: {
+                    Text("导出诊断")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
             }
         }
     }
@@ -671,37 +508,31 @@ public struct SettingsSheet: View {
 
     private func loadInitialStates() {
         let ocr = viewModel.config.ocr
-        ocrChoice = ocr.mode == "custom" ? "custom" : "builtin"
+        let normOcrMode = RelayGate.normalizeMode(ocr.mode)
+        ocrChoice = normOcrMode == RelayGate.modeCustom ? RelayGate.modeCustom : RelayGate.modeBuiltin
         ocrHostDraft = ocr.host
         ocrPortDraft = "\(ocr.port)"
         if ocrAutoIndex != ocr.autoIndex {
             suppressOcrAutoIndexSave = true
             ocrAutoIndex = ocr.autoIndex
         }
-        if ocr.mode == "builtin_cn" {
-            ocrStatusLabel = "真·官方中继"
-        } else if ocr.mode == "custom" {
-            ocrStatusLabel = ocr.host.isEmpty ? "未配置" : "自定义中继"
-        } else {
-            ocrStatusLabel = "官方中继"
-        }
+        ocrStatusLabel = normOcrMode == RelayGate.modeCustom && ocr.host.isEmpty
+            ? "未配置"
+            : RelayGate.statusLabel(mode: normOcrMode, customEndpoint: ocr.host)
 
         let voice = viewModel.config.voice
-        voiceChoice = voice.mode == "custom" ? "custom" : "builtin"
+        let normVoiceMode = RelayGate.normalizeMode(voice.mode)
+        voiceChoice = normVoiceMode == RelayGate.modeCustom ? RelayGate.modeCustom : RelayGate.modeBuiltin
         voiceHostDraft = voice.host
         voicePortDraft = "\(voice.port)"
-        if voice.mode == "builtin_cn" {
-            voiceStatusLabel = "真·官方中继"
-        } else if voice.mode == "custom" {
-            voiceStatusLabel = voice.host.isEmpty ? "未配置" : "自定义中继"
-        } else {
-            voiceStatusLabel = "官方中继"
-        }
+        voiceStatusLabel = normVoiceMode == RelayGate.modeCustom && voice.host.isEmpty
+            ? "未配置"
+            : RelayGate.statusLabel(mode: normVoiceMode, customEndpoint: voice.host)
 
         Task {
             let st = await viewModel.syncBridge.getRelayStatus()
             relayStatus = st
-            relayChoice = st.mode == .custom ? "custom" : "builtin"
+            relayChoice = st.mode == .custom ? RelayGate.modeCustom : RelayGate.modeBuiltin
             deviceLabelDraft = st.deviceLabel
         }
     }
@@ -745,6 +576,8 @@ public struct SettingsSheet: View {
         }
     }
 
+    // MARK: - OCR Relay Actions
+
     private func splitHostPortIfNeeded(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains(":") || trimmed.contains("/") else { return }
@@ -759,81 +592,28 @@ public struct SettingsSheet: View {
         }
     }
 
-    private func handleOcrModeSelection(_ next: String) {
-        let isCustomSaved = viewModel.config.ocr.mode == "custom"
-        let isCnSaved = viewModel.config.ocr.mode == "builtin_cn"
-        if next == "builtin" {
-            let now = Date()
-            if now.timeIntervalSince(ocrBuiltinLastTapAt) <= 2.5 {
-                ocrBuiltinTapCount += 1
-            } else {
-                ocrBuiltinTapCount = 1
-            }
-            ocrBuiltinLastTapAt = now
-            ocrChoice = "builtin"
-            if ocrBuiltinTapCount >= 7 {
-                ocrBuiltinTapCount = 0
-                if isCnSaved {
-                    let portNum = Int(ocrPortDraft) ?? 18620
-                    if let saved = try? viewModel.vault.saveOcrConfig(
-                        host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                        port: portNum,
-                        autoIndex: ocrAutoIndex,
-                        mode: "builtin"
-                    ) {
-                        viewModel.config.ocr = saved
-                    }
-                    ocrPingOk = nil
-                    ocrStatusLabel = "官方中继"
-                    viewModel.showToast("已切换为官方中继")
-                } else {
-                    ocrCnPassDraft = ""
-                    showOcrCnPrompt = true
-                }
-                return
-            }
-            ocrPingOk = nil
-            if isCustomSaved {
-                let portNum = Int(ocrPortDraft) ?? 18620
-                if let saved = try? viewModel.vault.saveOcrConfig(
-                    host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                    port: portNum,
-                    autoIndex: ocrAutoIndex,
-                    mode: "builtin"
-                ) {
-                    viewModel.config.ocr = saved
-                    ocrStatusLabel = "官方中继"
-                    viewModel.showToast("已切换为官方中继")
-                } else {
-                    ocrStatusLabel = "官方中继"
-                }
-            } else {
-                ocrStatusLabel = isCnSaved ? "真·官方中继" : "官方中继"
-            }
+    private func selectBuiltinOcrAction() {
+        ocrPingOk = nil
+        let savedMode = RelayGate.normalizeMode(viewModel.config.ocr.mode)
+        if savedMode == RelayGate.modeCustom {
+            restoreDefaultOcrAction()
         } else {
-            ocrChoice = next
-            ocrPingOk = nil
-            ocrStatusLabel = (isCustomSaved && !viewModel.config.ocr.host.isEmpty) ? "自定义中继" : "未配置"
+            ocrStatusLabel = RelayGate.statusLabel(mode: savedMode)
         }
     }
 
-    private func confirmOcrCnPasscodeAction() {
-        let pass = ocrCnPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard SyncBridge.verifyCnRelayPasscode(pass) else {
-            viewModel.showToast("口令错误")
-            return
-        }
+    private func unlockOcrCnAction() {
         let portNum = Int(ocrPortDraft) ?? 18620
         if let saved = try? viewModel.vault.saveOcrConfig(
             host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
             port: portNum,
             autoIndex: ocrAutoIndex,
-            mode: "builtin_cn"
+            mode: RelayGate.modeBuiltinCn
         ) {
             viewModel.config.ocr = saved
-            ocrChoice = "builtin"
+            ocrChoice = RelayGate.modeBuiltin
             ocrPingOk = nil
-            ocrStatusLabel = "真·官方中继"
+            ocrStatusLabel = RelayGate.statusLabel(mode: RelayGate.modeBuiltinCn)
             viewModel.showToast("已切换为真·官方中继")
         }
     }
@@ -844,12 +624,12 @@ public struct SettingsSheet: View {
             host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
             port: portNum,
             autoIndex: ocrAutoIndex,
-            mode: "builtin"
+            mode: RelayGate.modeBuiltin
         ) {
             viewModel.config.ocr = saved
-            ocrChoice = "builtin"
+            ocrChoice = RelayGate.modeBuiltin
             ocrPingOk = nil
-            ocrStatusLabel = "官方中继"
+            ocrStatusLabel = RelayGate.statusLabel(mode: RelayGate.modeBuiltin)
             viewModel.showToast("已切换为官方中继")
         }
     }
@@ -859,17 +639,21 @@ public struct SettingsSheet: View {
             suppressOcrAutoIndexSave = false
             return
         }
-        let currentMode = viewModel.config.ocr.mode
+        let currentMode = RelayGate.normalizeMode(viewModel.config.ocr.mode)
         let effMode: String
-        if currentMode == "custom" && !viewModel.config.ocr.host.isEmpty {
-            effMode = "custom"
-        } else if currentMode == "builtin_cn" {
-            effMode = "builtin_cn"
+        if currentMode == RelayGate.modeCustom && !viewModel.config.ocr.host.isEmpty {
+            effMode = RelayGate.modeCustom
+        } else if currentMode == RelayGate.modeBuiltinCn {
+            effMode = RelayGate.modeBuiltinCn
         } else {
-            effMode = "builtin"
+            effMode = RelayGate.modeBuiltin
         }
-        let effHost = effMode == "custom" ? viewModel.config.ocr.host : ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effPort = effMode == "custom" ? viewModel.config.ocr.port : (Int(ocrPortDraft) ?? 18620)
+        let effHost = effMode == RelayGate.modeCustom
+            ? viewModel.config.ocr.host
+            : ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effPort = effMode == RelayGate.modeCustom
+            ? viewModel.config.ocr.port
+            : (Int(ocrPortDraft) ?? 18620)
         if let saved = try? viewModel.vault.saveOcrConfig(
             host: effHost,
             port: effPort,
@@ -880,96 +664,35 @@ public struct SettingsSheet: View {
         }
     }
 
-    private func handleRelayModeSelection(_ next: String) {
-        let isCustomSaved = relayStatus?.mode == .custom
-        let isCnSaved = relayStatus?.mode == .builtinCn
-        if next == "builtin" {
-            let now = Date()
-            if now.timeIntervalSince(relayBuiltinLastTapAt) <= 2.5 {
-                relayBuiltinTapCount += 1
-            } else {
-                relayBuiltinTapCount = 1
-            }
-            relayBuiltinLastTapAt = now
-            relayChoice = "builtin"
-            if relayBuiltinTapCount >= 7 {
-                relayBuiltinTapCount = 0
-                if isCnSaved {
-                    Task {
-                        _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-                        relayPingOk = nil
-                        relayPingText = ""
-                        relayStatus = await viewModel.syncBridge.getRelayStatus()
-                        viewModel.showToast("已切换为官方中继")
-                    }
-                } else {
-                    cnRelayPassDraft = ""
-                    showCnRelayPrompt = true
-                }
-                return
-            }
-            relayPingText = ""
-            relayPingOk = nil
-            if isCustomSaved {
-                Task {
-                    _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-                    relayPingOk = nil
-                    relayPingText = ""
-                    relayStatus = await viewModel.syncBridge.getRelayStatus()
-                    viewModel.showToast("已切换为官方中继")
-                }
-            }
-        } else {
-            relayChoice = next
-            relayPingText = ""
-            relayPingOk = nil
-        }
-    }
-
-    private func confirmSyncCnPasscodeAction() {
-        let pass = cnRelayPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabelDraft)
-            let st = await viewModel.syncBridge.getRelayStatus()
-            relayStatus = st
-            relayChoice = st.mode == .custom ? "custom" : "builtin"
-            if res.ok || st.mode == .builtinCn {
-                relayPingOk = res.ok
-                relayPingText = ""
-                viewModel.showToast("已切换为真·官方中继")
-            } else {
-                viewModel.showToast(res.error.isEmpty ? "口令错误" : res.error)
-            }
-        }
-    }
-
     private func pingOcrAction() {
         let choice = ocrChoice
         let host = ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int(ocrPortDraft) ?? 18620
-        if choice == "custom" && host.isEmpty {
+        if choice == RelayGate.modeCustom && host.isEmpty {
             ocrPingOk = false
             ocrStatusLabel = "请输入服务地址"
             return
         }
         let effMode: String
-        if choice == "builtin" {
-            effMode = viewModel.config.ocr.mode == "builtin_cn" ? "builtin_cn" : "builtin"
+        if choice == RelayGate.modeBuiltin {
+            effMode = RelayGate.normalizeMode(viewModel.config.ocr.mode) == RelayGate.modeBuiltinCn
+                ? RelayGate.modeBuiltinCn
+                : RelayGate.modeBuiltin
         } else {
-            effMode = "custom"
+            effMode = RelayGate.modeCustom
         }
         ocrStatusLabel = "测试中…"
         ocrPingOk = nil
         Task {
             let res = await OcrClient.ping(
-                host: choice == "builtin" ? "" : host,
+                host: choice == RelayGate.modeBuiltin ? "" : host,
                 port: port,
                 mode: effMode
             )
             ocrPingOk = res.ok
             if res.ok {
                 let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
-                ocrStatusLabel = effMode == "builtin_cn" ? "真·官方中继 · \(base)" : base
+                ocrStatusLabel = effMode == RelayGate.modeBuiltinCn ? "真·官方中继 · \(base)" : base
             } else {
                 ocrStatusLabel = res.error.isEmpty ? "连接失败" : res.error
             }
@@ -988,11 +711,11 @@ public struct SettingsSheet: View {
                 host: cleanHost,
                 port: cleanPort,
                 autoIndex: ocrAutoIndex,
-                mode: "custom"
+                mode: RelayGate.modeCustom
             )
             viewModel.config.ocr = saved
-            ocrChoice = saved.mode == "custom" ? "custom" : "builtin"
-            ocrStatusLabel = saved.mode == "custom" ? "自定义中继" : "官方中继"
+            ocrChoice = RelayGate.normalizeMode(saved.mode) == RelayGate.modeCustom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+            ocrStatusLabel = RelayGate.statusLabel(mode: saved.mode, customEndpoint: saved.host)
             ocrPingOk = nil
             viewModel.showToast("已保存")
         } catch {
@@ -1000,78 +723,29 @@ public struct SettingsSheet: View {
         }
     }
 
-    private func handleVoiceModeSelection(_ next: String) {
-        let isCustomSaved = viewModel.config.voice.mode == "custom"
-        let isCnSaved = viewModel.config.voice.mode == "builtin_cn"
-        if next == "builtin" {
-            let now = Date()
-            if now.timeIntervalSince(voiceBuiltinLastTapAt) <= 2.5 {
-                voiceBuiltinTapCount += 1
-            } else {
-                voiceBuiltinTapCount = 1
-            }
-            voiceBuiltinLastTapAt = now
-            voiceChoice = "builtin"
-            if voiceBuiltinTapCount >= 7 {
-                voiceBuiltinTapCount = 0
-                if isCnSaved {
-                    let portNum = Int(voicePortDraft) ?? 18630
-                    if let saved = try? viewModel.vault.saveVoiceConfig(
-                        host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                        port: portNum,
-                        mode: "builtin"
-                    ) {
-                        viewModel.config.voice = saved
-                    }
-                    voicePingOk = nil
-                    voiceStatusLabel = "官方中继"
-                    viewModel.showToast("已切换为官方中继")
-                } else {
-                    voiceCnPassDraft = ""
-                    showVoiceCnPrompt = true
-                }
-                return
-            }
-            voicePingOk = nil
-            if isCustomSaved {
-                let portNum = Int(voicePortDraft) ?? 18630
-                if let saved = try? viewModel.vault.saveVoiceConfig(
-                    host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                    port: portNum,
-                    mode: "builtin"
-                ) {
-                    viewModel.config.voice = saved
-                    voiceStatusLabel = "官方中继"
-                    viewModel.showToast("已切换为官方中继")
-                } else {
-                    voiceStatusLabel = "官方中继"
-                }
-            } else {
-                voiceStatusLabel = isCnSaved ? "真·官方中继" : "官方中继"
-            }
+    // MARK: - Voice Relay Actions
+
+    private func selectBuiltinVoiceAction() {
+        voicePingOk = nil
+        let savedMode = RelayGate.normalizeMode(viewModel.config.voice.mode)
+        if savedMode == RelayGate.modeCustom {
+            restoreDefaultVoiceAction()
         } else {
-            voiceChoice = next
-            voicePingOk = nil
-            voiceStatusLabel = (isCustomSaved && !viewModel.config.voice.host.isEmpty) ? "自定义中继" : "未配置"
+            voiceStatusLabel = RelayGate.statusLabel(mode: savedMode)
         }
     }
 
-    private func confirmVoiceCnPasscodeAction() {
-        let pass = voiceCnPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard SyncBridge.verifyCnRelayPasscode(pass) else {
-            viewModel.showToast("口令错误")
-            return
-        }
+    private func unlockVoiceCnAction() {
         let portNum = Int(voicePortDraft) ?? 18630
         if let saved = try? viewModel.vault.saveVoiceConfig(
             host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
             port: portNum,
-            mode: "builtin_cn"
+            mode: RelayGate.modeBuiltinCn
         ) {
             viewModel.config.voice = saved
-            voiceChoice = "builtin"
+            voiceChoice = RelayGate.modeBuiltin
             voicePingOk = nil
-            voiceStatusLabel = "真·官方中继"
+            voiceStatusLabel = RelayGate.statusLabel(mode: RelayGate.modeBuiltinCn)
             viewModel.showToast("已切换为真·官方中继")
         }
     }
@@ -1081,12 +755,12 @@ public struct SettingsSheet: View {
         if let saved = try? viewModel.vault.saveVoiceConfig(
             host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
             port: portNum,
-            mode: "builtin"
+            mode: RelayGate.modeBuiltin
         ) {
             viewModel.config.voice = saved
-            voiceChoice = "builtin"
+            voiceChoice = RelayGate.modeBuiltin
             voicePingOk = nil
-            voiceStatusLabel = "官方中继"
+            voiceStatusLabel = RelayGate.statusLabel(mode: RelayGate.modeBuiltin)
             viewModel.showToast("已切换为官方中继")
         }
     }
@@ -1095,20 +769,22 @@ public struct SettingsSheet: View {
         let choice = voiceChoice
         let host = voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int(voicePortDraft) ?? 18630
-        if choice == "custom" && host.isEmpty {
+        if choice == RelayGate.modeCustom && host.isEmpty {
             voicePingOk = false
             voiceStatusLabel = "请输入服务地址"
             return
         }
         let effMode: String
-        if choice == "builtin" {
-            effMode = viewModel.config.voice.mode == "builtin_cn" ? "builtin_cn" : "builtin"
+        if choice == RelayGate.modeBuiltin {
+            effMode = RelayGate.normalizeMode(viewModel.config.voice.mode) == RelayGate.modeBuiltinCn
+                ? RelayGate.modeBuiltinCn
+                : RelayGate.modeBuiltin
         } else {
-            effMode = "custom"
+            effMode = RelayGate.modeCustom
         }
         let cfg = VoiceConfig(
             mode: effMode,
-            host: choice == "builtin" ? "" : host,
+            host: choice == RelayGate.modeBuiltin ? "" : host,
             port: port
         )
         voiceStatusLabel = "测试中…"
@@ -1118,7 +794,7 @@ public struct SettingsSheet: View {
             voicePingOk = res.ok
             if res.ok {
                 let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
-                voiceStatusLabel = effMode == "builtin_cn" ? "真·官方中继 · \(base)" : base
+                voiceStatusLabel = effMode == RelayGate.modeBuiltinCn ? "真·官方中继 · \(base)" : base
             } else {
                 voiceStatusLabel = res.error.isEmpty ? "连接失败" : res.error
             }
@@ -1136,15 +812,113 @@ public struct SettingsSheet: View {
             let saved = try viewModel.vault.saveVoiceConfig(
                 host: cleanHost,
                 port: cleanPort,
-                mode: "custom"
+                mode: RelayGate.modeCustom
             )
             viewModel.config.voice = saved
-            voiceChoice = saved.mode == "custom" ? "custom" : "builtin"
-            voiceStatusLabel = saved.mode == "custom" ? "自定义中继" : "官方中继"
+            voiceChoice = RelayGate.normalizeMode(saved.mode) == RelayGate.modeCustom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+            voiceStatusLabel = RelayGate.statusLabel(mode: saved.mode, customEndpoint: saved.host)
             voicePingOk = nil
             viewModel.showToast("已保存")
         } catch {
             viewModel.showToast("服务地址无效")
+        }
+    }
+
+    // MARK: - Sync Relay Actions
+
+    private func selectBuiltinSyncRelayAction() {
+        relayPingText = ""
+        relayPingOk = nil
+        if relayStatus?.mode == .custom {
+            restoreDefaultSyncRelayAction()
+        }
+    }
+
+    private func restoreDefaultSyncRelayAction() {
+        Task {
+            _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+            relayStatus = await viewModel.syncBridge.getRelayStatus()
+            relayChoice = RelayGate.modeBuiltin
+            relayPingOk = nil
+            relayPingText = ""
+            viewModel.showToast("已切换为官方中继")
+        }
+    }
+
+    private func unlockSyncCnPasscodeAction(_ pass: String) {
+        Task {
+            let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabelDraft)
+            let st = await viewModel.syncBridge.getRelayStatus()
+            relayStatus = st
+            relayChoice = st.mode == .custom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+            if res.ok || st.mode == .builtinCn {
+                relayPingOk = res.ok
+                relayPingText = ""
+                viewModel.showToast("已切换为真·官方中继")
+            } else {
+                viewModel.showToast(res.error.isEmpty ? "口令错误" : res.error)
+            }
+        }
+    }
+
+    private func pingSyncRelayAction() {
+        let isCustomSaved = relayStatus?.mode == .custom
+        Task {
+            if relayChoice == RelayGate.modeCustom {
+                let draftUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !draftUri.isEmpty {
+                    relayPingText = "测试中…"
+                    let res = await viewModel.syncBridge.pingRelayDraft(rawUri: draftUri)
+                    relayPingOk = res.ok
+                    relayPingText = res.ok
+                        ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
+                        : (res.error.isEmpty ? "连接失败" : res.error)
+                    return
+                } else if !isCustomSaved {
+                    relayPingOk = false
+                    relayPingText = "请粘贴中继链接"
+                    return
+                }
+            }
+            relayPingText = "测试中…"
+            let res = await viewModel.syncBridge.ping()
+            relayPingOk = res.ok
+            if res.ok {
+                let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
+                relayPingText = (relayStatus?.mode == .builtinCn && relayChoice == RelayGate.modeBuiltin)
+                    ? "真·官方中继 · \(base)"
+                    : base
+            } else {
+                relayPingText = res.error.isEmpty ? "连接失败" : res.error
+            }
+        }
+    }
+
+    private func saveCustomSyncRelayAction() {
+        let isCustomSaved = relayStatus?.mode == .custom
+        Task {
+            let cleanUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanUri.isEmpty && isCustomSaved {
+                await viewModel.syncBridge.setDeviceLabel(deviceLabelDraft)
+                relayStatus = await viewModel.syncBridge.getRelayStatus()
+                viewModel.showToast("已保存")
+                return
+            }
+            guard !cleanUri.isEmpty else {
+                viewModel.showToast("请粘贴中继链接")
+                return
+            }
+            let res = await viewModel.syncBridge.configureCustomRelay(
+                rawUri: cleanUri,
+                deviceLabel: deviceLabelDraft
+            )
+            relayPingOk = res.ok
+            relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : (res.error.isEmpty ? "配置失败" : res.error)
+            relayStatus = await viewModel.syncBridge.getRelayStatus()
+            if res.ok {
+                customRelayUriDraft = ""
+                viewModel.showToast("已保存自定义中继")
+            }
         }
     }
 
@@ -1172,65 +946,5 @@ public struct SettingsSheet: View {
             RoundedRectangle(cornerRadius: RunNoteRadii.card)
                 .strokeBorder(palette.borderSubtle, lineWidth: 1)
         )
-    }
-}
-
-public struct DeployCommandGuideBox: View {
-    public let title: String
-    public let command: String
-    public let onCopy: () -> Void
-    @Environment(\.runPalette) private var palette
-
-    public init(title: String, command: String, onCopy: @escaping () -> Void) {
-        self.title = title
-        self.command = command
-        self.onCopy = onCopy
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                Spacer()
-                Button("复制", action: onCopy)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(command)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(palette.textPrimary)
-                    .padding(10)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
-        }
-        .padding(12)
-        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: RunNoteRadii.card)
-                .strokeBorder(palette.border, lineWidth: 1)
-        )
-    }
-}
-
-public struct RunInputBoxModifier: ViewModifier {
-    @Environment(\.runPalette) private var palette
-
-    public init() {}
-
-    public func body(content: Content) -> some View {
-        content
-            .font(.system(size: 14))
-            .foregroundStyle(palette.textPrimary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
-            .overlay(
-                RoundedRectangle(cornerRadius: RunNoteRadii.sm)
-                    .strokeBorder(palette.border, lineWidth: 1)
-            )
     }
 }
