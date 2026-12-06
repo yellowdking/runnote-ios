@@ -120,6 +120,8 @@ public struct TextNoteEditorView: View {
     @State private var scopedPdfDoc: ScopedPdfDocument?
     @State private var previewAssetId: String?
     @State private var showTableSheet: Bool = false
+    @State private var showWikiLinkPicker: Bool = false
+    @State private var backlinks: [NoteRelationItem] = []
     @State private var showVoicePickerSheet: Bool = false
     @State private var showTranslateSheet: Bool = false
     @State private var autoRecordVoiceId: String?
@@ -427,6 +429,15 @@ public struct TextNoteEditorView: View {
                             }
                         }
 
+                        let outgoingTokens = NoteLinkGraphEngine.extractWikiLinks(fromMarkdown: markdownBody)
+                        if !outgoingTokens.isEmpty {
+                            OutgoingWikiLinksStrip(tokens: outgoingTokens) { tok in
+                                flushSaveImmediately()
+                                Task { await viewModel.openOrCreateWikiLink(tok.raw) }
+                            }
+                            .padding(.top, 4)
+                        }
+
                         if !linkedDiagrams.isEmpty {
                             Divider().overlay(palette.borderSubtle).padding(.top, 6)
                             TextLinkedDiagramsSection(
@@ -470,10 +481,23 @@ public struct TextNoteEditorView: View {
                                 isDirty = true
                                 flushSaveImmediately()
                             },
+                            onOpenWikiLink: { target in
+                                flushSaveImmediately()
+                                Task { await viewModel.openOrCreateWikiLink(target) }
+                            },
                             vault: viewModel.vault,
                             onPreviewAsset: { previewAssetId = $0 },
                             onToggleTodoLine: { lineIdx in toggleTodoAtLine(lineIdx) }
                         )
+
+                        let outgoingTokens = NoteLinkGraphEngine.extractWikiLinks(fromMarkdown: markdownBody)
+                        if !outgoingTokens.isEmpty {
+                            OutgoingWikiLinksStrip(tokens: outgoingTokens) { tok in
+                                flushSaveImmediately()
+                                Task { await viewModel.openOrCreateWikiLink(tok.raw) }
+                            }
+                            .padding(.top, 4)
+                        }
 
                         if !linkedDiagrams.isEmpty {
                             TextLinkedDiagramsSection(
@@ -494,6 +518,11 @@ public struct TextNoteEditorView: View {
                 .background(palette.bgSurface)
             }
 
+            BacklinksFooterBar(backlinks: backlinks) { targetNoteId in
+                flushSaveImmediately()
+                Task { await viewModel.openNote(id: targetNoteId) }
+            }
+
             Divider().overlay(palette.borderSubtle)
             bottomMediaBar
         }
@@ -508,6 +537,7 @@ public struct TextNoteEditorView: View {
                 viewModel.registerEditorFlushHandler(token: tok) { @MainActor in
                     flushSaveImmediately()
                 }
+                refreshBacklinks()
             }
             .onDisappear {
                 gifConvertTask?.cancel()
@@ -521,6 +551,10 @@ public struct TextNoteEditorView: View {
             }
             .onChange(of: viewModel.activeNote) { nextNote in
                 handleActiveNoteChanged(nextNote)
+                refreshBacklinks()
+            }
+            .onChange(of: viewModel.notes) { _ in
+                refreshBacklinks()
             }
             .onChange(of: selectedPhotoItem) { newItem in
                 handlePickedPhotoOrVideo(newItem)
@@ -556,6 +590,19 @@ public struct TextNoteEditorView: View {
                     appendOcrTextIntoFocusedSegment(tableMd)
                     flushSaveImmediately()
                 }
+                .environment(\.runPalette, palette)
+            }
+            .sheet(isPresented: $showWikiLinkPicker) {
+                WikiLinkPickerSheet(
+                    vault: viewModel.vault,
+                    excludingNoteId: currentNote.id,
+                    onSelectNote: { summary in
+                        insertWikiLinkInline(noteId: summary.id, noteTitle: summary.title)
+                    },
+                    onCreateAndLink: { newTitle in
+                        createAndInsertWikiLink(title: newTitle)
+                    }
+                )
                 .environment(\.runPalette, palette)
             }
             .sheet(isPresented: $showVoicePickerSheet) {
@@ -1044,6 +1091,17 @@ public struct TextNoteEditorView: View {
                     }
 
                     Button {
+                        showWikiLinkPicker = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "link")
+                            Text("关联")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    }
+
+                    Button {
                         showTableSheet = true
                     } label: {
                         HStack(spacing: 4) {
@@ -1488,6 +1546,62 @@ public struct TextNoteEditorView: View {
         }
         markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
         isDirty = true
+    }
+
+    private func refreshBacklinks() {
+        guard viewModel.vaultStatus.unlocked else {
+            backlinks = []
+            return
+        }
+        backlinks = (try? NoteLinkGraphEngine.relations(for: currentNote.id, in: viewModel.vault).backlinks) ?? []
+    }
+
+    private func insertWikiLinkInline(noteId: String, noteTitle: String) {
+        let token = NoteCodec.formatWikiLinkMarkdown(noteId: noteId, noteTitle: noteTitle)
+        let targetIdx: Int? = {
+            if let fid = focusedSegmentId,
+               let exact = editSegments.firstIndex(where: { $0.id == fid }),
+               case .text = editSegments[exact] {
+                return exact
+            }
+            return editSegments.lastIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            })
+        }()
+        if let idx = targetIdx, case .text(let segId, let rawText) = editSegments[idx] {
+            let ns = rawText as NSString
+            let clamped = min(max(0, focusedCursorOffset), ns.length)
+            let before = ns.substring(to: clamped)
+            let after = ns.substring(from: clamped)
+            let nextText = "\(before)\(token)\(after)"
+            editSegments[idx] = .text(id: segId, content: nextText)
+            focusedSegmentId = segId
+            focusedCursorOffset = (before as NSString).length + (token as NSString).length
+        } else {
+            let newId = UUID()
+            editSegments.append(.text(id: newId, content: token))
+            focusedSegmentId = newId
+            focusedCursorOffset = (token as NSString).length
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func createAndInsertWikiLink(title: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effTitle = cleanTitle.isEmpty ? "未命名图文笔记" : cleanTitle
+        guard let created = try? viewModel.vault.createNote(
+            type: "text",
+            title: effTitle,
+            notebookId: currentNote.notebookId
+        ) else {
+            viewModel.showToast("新建失败")
+            return
+        }
+        viewModel.refreshNotes()
+        insertWikiLinkInline(noteId: created.id, noteTitle: created.title)
     }
 
     private enum EditDisplayRow {
@@ -2319,4 +2433,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
