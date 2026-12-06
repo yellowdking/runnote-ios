@@ -61,6 +61,8 @@
 	<string>用于扫描二维码与拍照识图</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于录制语音笔记</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>用于本地语音转文字</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>用于解锁笔记</string>
 	<key>NSLocalNetworkUsageDescription</key>

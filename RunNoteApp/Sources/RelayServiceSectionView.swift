@@ -2,7 +2,7 @@ import RunNoteCore
 import SwiftUI
 
 /// Reusable relay configuration section encapsulating segmented mode switch, 7-tap unlock (`SevenTapTracker`),
-/// `"口令验证"` prompt, live status indicator + `"测试"` button, and custom endpoint form (`v3.5.0`).
+/// `"口令验证"` prompt, live status indicator + `"测试"` button, and custom endpoint form (`v3.6.0`).
 public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>: View {
     @Binding public var selectedChoice: String
     public let savedMode: String
@@ -10,6 +10,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
     public let pingOk: Bool?
     @Binding public var hostDraft: String
     public var portBinding: Binding<String>?
+    public var allowOffline: Bool
     public var hostPlaceholder: String
     public var portPlaceholder: String
     public var saveButtonTitle: String
@@ -19,6 +20,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
     public var deployCommand: String?
     public var onCopyDeployCommand: (() -> Void)?
     public var onHostChanged: ((String) -> Void)?
+    public var onSelectOffline: (() -> Void)?
     public let onSelectBuiltin: () -> Void
     public let onSelectCustom: () -> Void
     public let onResetCnToDefault: () -> Void
@@ -42,6 +44,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
         pingOk: Bool?,
         hostDraft: Binding<String>,
         portBinding: Binding<String>? = nil,
+        allowOffline: Bool = false,
         hostPlaceholder: String = "IP 地址或域名",
         portPlaceholder: String = "18620",
         saveButtonTitle: String = "保存",
@@ -51,6 +54,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
         deployCommand: String? = nil,
         onCopyDeployCommand: (() -> Void)? = nil,
         onHostChanged: ((String) -> Void)? = nil,
+        onSelectOffline: (() -> Void)? = nil,
         onSelectBuiltin: @escaping () -> Void,
         onSelectCustom: @escaping () -> Void,
         onResetCnToDefault: @escaping () -> Void,
@@ -68,6 +72,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
         self.pingOk = pingOk
         self._hostDraft = hostDraft
         self.portBinding = portBinding
+        self.allowOffline = allowOffline
         self.hostPlaceholder = hostPlaceholder
         self.portPlaceholder = portPlaceholder
         self.saveButtonTitle = saveButtonTitle
@@ -77,6 +82,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
         self.deployCommand = deployCommand
         self.onCopyDeployCommand = onCopyDeployCommand
         self.onHostChanged = onHostChanged
+        self.onSelectOffline = onSelectOffline
         self.onSelectBuiltin = onSelectBuiltin
         self.onSelectCustom = onSelectCustom
         self.onResetCnToDefault = onResetCnToDefault
@@ -93,6 +99,20 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
         RelayGate.normalizeMode(savedMode)
     }
 
+    private var modeOptions: [(key: String, label: String)] {
+        if allowOffline {
+            return [
+                (RelayGate.modeOffline, "本地离线"),
+                (RelayGate.modeBuiltin, "官方默认"),
+                (RelayGate.modeCustom, "自定义中继"),
+            ]
+        }
+        return [
+            (RelayGate.modeBuiltin, "官方默认"),
+            (RelayGate.modeCustom, "自定义中继"),
+        ]
+    }
+
     private func statusDotColor(_ ok: Bool?) -> Color {
         switch ok {
         case .some(true): return palette.success
@@ -104,7 +124,7 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             PillSegmentedControl(
-                options: [(RelayGate.modeBuiltin, "官方默认"), (RelayGate.modeCustom, "自定义中继")],
+                options: modeOptions,
                 selectedKey: selectedChoice
             ) { next in
                 handleModeSelection(next)
@@ -205,7 +225,11 @@ public struct RelayServiceSectionView<MiddleContent: View, FooterContent: View>:
     }
 
     private func handleModeSelection(_ next: String) {
-        if next == RelayGate.modeBuiltin {
+        if next == RelayGate.modeOffline {
+            tapTracker.reset()
+            selectedChoice = RelayGate.modeOffline
+            onSelectOffline?()
+        } else if next == RelayGate.modeBuiltin {
             selectedChoice = RelayGate.modeBuiltin
             if tapTracker.registerTap() {
                 if normalizedSavedMode == RelayGate.modeBuiltinCn {
@@ -233,6 +257,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView, Foote
         pingOk: Bool?,
         hostDraft: Binding<String>,
         portBinding: Binding<String>? = nil,
+        allowOffline: Bool = false,
         hostPlaceholder: String = "IP 地址或域名",
         portPlaceholder: String = "18620",
         saveButtonTitle: String = "保存",
@@ -242,6 +267,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView, Foote
         deployCommand: String? = nil,
         onCopyDeployCommand: (() -> Void)? = nil,
         onHostChanged: ((String) -> Void)? = nil,
+        onSelectOffline: (() -> Void)? = nil,
         onSelectBuiltin: @escaping () -> Void,
         onSelectCustom: @escaping () -> Void,
         onResetCnToDefault: @escaping () -> Void,
@@ -258,6 +284,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView, Foote
             pingOk: pingOk,
             hostDraft: hostDraft,
             portBinding: portBinding,
+            allowOffline: allowOffline,
             hostPlaceholder: hostPlaceholder,
             portPlaceholder: portPlaceholder,
             saveButtonTitle: saveButtonTitle,
@@ -267,6 +294,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView, Foote
             deployCommand: deployCommand,
             onCopyDeployCommand: onCopyDeployCommand,
             onHostChanged: onHostChanged,
+            onSelectOffline: onSelectOffline,
             onSelectBuiltin: onSelectBuiltin,
             onSelectCustom: onSelectCustom,
             onResetCnToDefault: onResetCnToDefault,
@@ -289,6 +317,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView {
         pingOk: Bool?,
         hostDraft: Binding<String>,
         portBinding: Binding<String>? = nil,
+        allowOffline: Bool = false,
         hostPlaceholder: String = "IP 地址或域名",
         portPlaceholder: String = "18620",
         saveButtonTitle: String = "保存",
@@ -298,6 +327,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView {
         deployCommand: String? = nil,
         onCopyDeployCommand: (() -> Void)? = nil,
         onHostChanged: ((String) -> Void)? = nil,
+        onSelectOffline: (() -> Void)? = nil,
         onSelectBuiltin: @escaping () -> Void,
         onSelectCustom: @escaping () -> Void,
         onResetCnToDefault: @escaping () -> Void,
@@ -315,6 +345,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView {
             pingOk: pingOk,
             hostDraft: hostDraft,
             portBinding: portBinding,
+            allowOffline: allowOffline,
             hostPlaceholder: hostPlaceholder,
             portPlaceholder: portPlaceholder,
             saveButtonTitle: saveButtonTitle,
@@ -324,6 +355,7 @@ public extension RelayServiceSectionView where MiddleContent == EmptyView {
             deployCommand: deployCommand,
             onCopyDeployCommand: onCopyDeployCommand,
             onHostChanged: onHostChanged,
+            onSelectOffline: onSelectOffline,
             onSelectBuiltin: onSelectBuiltin,
             onSelectCustom: onSelectCustom,
             onResetCnToDefault: onResetCnToDefault,
@@ -346,6 +378,7 @@ public extension RelayServiceSectionView where FooterContent == EmptyView {
         pingOk: Bool?,
         hostDraft: Binding<String>,
         portBinding: Binding<String>? = nil,
+        allowOffline: Bool = false,
         hostPlaceholder: String = "IP 地址或域名",
         portPlaceholder: String = "18620",
         saveButtonTitle: String = "保存",
@@ -355,6 +388,7 @@ public extension RelayServiceSectionView where FooterContent == EmptyView {
         deployCommand: String? = nil,
         onCopyDeployCommand: (() -> Void)? = nil,
         onHostChanged: ((String) -> Void)? = nil,
+        onSelectOffline: (() -> Void)? = nil,
         onSelectBuiltin: @escaping () -> Void,
         onSelectCustom: @escaping () -> Void,
         onResetCnToDefault: @escaping () -> Void,
@@ -372,6 +406,7 @@ public extension RelayServiceSectionView where FooterContent == EmptyView {
             pingOk: pingOk,
             hostDraft: hostDraft,
             portBinding: portBinding,
+            allowOffline: allowOffline,
             hostPlaceholder: hostPlaceholder,
             portPlaceholder: portPlaceholder,
             saveButtonTitle: saveButtonTitle,
@@ -381,6 +416,7 @@ public extension RelayServiceSectionView where FooterContent == EmptyView {
             deployCommand: deployCommand,
             onCopyDeployCommand: onCopyDeployCommand,
             onHostChanged: onHostChanged,
+            onSelectOffline: onSelectOffline,
             onSelectBuiltin: onSelectBuiltin,
             onSelectCustom: onSelectCustom,
             onResetCnToDefault: onResetCnToDefault,

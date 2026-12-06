@@ -57,7 +57,7 @@ public final class AppViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
 
     public init() {
-        let v = VaultManager(appVersion: "3.5.0")
+        let v = VaultManager(appVersion: "3.6.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -106,6 +106,7 @@ public final class AppViewModel: ObservableObject {
             let shouldSweep = name == "runnote_doc_share"
                 || (name.hasPrefix("runnote_") && name.hasSuffix(".gif"))
                 || name.hasPrefix("rn_vid_")
+                || name.hasPrefix("rn_asr_")
                 || name.hasPrefix("probe_")
                 || name.hasPrefix("rec_")
             if shouldSweep {

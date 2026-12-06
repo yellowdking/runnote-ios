@@ -255,6 +255,7 @@ public struct SettingsSheet: View {
                 pingOk: ocrPingOk,
                 hostDraft: $ocrHostDraft,
                 portBinding: $ocrPortDraft,
+                allowOffline: true,
                 hostPlaceholder: "IP 地址或域名",
                 portPlaceholder: "18620",
                 saveButtonTitle: "保存",
@@ -266,6 +267,9 @@ public struct SettingsSheet: View {
                 },
                 onHostChanged: { newVal in
                     splitHostPortIfNeeded(newVal)
+                },
+                onSelectOffline: {
+                    selectOfflineOcrAction()
                 },
                 onSelectBuiltin: {
                     selectBuiltinOcrAction()
@@ -318,6 +322,7 @@ public struct SettingsSheet: View {
                 pingOk: voicePingOk,
                 hostDraft: $voiceHostDraft,
                 portBinding: $voicePortDraft,
+                allowOffline: true,
                 hostPlaceholder: "IP 地址或域名",
                 portPlaceholder: "18630",
                 saveButtonTitle: "保存",
@@ -326,6 +331,9 @@ public struct SettingsSheet: View {
                 onCopyDeployCommand: {
                     UIPasteboard.general.string = VoiceClient.deployCommand
                     viewModel.showToast("已复制")
+                },
+                onSelectOffline: {
+                    selectOfflineVoiceAction()
                 },
                 onSelectBuiltin: {
                     selectBuiltinVoiceAction()
@@ -491,7 +499,7 @@ public struct SettingsSheet: View {
                 }
 
                 Button {
-                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "3.5.0")
+                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "3.6.0")
                     viewModel.showToast("已复制诊断信息")
                 } label: {
                     Text("导出诊断")
@@ -509,7 +517,16 @@ public struct SettingsSheet: View {
     private func loadInitialStates() {
         let ocr = viewModel.config.ocr
         let normOcrMode = RelayGate.normalizeMode(ocr.mode)
-        ocrChoice = normOcrMode == RelayGate.modeCustom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+        if normOcrMode == RelayGate.modeOffline {
+            ocrChoice = RelayGate.modeOffline
+            ocrPingOk = true
+        } else if normOcrMode == RelayGate.modeCustom {
+            ocrChoice = RelayGate.modeCustom
+            ocrPingOk = nil
+        } else {
+            ocrChoice = RelayGate.modeBuiltin
+            ocrPingOk = nil
+        }
         ocrHostDraft = ocr.host
         ocrPortDraft = "\(ocr.port)"
         if ocrAutoIndex != ocr.autoIndex {
@@ -522,7 +539,16 @@ public struct SettingsSheet: View {
 
         let voice = viewModel.config.voice
         let normVoiceMode = RelayGate.normalizeMode(voice.mode)
-        voiceChoice = normVoiceMode == RelayGate.modeCustom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+        if normVoiceMode == RelayGate.modeOffline {
+            voiceChoice = RelayGate.modeOffline
+            voicePingOk = true
+        } else if normVoiceMode == RelayGate.modeCustom {
+            voiceChoice = RelayGate.modeCustom
+            voicePingOk = nil
+        } else {
+            voiceChoice = RelayGate.modeBuiltin
+            voicePingOk = nil
+        }
         voiceHostDraft = voice.host
         voicePortDraft = "\(voice.port)"
         voiceStatusLabel = normVoiceMode == RelayGate.modeCustom && voice.host.isEmpty
@@ -592,10 +618,25 @@ public struct SettingsSheet: View {
         }
     }
 
+    private func selectOfflineOcrAction() {
+        let portNum = Int(ocrPortDraft) ?? 18620
+        if let saved = try? viewModel.vault.saveOcrConfig(
+            host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: portNum,
+            autoIndex: ocrAutoIndex,
+            mode: RelayGate.modeOffline
+        ) {
+            viewModel.config.ocr = saved
+            ocrChoice = RelayGate.modeOffline
+            ocrPingOk = true
+            ocrStatusLabel = RelayGate.statusLabel(mode: RelayGate.modeOffline)
+        }
+    }
+
     private func selectBuiltinOcrAction() {
         ocrPingOk = nil
         let savedMode = RelayGate.normalizeMode(viewModel.config.ocr.mode)
-        if savedMode == RelayGate.modeCustom {
+        if savedMode == RelayGate.modeCustom || savedMode == RelayGate.modeOffline {
             restoreDefaultOcrAction()
         } else {
             ocrStatusLabel = RelayGate.statusLabel(mode: savedMode)
@@ -641,7 +682,9 @@ public struct SettingsSheet: View {
         }
         let currentMode = RelayGate.normalizeMode(viewModel.config.ocr.mode)
         let effMode: String
-        if currentMode == RelayGate.modeCustom && !viewModel.config.ocr.host.isEmpty {
+        if currentMode == RelayGate.modeOffline {
+            effMode = RelayGate.modeOffline
+        } else if currentMode == RelayGate.modeCustom && !viewModel.config.ocr.host.isEmpty {
             effMode = RelayGate.modeCustom
         } else if currentMode == RelayGate.modeBuiltinCn {
             effMode = RelayGate.modeBuiltinCn
@@ -674,7 +717,9 @@ public struct SettingsSheet: View {
             return
         }
         let effMode: String
-        if choice == RelayGate.modeBuiltin {
+        if choice == RelayGate.modeOffline {
+            effMode = RelayGate.modeOffline
+        } else if choice == RelayGate.modeBuiltin {
             effMode = RelayGate.normalizeMode(viewModel.config.ocr.mode) == RelayGate.modeBuiltinCn
                 ? RelayGate.modeBuiltinCn
                 : RelayGate.modeBuiltin
@@ -685,7 +730,7 @@ public struct SettingsSheet: View {
         ocrPingOk = nil
         Task {
             let res = await OcrClient.ping(
-                host: choice == RelayGate.modeBuiltin ? "" : host,
+                host: (choice == RelayGate.modeBuiltin || choice == RelayGate.modeOffline) ? "" : host,
                 port: port,
                 mode: effMode
             )
@@ -725,10 +770,24 @@ public struct SettingsSheet: View {
 
     // MARK: - Voice Relay Actions
 
+    private func selectOfflineVoiceAction() {
+        let portNum = Int(voicePortDraft) ?? 18630
+        if let saved = try? viewModel.vault.saveVoiceConfig(
+            host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: portNum,
+            mode: RelayGate.modeOffline
+        ) {
+            viewModel.config.voice = saved
+            voiceChoice = RelayGate.modeOffline
+            voicePingOk = true
+            voiceStatusLabel = RelayGate.statusLabel(mode: RelayGate.modeOffline)
+        }
+    }
+
     private func selectBuiltinVoiceAction() {
         voicePingOk = nil
         let savedMode = RelayGate.normalizeMode(viewModel.config.voice.mode)
-        if savedMode == RelayGate.modeCustom {
+        if savedMode == RelayGate.modeCustom || savedMode == RelayGate.modeOffline {
             restoreDefaultVoiceAction()
         } else {
             voiceStatusLabel = RelayGate.statusLabel(mode: savedMode)
@@ -775,7 +834,9 @@ public struct SettingsSheet: View {
             return
         }
         let effMode: String
-        if choice == RelayGate.modeBuiltin {
+        if choice == RelayGate.modeOffline {
+            effMode = RelayGate.modeOffline
+        } else if choice == RelayGate.modeBuiltin {
             effMode = RelayGate.normalizeMode(viewModel.config.voice.mode) == RelayGate.modeBuiltinCn
                 ? RelayGate.modeBuiltinCn
                 : RelayGate.modeBuiltin
@@ -784,7 +845,7 @@ public struct SettingsSheet: View {
         }
         let cfg = VoiceConfig(
             mode: effMode,
-            host: choice == RelayGate.modeBuiltin ? "" : host,
+            host: (choice == RelayGate.modeBuiltin || choice == RelayGate.modeOffline) ? "" : host,
             port: port
         )
         voiceStatusLabel = "测试中…"
