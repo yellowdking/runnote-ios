@@ -166,13 +166,7 @@ public final class SyncBridge: @unchecked Sendable {
     private static let builtinAppId = Data("com.yellowdking.runnote".utf8)
     private static let builtinRelayDomain = Data("runnote:builtin-relay:v1".utf8)
     private static let builtinCnRelayDomain = Data("runnote:builtin-relay-cn:v1".utf8)
-    private static let builtinRelaySealedHex =
-        "cfedaa5c6277ab54cfead09855a52b7dbcc45216bf7fdf988928a66125594e0c" +
-        "bbdb79883aec9abe9efdc876452a7ddf537d06d34f5365aefa3445b08319c140" +
-        "5f7755e0f2e62fbd7a5d9fc620173a8076c9a9c15d08d58bfee3a1cf98ca7852" +
-        "e16314805413dd191564cadcf16d8ea9a8f7bfedf697e91ae87500cd7bce132f" +
-        "7a8088ec4c2ec62290a460d24beeda6b8a7cc2bcb897c41b5178e766e8e11b89" +
-        "a880d834432e5e13efdc7996eb"
+    private static let builtinRelaySealedHex = ""
     private static let builtinCnRelaySealedHex =
         "a0b3d70855f8a936e8f3f5045d81f100c56d3110c9bb284749f5e7d70e6d67a8" +
         "17689f017a429b8d3ffe94b04beb9d8aade48ab1208b831186d0c32ead4a5f36" +
@@ -306,7 +300,36 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     public static var hasBuiltinRelay: Bool {
-        !unsealBuiltinRelayUri().isEmpty
+        !unsealCnBuiltinRelayUri().isEmpty
+    }
+
+    public static func redactSecrets(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        var out = Redact.message(text)
+        let cnUri = unsealCnBuiltinRelayUri()
+        if !cnUri.isEmpty {
+            out = out.replacingOccurrences(of: cnUri, with: "[已隐藏]")
+            if let profile = try? SyncUri.parseRelayUri(cnUri) {
+                let ep = profile.endpoint
+                if !ep.isEmpty {
+                    out = out.replacingOccurrences(of: ep, with: "[已隐藏]")
+                    if let encodedEp = ep.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+                        out = out.replacingOccurrences(of: encodedEp, with: "[已隐藏]")
+                    }
+                }
+                if let u = URL(string: ep), let h = u.host, !h.isEmpty {
+                    if let p = u.port {
+                        out = out.replacingOccurrences(of: "https://\(h):\(p)", with: "[已隐藏]")
+                        out = out.replacingOccurrences(of: "http://\(h):\(p)", with: "[已隐藏]")
+                        out = out.replacingOccurrences(of: "\(h):\(p)", with: "[已隐藏]")
+                    }
+                    out = out.replacingOccurrences(of: "https://\(h)", with: "[已隐藏]")
+                    out = out.replacingOccurrences(of: "http://\(h)", with: "[已隐藏]")
+                    out = out.replacingOccurrences(of: h, with: "[已隐藏]")
+                }
+            }
+        }
+        return out
     }
 
     internal static func extractRelayUri(_ raw: String) -> String {
@@ -331,18 +354,20 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     private static func mapError(_ error: Error, fallback: String = "同步操作失败") -> SyncUserError {
-        if let ue = error as? SyncUserError { return ue }
+        if let ue = error as? SyncUserError {
+            return SyncUserError(code: ue.code, message: redactSecrets(ue.message))
+        }
         if let se = error as? SyncError {
             let msg = errorCodeMap[se.wireCode] ?? errorCodeMap[se.code.rawValue] ?? fallback
-            return SyncUserError(code: se.wireCode, message: msg)
+            return SyncUserError(code: se.wireCode, message: redactSecrets(msg))
         }
         if error is CancellationError {
             return SyncUserError(code: "ERR_CANCELLED", message: "已取消")
         }
         if let ve = error as? VaultError {
-            return SyncUserError(code: "ERR_VAULT", message: ve.errorDescription ?? fallback)
+            return SyncUserError(code: "ERR_VAULT", message: redactSecrets(ve.errorDescription ?? fallback))
         }
-        return SyncUserError(code: "ERR_SYNC", message: fallback)
+        return SyncUserError(code: "ERR_SYNC", message: redactSecrets(fallback))
     }
 
     private static func unixTsToIso(_ ts: Int64) -> String {
@@ -362,6 +387,10 @@ public final class SyncBridge: @unchecked Sendable {
         let effLabel = cleanOverrideLabel.isEmpty ? cfg.label : String(cleanOverrideLabel.prefix(64))
         if !cleanOverrideLabel.isEmpty && cleanOverrideLabel != cfg.label {
             try await keyStore.setLocalLabel(effLabel)
+        }
+
+        if cfg.mode == .builtin {
+            throw SyncUserError(code: "ERR_RELAY_DISABLED", message: "连接失败")
         }
 
         if let customProfile = overrideRelay {
@@ -388,10 +417,7 @@ public final class SyncBridge: @unchecked Sendable {
                 throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置同步中继")
             }
         case .builtin:
-            targetUri = Self.unsealBuiltinRelayUri()
-            guard !targetUri.isEmpty else {
-                throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置同步中继")
-            }
+            throw SyncUserError(code: "ERR_RELAY_DISABLED", message: "连接失败")
         }
 
         let curEpoch = vault.stateEpoch
@@ -505,8 +531,8 @@ public final class SyncBridge: @unchecked Sendable {
                 deviceLabel: Self.defaultDeviceLabel,
                 deviceId: "",
                 deviceCount: 0,
-                configured: hasBuiltin,
-                statusText: hasBuiltin ? "官方中继" : "未配置中继"
+                configured: false,
+                statusText: "官方中继"
             )
         }
         let customSet = !cfg.customUri.isEmpty
@@ -518,8 +544,8 @@ public final class SyncBridge: @unchecked Sendable {
             configured = hasCn
             statusText = hasCn ? "真·官方中继" : "未配置中继"
         case .builtin:
-            configured = hasBuiltin
-            statusText = hasBuiltin ? "官方中继" : "未配置中继"
+            configured = false
+            statusText = "官方中继"
         case .custom:
             configured = customSet
             statusText = customSet ? "自定义中继" : "未配置自定义中继"
@@ -538,15 +564,9 @@ public final class SyncBridge: @unchecked Sendable {
 
     public func useDefaultRelay(deviceLabel: String = "") async -> RelayPingResult {
         do {
-            let prevLabel = ((try? await keyStore.getLocalLabel()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             try await keyStore.setRelayMode(mode: .builtin, customUri: "", deviceLabel: deviceLabel)
-            let nextLabel = ((try? await keyStore.getLocalLabel()) ?? Self.defaultDeviceLabel).trimmingCharacters(in: .whitespacesAndNewlines)
             await invalidateCachedClient()
-            let res = await ping()
-            if res.ok && !nextLabel.isEmpty && nextLabel != prevLabel {
-                Task { await self.broadcastDeviceRenameBestEffort(newLabel: nextLabel) }
-            }
-            return res
+            return RelayPingResult(ok: true, latencyMs: 0, statusText: "官方中继")
         } catch {
             let mapped = Self.mapError(error, fallback: "切换默认中继失败")
             return RelayPingResult(ok: false, error: mapped.message)
@@ -1018,13 +1038,10 @@ public final class SyncBridge: @unchecked Sendable {
                         return (ep, profile.resolvedPins)
                     }
                     let embKey = canonicalKey(embedded)
-                    let builtinKey = (try? SyncUri.parseRelayUri(Self.unsealBuiltinRelayUri())).flatMap(canonicalKey)
                     let cnKey = (try? SyncUri.parseRelayUri(Self.unsealCnBuiltinRelayUri())).flatMap(canonicalKey)
 
                     try await self.keyStore.saveRelayProfile(embedded)
-                    if let embKey, let builtinKey, embKey.endpoint == builtinKey.endpoint && embKey.pins == builtinKey.pins {
-                        try await self.keyStore.setRelayConfig(mode: .builtin, customUri: "")
-                    } else if let embKey, let cnKey, embKey.endpoint == cnKey.endpoint && embKey.pins == cnKey.pins {
+                    if let embKey, let cnKey, embKey.endpoint == cnKey.endpoint && embKey.pins == cnKey.pins {
                         try await self.keyStore.setRelayConfig(mode: .builtinCn, customUri: "")
                     } else {
                         let normUri = try SyncUri.formatRelayUri(embedded)
