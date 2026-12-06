@@ -365,7 +365,6 @@ public final class SyncBridge: @unchecked Sendable {
         }
 
         if let customProfile = overrideRelay {
-            try await keyStore.saveRelayProfile(customProfile)
             return try SyncClient(
                 relay: customProfile,
                 keyStore: keyStore,
@@ -1011,6 +1010,28 @@ public final class SyncBridge: @unchecked Sendable {
 
             switch outcome {
             case .paired(let card):
+                if let embedded = embeddedRelay {
+                    func canonicalKey(_ profile: RelayProfile) -> (endpoint: String, pins: [String])? {
+                        guard let ep = try? SyncCrypto.canonicalRelayOrigin(profile.endpoint), !ep.isEmpty else {
+                            return nil
+                        }
+                        return (ep, profile.resolvedPins)
+                    }
+                    let embKey = canonicalKey(embedded)
+                    let builtinKey = (try? SyncUri.parseRelayUri(Self.unsealBuiltinRelayUri())).flatMap(canonicalKey)
+                    let cnKey = (try? SyncUri.parseRelayUri(Self.unsealCnBuiltinRelayUri())).flatMap(canonicalKey)
+
+                    try await self.keyStore.saveRelayProfile(embedded)
+                    if let embKey, let builtinKey, embKey.endpoint == builtinKey.endpoint && embKey.pins == builtinKey.pins {
+                        try await self.keyStore.setRelayConfig(mode: .builtin, customUri: "")
+                    } else if let embKey, let cnKey, embKey.endpoint == cnKey.endpoint && embKey.pins == cnKey.pins {
+                        try await self.keyStore.setRelayConfig(mode: .builtinCn, customUri: "")
+                    } else {
+                        let normUri = try SyncUri.formatRelayUri(embedded)
+                        try await self.keyStore.setRelayConfig(mode: .custom, customUri: normUri)
+                    }
+                    await self.invalidateCachedClient()
+                }
                 try? await self.keyStore.recordDeviceTransfer(deviceId: card.deviceId, at: max(card.pairedAt, Int64(Date().timeIntervalSince1970)))
                 _ = try? await tempClient.registerMailbox()
                 let pairedDevice = PairedDevice(

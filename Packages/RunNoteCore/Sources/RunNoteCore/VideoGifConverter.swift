@@ -113,6 +113,7 @@ public enum VideoGifConverter {
         generator.requestedTimeToleranceBefore = tol
         generator.requestedTimeToleranceAfter = tol
 
+        try Task.checkCancellation()
         guard let firstCG = try? await generator.image(at: .zero).image else {
             throw VaultError.invalidArgument("视频解码失败")
         }
@@ -145,11 +146,13 @@ public enum VideoGifConverter {
         CGImageDestinationAddImage(dest, firstCG, frameProps as CFDictionary)
 
         for i in 1..<plan.frameCount {
+            try Task.checkCancellation()
             let tSec = min(max(0.0, durSec - 0.02), Double(i) * plan.stepSec)
             let cmTime = CMTime(seconds: tSec, preferredTimescale: 600)
             if let nextCG = try? await generator.image(at: cmTime).image {
                 lastValidCG = nextCG
             }
+            try Task.checkCancellation()
             CGImageDestinationAddImage(dest, lastValidCG, frameProps as CFDictionary)
         }
 

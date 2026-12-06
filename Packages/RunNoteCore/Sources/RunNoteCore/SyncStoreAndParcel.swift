@@ -174,6 +174,10 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
         try persist()
     }
 
+    func setRelayConfig(mode: SyncBridge.RelayMode, customUri: String = "") throws {
+        try setRelayMode(mode: mode, customUri: customUri, deviceLabel: nil)
+    }
+
     func loadOrCreateMasterSeed() async throws -> Data { try ensureSeed() }
     func getLocalLabel() async throws -> String? { try ensureLoaded(); return state.localLabel ?? SyncBridge.defaultDeviceLabel }
 
