@@ -52,6 +52,10 @@ public struct SettingsSheet: View {
     @State private var voicePortDraft: String = "18630"
     @State private var voiceStatusLabel: String = "官方中继"
     @State private var voicePingOk: Bool?
+    @State private var voiceBuiltinTapCount: Int = 0
+    @State private var voiceBuiltinLastTapAt: Date = .distantPast
+    @State private var showVoiceCnPrompt: Bool = false
+    @State private var voiceCnPassDraft: String = ""
 
     // Sync Relay state
     @State private var relayStatus: SyncBridge.RelayStatus?
@@ -368,23 +372,13 @@ public struct SettingsSheet: View {
                 options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: voiceChoice
             ) { next in
-                voiceChoice = next
-                voicePingOk = nil
-                if next == "builtin" {
-                    voiceStatusLabel = "官方默认"
-                    if isCustomSaved {
-                        let portNum = Int(voicePortDraft) ?? 18630
-                        if let saved = try? viewModel.vault.saveVoiceConfig(
-                            host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                            port: portNum,
-                            mode: "builtin"
-                        ) {
-                            viewModel.config.voice = saved
-                            viewModel.showToast("已切换为官方默认")
-                        }
-                    }
-                } else {
-                    voiceStatusLabel = (isCustomSaved && !viewModel.config.voice.host.isEmpty) ? "自定义中继" : "未配置"
+                handleVoiceModeSelection(next)
+            }
+            .alert("口令验证", isPresented: $showVoiceCnPrompt) {
+                SecureField("输入验证口令", text: $voiceCnPassDraft)
+                Button("取消", role: .cancel) {}
+                Button("确认") {
+                    confirmVoiceCnPasscodeAction()
                 }
             }
 
@@ -420,15 +414,30 @@ public struct SettingsSheet: View {
                         .modifier(RunInputBoxModifier())
                 }
 
-                Button {
-                    saveCustomVoiceAction()
-                } label: {
-                    Text("保存")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(palette.accent, in: Capsule())
+                HStack(spacing: 8) {
+                    if isCustomSaved {
+                        Button {
+                            restoreDefaultVoiceAction()
+                        } label: {
+                            Text("恢复默认")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(palette.bgInset, in: Capsule())
+                        }
+                    }
+
+                    Button {
+                        saveCustomVoiceAction()
+                    } label: {
+                        Text("保存")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(palette.accent, in: Capsule())
+                    }
                 }
 
                 DeployCommandGuideBox(
@@ -681,7 +690,13 @@ public struct SettingsSheet: View {
         voiceChoice = voice.mode == "custom" ? "custom" : "builtin"
         voiceHostDraft = voice.host
         voicePortDraft = "\(voice.port)"
-        voiceStatusLabel = voiceChoice == "builtin" ? "官方默认" : (voice.host.isEmpty ? "未配置" : "自定义中继")
+        if voice.mode == "builtin_cn" {
+            voiceStatusLabel = "真·官方中继"
+        } else if voice.mode == "custom" {
+            voiceStatusLabel = voice.host.isEmpty ? "未配置" : "自定义中继"
+        } else {
+            voiceStatusLabel = "官方中继"
+        }
 
         Task {
             let st = await viewModel.syncBridge.getRelayStatus()
@@ -985,27 +1000,128 @@ public struct SettingsSheet: View {
         }
     }
 
+    private func handleVoiceModeSelection(_ next: String) {
+        let isCustomSaved = viewModel.config.voice.mode == "custom"
+        let isCnSaved = viewModel.config.voice.mode == "builtin_cn"
+        if next == "builtin" {
+            let now = Date()
+            if now.timeIntervalSince(voiceBuiltinLastTapAt) <= 2.5 {
+                voiceBuiltinTapCount += 1
+            } else {
+                voiceBuiltinTapCount = 1
+            }
+            voiceBuiltinLastTapAt = now
+            voiceChoice = "builtin"
+            if voiceBuiltinTapCount >= 7 {
+                voiceBuiltinTapCount = 0
+                if isCnSaved {
+                    let portNum = Int(voicePortDraft) ?? 18630
+                    if let saved = try? viewModel.vault.saveVoiceConfig(
+                        host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                        port: portNum,
+                        mode: "builtin"
+                    ) {
+                        viewModel.config.voice = saved
+                    }
+                    voicePingOk = nil
+                    voiceStatusLabel = "官方中继"
+                    viewModel.showToast("已切换为官方中继")
+                } else {
+                    voiceCnPassDraft = ""
+                    showVoiceCnPrompt = true
+                }
+                return
+            }
+            voicePingOk = nil
+            if isCustomSaved {
+                let portNum = Int(voicePortDraft) ?? 18630
+                if let saved = try? viewModel.vault.saveVoiceConfig(
+                    host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                    port: portNum,
+                    mode: "builtin"
+                ) {
+                    viewModel.config.voice = saved
+                    voiceStatusLabel = "官方中继"
+                    viewModel.showToast("已切换为官方中继")
+                } else {
+                    voiceStatusLabel = "官方中继"
+                }
+            } else {
+                voiceStatusLabel = isCnSaved ? "真·官方中继" : "官方中继"
+            }
+        } else {
+            voiceChoice = next
+            voicePingOk = nil
+            voiceStatusLabel = (isCustomSaved && !viewModel.config.voice.host.isEmpty) ? "自定义中继" : "未配置"
+        }
+    }
+
+    private func confirmVoiceCnPasscodeAction() {
+        let pass = voiceCnPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SyncBridge.verifyCnRelayPasscode(pass) else {
+            viewModel.showToast("口令错误")
+            return
+        }
+        let portNum = Int(voicePortDraft) ?? 18630
+        if let saved = try? viewModel.vault.saveVoiceConfig(
+            host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: portNum,
+            mode: "builtin_cn"
+        ) {
+            viewModel.config.voice = saved
+            voiceChoice = "builtin"
+            voicePingOk = nil
+            voiceStatusLabel = "真·官方中继"
+            viewModel.showToast("已切换为真·官方中继")
+        }
+    }
+
+    private func restoreDefaultVoiceAction() {
+        let portNum = Int(voicePortDraft) ?? 18630
+        if let saved = try? viewModel.vault.saveVoiceConfig(
+            host: voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: portNum,
+            mode: "builtin"
+        ) {
+            viewModel.config.voice = saved
+            voiceChoice = "builtin"
+            voicePingOk = nil
+            voiceStatusLabel = "官方中继"
+            viewModel.showToast("已切换为官方中继")
+        }
+    }
+
     private func pingVoiceAction() {
-        let mode = voiceChoice
+        let choice = voiceChoice
         let host = voiceHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int(voicePortDraft) ?? 18630
-        if mode == "custom" && host.isEmpty {
+        if choice == "custom" && host.isEmpty {
             voicePingOk = false
             voiceStatusLabel = "请输入服务地址"
             return
         }
+        let effMode: String
+        if choice == "builtin" {
+            effMode = viewModel.config.voice.mode == "builtin_cn" ? "builtin_cn" : "builtin"
+        } else {
+            effMode = "custom"
+        }
+        let cfg = VoiceConfig(
+            mode: effMode,
+            host: choice == "builtin" ? "" : host,
+            port: port
+        )
         voiceStatusLabel = "测试中…"
         voicePingOk = nil
         Task {
-            let res = await VoiceClient.ping(
-                host: mode == "builtin" ? "" : host,
-                port: port,
-                mode: mode
-            )
+            let res = await VoiceClient.ping(config: cfg)
             voicePingOk = res.ok
-            voiceStatusLabel = res.ok
-                ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
-                : (res.error.isEmpty ? "连接失败" : res.error)
+            if res.ok {
+                let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
+                voiceStatusLabel = effMode == "builtin_cn" ? "真·官方中继 · \(base)" : base
+            } else {
+                voiceStatusLabel = res.error.isEmpty ? "连接失败" : res.error
+            }
         }
     }
 
@@ -1023,7 +1139,8 @@ public struct SettingsSheet: View {
                 mode: "custom"
             )
             viewModel.config.voice = saved
-            voiceStatusLabel = "自定义中继"
+            voiceChoice = saved.mode == "custom" ? "custom" : "builtin"
+            voiceStatusLabel = saved.mode == "custom" ? "自定义中继" : "官方中继"
             voicePingOk = nil
             viewModel.showToast("已保存")
         } catch {
