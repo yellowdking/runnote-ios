@@ -871,7 +871,7 @@ public final class VaultManager: @unchecked Sendable {
                 lastSnapshotMeta.removeValue(forKey: noteId)
                 index.removeValue(forKey: noteId)
                 try persistIndex()
-                _ = try? pruneOrphanAssets()
+                _ = try? pruneOrphanAssets(minAgeSec: 300)
             } else {
                 var cur = try getNote(noteId: noteId)
                 let wasTrashed = cur.trashed
@@ -960,7 +960,7 @@ public final class VaultManager: @unchecked Sendable {
             try persistIndex()
         }
         if purgedCount > 0 {
-            _ = try? pruneOrphanAssets()
+            _ = try? pruneOrphanAssets(minAgeSec: 300, now: now)
         }
         return purgedCount
     }
@@ -978,7 +978,7 @@ public final class VaultManager: @unchecked Sendable {
                 index.removeValue(forKey: nid)
             }
             try persistIndex()
-            _ = try? pruneOrphanAssets()
+            _ = try? pruneOrphanAssets(minAgeSec: 300)
             return trashedIds.count
         }
     }

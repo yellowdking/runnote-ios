@@ -1,5 +1,6 @@
 import CArgon2
 import CommonCrypto
+import CoreFoundation
 import CryptoKit
 import Foundation
 import zlib
@@ -385,18 +386,69 @@ public enum VaultCrypto {
         return Data(out.prefix(Int(destLen)))
     }
 
+    internal static func rawDeflateCompress(_ input: Data, level: Int32 = Z_DEFAULT_COMPRESSION) throws -> Data {
+        if input.isEmpty { return Data() }
+        let src = [UInt8](input)
+        return try src.withUnsafeBufferPointer { srcBuf -> Data in
+            var stream = z_stream()
+            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: srcBuf.baseAddress)
+            stream.avail_in = uInt(srcBuf.count)
+            let initRc = deflateInit2_(
+                &stream,
+                level,
+                Z_DEFLATED,
+                -MAX_WBITS,
+                8,
+                Z_DEFAULT_STRATEGY,
+                ZLIB_VERSION,
+                Int32(MemoryLayout<z_stream>.size)
+            )
+            guard initRc == Z_OK else {
+                throw VaultError.ioError("压缩初始化失败")
+            }
+            defer { _ = deflateEnd(&stream) }
+
+            var output = Data()
+            output.reserveCapacity(min(srcBuf.count, max(256, srcBuf.count / 2)))
+            var chunk = [UInt8](repeating: 0, count: 16_384)
+
+            while true {
+                let stepRc: Int32 = chunk.withUnsafeMutableBufferPointer { outBuf in
+                    stream.next_out = outBuf.baseAddress
+                    stream.avail_out = uInt(outBuf.count)
+                    return deflate(&stream, Z_FINISH)
+                }
+                let produced = chunk.count - Int(stream.avail_out)
+                if produced > 0 {
+                    output.append(chunk, count: produced)
+                }
+                if stepRc == Z_STREAM_END {
+                    break
+                }
+                if stepRc != Z_OK && stepRc != Z_BUF_ERROR {
+                    throw VaultError.ioError("压缩失败")
+                }
+                if stepRc == Z_BUF_ERROR && produced == 0 {
+                    throw VaultError.ioError("压缩流异常")
+                }
+            }
+            return output
+        }
+    }
+
     public static func zlibDecompress(_ input: Data) throws -> Data {
-        return try inflateBuffer(input, windowBits: MAX_WBITS)
+        return try inflateBuffer(input, windowBits: MAX_WBITS, maxOutputBytes: maxDecompressedBytes)
     }
 
-    internal static func rawDeflateDecompress(_ input: Data) throws -> Data {
-        return try inflateBuffer(input, windowBits: -MAX_WBITS)
+    internal static func rawDeflateDecompress(_ input: Data, maxOutputBytes: Int = maxDecompressedBytes) throws -> Data {
+        return try inflateBuffer(input, windowBits: -MAX_WBITS, maxOutputBytes: maxOutputBytes)
     }
 
-    private static func inflateBuffer(_ input: Data, windowBits: Int32) throws -> Data {
+    private static func inflateBuffer(_ input: Data, windowBits: Int32, maxOutputBytes: Int = maxDecompressedBytes) throws -> Data {
         guard !input.isEmpty else {
             throw VaultError.corrupt("解压数据为空")
         }
+        let effMaxOut = max(0, maxOutputBytes)
         let src = [UInt8](input)
         return try src.withUnsafeBufferPointer { srcBuf -> Data in
             var stream = z_stream()
@@ -409,7 +461,7 @@ public enum VaultCrypto {
             defer { _ = inflateEnd(&stream) }
 
             var output = Data()
-            output.reserveCapacity(max(srcBuf.count * 2, 256))
+            output.reserveCapacity(min(effMaxOut, max(srcBuf.count * 2, 256)))
             var chunk = [UInt8](repeating: 0, count: 16_384)
 
             while true {
@@ -420,7 +472,7 @@ public enum VaultCrypto {
                 }
                 let produced = chunk.count - Int(stream.avail_out)
                 if produced > 0 {
-                    if output.count + produced > maxDecompressedBytes {
+                    if output.count + produced > effMaxOut {
                         throw VaultError.corrupt("解压数据超过上限")
                     }
                     output.append(chunk, count: produced)
@@ -519,13 +571,22 @@ internal enum MinimalZipArchive {
     internal static let defaultMaxSingleEntryBytes: Int = 256 * 1024 * 1024
     internal static let maxStandardZipEntries: Int = Int(UInt16.max)
 
+    private struct ZipCentralRecord {
+        let nameBytes: [UInt8]
+        let method: UInt16
+        let crc: UInt32
+        let compSize: UInt32
+        let uncompSize: UInt32
+        let offset: UInt32
+    }
+
     static func createStoredZip(entries: [(name: String, data: Data)]) throws -> Data {
         guard entries.count <= maxStandardZipEntries else {
             throw VaultError.ioError("备份文件数量超出上限")
         }
         var out = Data()
         var centralDir = Data()
-        var records: [(nameBytes: [UInt8], crc: UInt32, size: UInt32, offset: UInt32)] = []
+        var records: [ZipCentralRecord] = []
         records.reserveCapacity(entries.count)
 
         for entry in entries {
@@ -542,18 +603,89 @@ internal enum MinimalZipArchive {
             let size = UInt32(entry.data.count)
             let offset = UInt32(out.count)
 
-            let lfh = buildLocalFileHeader(nameBytes: nameBytes, crc: crcVal, size: size)
+            let lfh = buildLocalFileHeader(nameBytes: nameBytes, method: 0, crc: crcVal, compSize: size, uncompSize: size)
             guard Int64(out.count) + Int64(lfh.count) + Int64(entry.data.count) <= Int64(UInt32.max) else {
                 throw VaultError.ioError("备份包体积超出上限")
             }
             out.append(lfh)
             out.append(entry.data)
 
-            records.append((nameBytes, crcVal, size, offset))
+            records.append(ZipCentralRecord(nameBytes: nameBytes, method: 0, crc: crcVal, compSize: size, uncompSize: size, offset: offset))
         }
 
         guard out.count <= Int(UInt32.max) else {
             throw VaultError.ioError("备份包体积超出上限")
+        }
+        let cdOffset = UInt32(out.count)
+        appendCentralDirectoryAndEocd(records: records, cdOffset: cdOffset, into: &centralDir)
+        out.append(centralDir)
+        return out
+    }
+
+    static func createDeflatedZip(entries: [(name: String, data: Data)]) throws -> Data {
+        guard entries.count <= maxStandardZipEntries else {
+            throw VaultError.ioError("文档条目数量超出上限")
+        }
+        var out = Data()
+        var centralDir = Data()
+        var records: [ZipCentralRecord] = []
+        records.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let nameBytes = [UInt8](entry.name.utf8)
+            guard nameBytes.count <= Int(UInt16.max),
+                  entry.data.count <= Int(UInt32.max),
+                  out.count <= Int(UInt32.max) else {
+                throw VaultError.ioError("文档包体积超出上限")
+            }
+            let crcVal: UInt32 = entry.data.withUnsafeBytes { rawBuf in
+                let ptr = rawBuf.bindMemory(to: Bytef.self).baseAddress
+                return UInt32(zlib.crc32(0, ptr, uInt(entry.data.count)) & 0xFFFF_FFFF)
+            }
+            let method: UInt16
+            let payload: Data
+            if entry.data.isEmpty {
+                method = 0
+                payload = Data()
+            } else {
+                let deflated = try VaultCrypto.rawDeflateCompress(entry.data)
+                if deflated.count < entry.data.count {
+                    method = 8
+                    payload = deflated
+                } else {
+                    method = 0
+                    payload = entry.data
+                }
+            }
+            let compSize = UInt32(payload.count)
+            let uncompSize = UInt32(entry.data.count)
+            let offset = UInt32(out.count)
+
+            let lfh = buildLocalFileHeader(
+                nameBytes: nameBytes,
+                method: method,
+                crc: crcVal,
+                compSize: compSize,
+                uncompSize: uncompSize
+            )
+            guard Int64(out.count) + Int64(lfh.count) + Int64(payload.count) <= Int64(UInt32.max) else {
+                throw VaultError.ioError("文档包体积超出上限")
+            }
+            out.append(lfh)
+            out.append(payload)
+
+            records.append(ZipCentralRecord(
+                nameBytes: nameBytes,
+                method: method,
+                crc: crcVal,
+                compSize: compSize,
+                uncompSize: uncompSize,
+                offset: offset
+            ))
+        }
+
+        guard out.count <= Int(UInt32.max) else {
+            throw VaultError.ioError("文档包体积超出上限")
         }
         let cdOffset = UInt32(out.count)
         appendCentralDirectoryAndEocd(records: records, cdOffset: cdOffset, into: &centralDir)
@@ -597,7 +729,7 @@ internal enum MinimalZipArchive {
                 }
             }
 
-            var records: [(nameBytes: [UInt8], crc: UInt32, size: UInt32, offset: UInt32)] = []
+            var records: [ZipCentralRecord] = []
             records.reserveCapacity(fileEntries.count)
             var currentOffset: Int64 = 0
 
@@ -627,7 +759,7 @@ internal enum MinimalZipArchive {
                 let crcVal = UInt32(crcAcc & 0xFFFF_FFFF)
                 let size32 = UInt32(byteLen)
                 let offset32 = UInt32(currentOffset)
-                let lfh = buildLocalFileHeader(nameBytes: nameBytes, crc: crcVal, size: size32)
+                let lfh = buildLocalFileHeader(nameBytes: nameBytes, method: 0, crc: crcVal, compSize: size32, uncompSize: size32)
                 guard currentOffset + Int64(lfh.count) + byteLen <= Int64(UInt32.max) else {
                     throw VaultError.ioError("备份包体积超出上限")
                 }
@@ -648,7 +780,7 @@ internal enum MinimalZipArchive {
                     throw VaultError.ioError("备份源文件读取不完整")
                 }
                 currentOffset += copied
-                records.append((nameBytes, crcVal, size32, offset32))
+                records.append(ZipCentralRecord(nameBytes: nameBytes, method: 0, crc: crcVal, compSize: size32, uncompSize: size32, offset: offset32))
             }
 
             guard currentOffset <= Int64(UInt32.max) else {
@@ -679,17 +811,23 @@ internal enum MinimalZipArchive {
         }
     }
 
-    private static func buildLocalFileHeader(nameBytes: [UInt8], crc: UInt32, size: UInt32) -> Data {
+    private static func buildLocalFileHeader(
+        nameBytes: [UInt8],
+        method: UInt16,
+        crc: UInt32,
+        compSize: UInt32,
+        uncompSize: UInt32
+    ) -> Data {
         var hdr = Data(capacity: 30 + nameBytes.count)
         hdr.appendLE32(sigLFH)
         hdr.appendLE16(20)     // version needed: 2.0
         hdr.appendLE16(0x0800) // UTF-8 filename flag
-        hdr.appendLE16(0)      // compression: 0 (ZIP_STORED)
+        hdr.appendLE16(method)
         hdr.appendLE16(0)      // mod time
         hdr.appendLE16(0x0021) // mod date (1980-01-01)
         hdr.appendLE32(crc)
-        hdr.appendLE32(size)
-        hdr.appendLE32(size)
+        hdr.appendLE32(compSize)
+        hdr.appendLE32(uncompSize)
         hdr.appendLE16(UInt16(nameBytes.count))
         hdr.appendLE16(0)      // extra len
         hdr.append(contentsOf: nameBytes)
@@ -697,7 +835,7 @@ internal enum MinimalZipArchive {
     }
 
     private static func appendCentralDirectoryAndEocd(
-        records: [(nameBytes: [UInt8], crc: UInt32, size: UInt32, offset: UInt32)],
+        records: [ZipCentralRecord],
         cdOffset: UInt32,
         into out: inout Data
     ) {
@@ -707,12 +845,12 @@ internal enum MinimalZipArchive {
             out.appendLE16(20)     // version made by
             out.appendLE16(20)     // version needed
             out.appendLE16(0x0800) // UTF-8 flag
-            out.appendLE16(0)      // method: STORED
+            out.appendLE16(rec.method)
             out.appendLE16(0)
             out.appendLE16(0x0021)
             out.appendLE32(rec.crc)
-            out.appendLE32(rec.size)
-            out.appendLE32(rec.size)
+            out.appendLE32(rec.compSize)
+            out.appendLE32(rec.uncompSize)
             out.appendLE16(UInt16(rec.nameBytes.count))
             out.appendLE16(0) // extra
             out.appendLE16(0) // comment
@@ -738,14 +876,16 @@ internal enum MinimalZipArchive {
         from archive: Data,
         maxTotalUncompressedBytes: Int = defaultMaxTotalUncompressedBytes,
         maxSingleEntryBytes: Int = defaultMaxSingleEntryBytes,
-        maxEntries: Int = maxStandardZipEntries
+        maxEntries: Int = maxStandardZipEntries,
+        shouldExtract: ((String) -> Bool)? = nil
     ) throws -> [(name: String, data: Data)] {
         var out: [(name: String, data: Data)] = []
         try extractToHandler(
             from: archive,
             maxTotalUncompressedBytes: maxTotalUncompressedBytes,
             maxSingleEntryBytes: maxSingleEntryBytes,
-            maxEntries: maxEntries
+            maxEntries: maxEntries,
+            shouldExtract: shouldExtract
         ) { name, data in
             out.append((name: name, data: data))
         }
@@ -757,6 +897,7 @@ internal enum MinimalZipArchive {
         maxTotalUncompressedBytes: Int = defaultMaxTotalUncompressedBytes,
         maxSingleEntryBytes: Int = defaultMaxSingleEntryBytes,
         maxEntries: Int = maxStandardZipEntries,
+        shouldExtract: ((String) -> Bool)? = nil,
         onEntry: (String, Data) throws -> Void
     ) throws {
         guard archive.count >= 22 else {
@@ -790,6 +931,12 @@ internal enum MinimalZipArchive {
             throw VaultError.corrupt("备份文件目录结构已损坏")
         }
 
+        let gbEncoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+
         var pos = cdOffset
         let cdEnd = cdOffset + cdSize
         var cumulativeUncompressed: Int64 = 0
@@ -800,51 +947,118 @@ internal enum MinimalZipArchive {
             }
             let method = archive.readLE16(atOffset: pos + 10)
             let expectedCrc = archive.readLE32(atOffset: pos + 16)
-            let compSize = Int(archive.readLE32(atOffset: pos + 20))
-            let uncompSize = Int(archive.readLE32(atOffset: pos + 24))
+            let rawCompSize32 = archive.readLE32(atOffset: pos + 20)
+            let rawUncompSize32 = archive.readLE32(atOffset: pos + 24)
             let nameLen = Int(archive.readLE16(atOffset: pos + 28))
             let extraLen = Int(archive.readLE16(atOffset: pos + 30))
             let commentLen = Int(archive.readLE16(atOffset: pos + 32))
-            let lfhOffset = Int(archive.readLE32(atOffset: pos + 42))
+            let rawLfhOffset32 = archive.readLE32(atOffset: pos + 42)
 
             let nameStart = pos + 46
-            let nextPos = nameStart + nameLen + extraLen + commentLen
+            let extraStart = nameStart + nameLen
+            let extraEnd = extraStart + extraLen
+            let nextPos = extraEnd + commentLen
             guard nextPos <= cdEnd else {
                 throw VaultError.corrupt("备份文件名越界")
             }
             let nameBase = archive.startIndex + nameStart
-            guard let name = String(data: archive[nameBase..<(nameBase + nameLen)], encoding: .utf8) else {
+            let nameSlice = archive[nameBase..<(nameBase + nameLen)]
+            let name: String
+            if let u8 = String(data: nameSlice, encoding: .utf8) {
+                name = u8
+            } else if let gb = String(data: nameSlice, encoding: gbEncoding) {
+                name = gb
+            } else if let latin = String(data: nameSlice, encoding: .isoLatin1) {
+                name = latin
+            } else {
                 throw VaultError.corrupt("备份文件名编码无效")
             }
+
+            var uncompSize64 = UInt64(rawUncompSize32)
+            var compSize64 = UInt64(rawCompSize32)
+            var lfhOffset64 = UInt64(rawLfhOffset32)
+
+            // Conditional PKWARE §4.5.3 ZIP64 `0x0001` extra-field parsing strictly in order:
+            // `uncompSize`, `compSize`, `lfhOffset` ONLY when each 32-bit field == `0xFFFF_FFFF`.
+            if rawUncompSize32 == 0xFFFF_FFFF || rawCompSize32 == 0xFFFF_FFFF || rawLfhOffset32 == 0xFFFF_FFFF {
+                var ePos = extraStart
+                while ePos + 4 <= extraEnd {
+                    let hdrId = archive.readLE16(atOffset: ePos)
+                    let blkSize = Int(archive.readLE16(atOffset: ePos + 2))
+                    let blkStart = ePos + 4
+                    let blkEnd = blkStart + blkSize
+                    guard blkEnd <= extraEnd else { break }
+                    if hdrId == 0x0001 {
+                        var zCursor = blkStart
+                        if rawUncompSize32 == 0xFFFF_FFFF {
+                            guard zCursor + 8 <= blkEnd else {
+                                throw VaultError.corrupt("ZIP64 扩展字段已损坏")
+                            }
+                            uncompSize64 = archive.readLE64(atOffset: zCursor)
+                            zCursor += 8
+                        }
+                        if rawCompSize32 == 0xFFFF_FFFF {
+                            guard zCursor + 8 <= blkEnd else {
+                                throw VaultError.corrupt("ZIP64 扩展字段已损坏")
+                            }
+                            compSize64 = archive.readLE64(atOffset: zCursor)
+                            zCursor += 8
+                        }
+                        if rawLfhOffset32 == 0xFFFF_FFFF {
+                            guard zCursor + 8 <= blkEnd else {
+                                throw VaultError.corrupt("ZIP64 扩展字段已损坏")
+                            }
+                            lfhOffset64 = archive.readLE64(atOffset: zCursor)
+                            zCursor += 8
+                        }
+                        break
+                    }
+                    ePos = blkEnd
+                }
+            }
+
             pos = nextPos
 
             if name.hasSuffix("/") {
                 continue
             }
-            guard uncompSize >= 0,
-                  uncompSize <= maxSingleEntryBytes,
+            if let shouldExtract, !shouldExtract(name) {
+                continue
+            }
+            guard maxSingleEntryBytes >= 0,
+                  maxTotalUncompressedBytes >= 0,
+                  uncompSize64 <= UInt64(maxSingleEntryBytes),
+                  let uncompSize = Int(exactly: uncompSize64),
+                  uncompSize >= 0,
                   cumulativeUncompressed + Int64(uncompSize) <= Int64(maxTotalUncompressedBytes) else {
                 throw VaultError.corrupt("备份文件解压体积超出安全上限")
             }
-            guard lfhOffset >= 0, lfhOffset + 30 <= cdOffset, archive.readLE32(atOffset: lfhOffset) == sigLFH else {
+            guard lfhOffset64 <= UInt64(cdOffset),
+                  let lfhOffset = Int(exactly: lfhOffset64),
+                  lfhOffset >= 0,
+                  lfhOffset + 30 <= cdOffset,
+                  archive.readLE32(atOffset: lfhOffset) == sigLFH else {
                 throw VaultError.corrupt("备份文件数据头无效")
             }
             let lfhNameLen = Int(archive.readLE16(atOffset: lfhOffset + 26))
             let lfhExtraLen = Int(archive.readLE16(atOffset: lfhOffset + 28))
             let dataStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen
-            let dataEnd = dataStart + compSize
-            guard compSize >= 0, dataEnd <= cdOffset else {
+            guard compSize64 <= UInt64(cdOffset),
+                  let compSize = Int(exactly: compSize64),
+                  compSize >= 0,
+                  dataStart <= cdOffset - compSize else {
                 throw VaultError.corrupt("备份文件数据越界")
             }
+            let dataEnd = dataStart + compSize
 
             let sliceStart = archive.startIndex + dataStart
-            let compSlice = Data(archive[sliceStart..<(sliceStart + compSize)])
+            let compSlice = Data(archive[sliceStart..<(archive.startIndex + dataEnd)])
             let fileData: Data
             switch method {
             case 0:
                 fileData = compSlice
             case 8:
-                fileData = compSlice.isEmpty ? Data() : try VaultCrypto.rawDeflateDecompress(compSlice)
+                fileData = compSlice.isEmpty ? Data() : try VaultCrypto.rawDeflateDecompress(compSlice, maxOutputBytes: maxSingleEntryBytes)
             default:
                 throw VaultError.corrupt("不支持的备份压缩算法")
             }
@@ -887,5 +1101,11 @@ private extension Data {
             | (UInt32(self[base + 1]) << 8)
             | (UInt32(self[base + 2]) << 16)
             | (UInt32(self[base + 3]) << 24)
+    }
+
+    func readLE64(atOffset offset: Int) -> UInt64 {
+        let lo = UInt64(readLE32(atOffset: offset))
+        let hi = UInt64(readLE32(atOffset: offset + 4))
+        return lo | (hi << 32)
     }
 }
