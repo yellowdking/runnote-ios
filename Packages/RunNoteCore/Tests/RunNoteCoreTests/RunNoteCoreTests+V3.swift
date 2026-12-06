@@ -20,13 +20,13 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.4.3` / `30403`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.4.4` / `30404`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.4.3")
+        XCTAssertEqual(verStr, "3.4.4")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.4.3""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30403""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.4.4""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30404""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -580,5 +580,45 @@ extension RunNoteCoreTests {
             smartBlockedErr = error.localizedDescription
         }
         XCTAssertEqual(smartBlockedErr, "连接失败")
+
+        // v3.4.4 Default `builtin` Voice & Translation relay disabled (`默认不通，测试也不通`) + `builtin_cn` mode persistence
+        let defaultVoiceCfg = VoiceConfig()
+        XCTAssertEqual(defaultVoiceCfg.mode, "builtin")
+        XCTAssertFalse(defaultVoiceCfg.configured)
+        XCTAssertEqual(defaultVoiceCfg.statusText, "官方中继")
+
+        let cnVoiceCfg = VoiceConfig(mode: "builtin_cn")
+        XCTAssertEqual(cnVoiceCfg.mode, "builtin_cn")
+        XCTAssertEqual(cnVoiceCfg.configured, VoiceClient.hasBuiltinVoice)
+        XCTAssertEqual(cnVoiceCfg.statusText, "真·官方中继")
+
+        let emptyCustomVoiceCfg = VoiceConfig(mode: "custom", host: "")
+        XCTAssertFalse(emptyCustomVoiceCfg.configured)
+        XCTAssertEqual(emptyCustomVoiceCfg.statusText, "未配置自定义中继")
+
+        let validCustomVoiceCfg = VoiceConfig(mode: "custom", host: "127.0.0.1", port: 18630)
+        XCTAssertTrue(validCustomVoiceCfg.configured)
+        XCTAssertEqual(validCustomVoiceCfg.statusText, "自定义中继")
+
+        let savedCnVoice = try restoredVault.saveVoiceConfig(host: "", port: 18630, mode: "builtin_cn")
+        XCTAssertEqual(savedCnVoice.mode, "builtin_cn")
+        XCTAssertTrue(savedCnVoice.configured)
+        XCTAssertEqual(try restoredVault.getConfig().voice.mode, "builtin_cn")
+        let resetDefVoice = try restoredVault.saveVoiceConfig(host: "", port: 18630, mode: "builtin")
+        XCTAssertEqual(resetDefVoice.mode, "builtin")
+        XCTAssertFalse(resetDefVoice.configured)
+
+        let voicePingDefault = await VoiceClient.ping(mode: "builtin")
+        XCTAssertFalse(voicePingDefault.ok)
+        XCTAssertEqual(voicePingDefault.error, "连接失败")
+        let voicePingDefaultCfg = await VoiceClient.ping(config: VoiceConfig(mode: "builtin", host: "127.0.0.1", port: 18630))
+        XCTAssertFalse(voicePingDefaultCfg.ok)
+        XCTAssertEqual(voicePingDefaultCfg.error, "连接失败")
+        let voiceAsrDefault = await VoiceClient.transcribeBytes(audioBytes: Data([0x00, 0x01]), mime: "audio/mp4", config: defaultVoiceCfg)
+        XCTAssertFalse(voiceAsrDefault.ok)
+        XCTAssertEqual(voiceAsrDefault.error, "连接失败")
+        let voiceTransDefault = await VoiceClient.translateText(text: "测试文本", targetLang: "en", config: defaultVoiceCfg)
+        XCTAssertFalse(voiceTransDefault.ok)
+        XCTAssertEqual(voiceTransDefault.error, "连接失败")
     }
 }
