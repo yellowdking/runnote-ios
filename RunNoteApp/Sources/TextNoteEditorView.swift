@@ -108,8 +108,10 @@ public struct TextNoteEditorView: View {
     @State private var showCameraSheet: Bool = false
     @State private var cameraForRectify: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var gifConvertTask: Task<Void, Never>?
     @State private var showOcrPicker: Bool = false
-    @State private var showOcrFileImporter: Bool = false
+    @State private var activeFileImportKind: ActiveFileImportKind?
+    @State private var showUnifiedFileImporter: Bool = false
     @State private var ocrBusy: Bool = false
     @State private var ocrDraft: OcrDraftPayload?
     @State private var activeDraftAssetIds: [String] = []
@@ -119,13 +121,45 @@ public struct TextNoteEditorView: View {
     @State private var previewAssetId: String?
     @State private var showTableSheet: Bool = false
     @State private var showVoicePickerSheet: Bool = false
-    @State private var showInlineAudioImporter: Bool = false
-    @State private var showInlineDocImporter: Bool = false
     @State private var showTranslateSheet: Bool = false
     @State private var autoRecordVoiceId: String?
     @State private var autoOpenDocId: String?
     @State private var showPresenter: Bool = false
     @State private var debounceTask: Task<Void, Never>?
+    @State private var recorderRegistry = VoiceRecorderFlushRegistry()
+    @State private var editorContentWidth: CGFloat = 0
+
+    // Deferred post-dismiss transitions (zero `Task.sleep` modal races)
+    @State private var pendingCropAfterCamera: PerspectiveCropRequest?
+    @State private var pendingDraftAfterPdf: OcrDraftPayload?
+    @State private var pendingDraftAfterCrop: OcrDraftPayload?
+    @State private var pendingRectifyAssetAfterPreview: String?
+    @State private var pendingOcrPickerAction: PendingOcrPickerAction?
+
+    private enum ActiveFileImportKind {
+        case ocrFile
+        case inlineAudio
+        case inlineDoc
+
+        var allowedTypes: [UTType] {
+            switch self {
+            case .ocrFile: return [.pdf, .image]
+            case .inlineAudio: return [.audio]
+            case .inlineDoc: return [.item]
+            }
+        }
+    }
+
+    private enum PendingOcrPickerAction {
+        case cameraRectify
+        case importFile
+        case rectifyAsset(String)
+    }
+
+    private func presentFileImporter(_ kind: ActiveFileImportKind) {
+        activeFileImportKind = kind
+        showUnifiedFileImporter = true
+    }
 
     public init(note: Note, showBackButton: Bool = true, onToggleSidebar: (() -> Void)? = nil) {
         self.showBackButton = showBackButton
@@ -160,6 +194,10 @@ public struct TextNoteEditorView: View {
     }
 
     public var body: some View {
+        applyEditorPresentations(to: applyEditorLifecycle(to: editorMainLayout))
+    }
+
+    private var editorMainLayout: some View {
         VStack(spacing: 0) {
             editorTopBar
             Divider().overlay(palette.borderSubtle)
@@ -177,6 +215,9 @@ public struct TextNoteEditorView: View {
                     selectedKey: editorMode
                 ) { next in
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    if next != "edit" {
+                        flushSaveImmediately()
+                    }
                     editorMode = next
                 }
                 .frame(width: 118)
@@ -187,14 +228,15 @@ public struct TextNoteEditorView: View {
 
             // Main Body Editor (Interleaved Inline Visual Blocks) or Rich Markdown Preview
             if editorMode == "edit" {
-                let hasAnyImage = editSegments.contains {
-                    if case .image = $0 { return true }
-                    return false
+                let hasAnyMedia = editSegments.contains {
+                    if case .text = $0 { return false }
+                    return true
                 }
                 let allTextEmpty = editSegments.allSatisfy { seg in
                     if case .text(_, let t) = seg { return t.isEmpty }
                     return true
                 }
+                let refW: CGFloat? = editorContentWidth > 0 ? editorContentWidth : nil
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -202,9 +244,9 @@ public struct TextNoteEditorView: View {
                             switch row {
                             case .singleText(let segIdx, let segId):
                                 let isLast = (segIdx == editSegments.count - 1)
-                                let minH: CGFloat = !hasAnyImage ? 300 : (isLast ? 180 : 28)
+                                let minH: CGFloat = !hasAnyMedia ? 300 : (isLast ? 180 : 28)
                                 let placeholderText: String = (isLast && allTextEmpty)
-                                    ? (hasAnyImage ? "输入内容…" : "开始记录…")
+                                    ? (hasAnyMedia ? "输入内容…" : "开始记录…")
                                     : ""
                                 InlineSegmentTextView(
                                     text: segmentTextBinding(for: segId),
@@ -232,6 +274,7 @@ public struct TextNoteEditorView: View {
                                     ocrBusy: ocrBusy,
                                     widthPercent: wPct,
                                     wrapMode: wrapMode,
+                                    availableWidth: refW,
                                     canMoveUp: canMoveImage(at: segIdx, direction: -1),
                                     canMoveDown: canMoveImage(at: segIdx, direction: 1),
                                     onTapPreview: { previewAssetId = aid },
@@ -252,6 +295,7 @@ public struct TextNoteEditorView: View {
                                     compact: true,
                                     readOnly: false,
                                     autoStartRecord: autoRecordVoiceId == vid,
+                                    recorderRegistry: recorderRegistry,
                                     onRemoveClip: { removeVoiceSegment(segmentId: segId) },
                                     onUpdateClip: { updatedClip, immediate in
                                         if autoRecordVoiceId == vid { autoRecordVoiceId = nil }
@@ -264,7 +308,7 @@ public struct TextNoteEditorView: View {
                                         }
                                         if immediate {
                                             isDirty = true
-                                            flushSaveImmediately()
+                                            flushSaveImmediately(finalizeRecorders: false)
                                         } else {
                                             scheduleAutoSave()
                                         }
@@ -298,7 +342,7 @@ public struct TextNoteEditorView: View {
                                 }
                             case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
                                 let frac = CGFloat(min(65, max(20, wPct))) / 100.0
-                                let fullW = max(240, UIScreen.main.bounds.width - 36)
+                                let fullW = max(240, refW ?? (UIScreen.main.bounds.width - 36))
                                 HStack(alignment: .top, spacing: 12) {
                                     if wrapMode == "left" {
                                         InlineEditableImageCard(
@@ -308,6 +352,7 @@ public struct TextNoteEditorView: View {
                                             widthPercent: wPct,
                                             wrapMode: wrapMode,
                                             fillContainerWidth: true,
+                                            availableWidth: fullW,
                                             canMoveUp: canMoveImage(at: imgIdx, direction: -1),
                                             canMoveDown: canMoveImage(at: imgIdx, direction: 1),
                                             onTapPreview: { previewAssetId = aid },
@@ -364,6 +409,7 @@ public struct TextNoteEditorView: View {
                                             widthPercent: wPct,
                                             wrapMode: wrapMode,
                                             fillContainerWidth: true,
+                                            availableWidth: fullW,
                                             canMoveUp: canMoveImage(at: imgIdx, direction: -1),
                                             canMoveDown: canMoveImage(at: imgIdx, direction: 1),
                                             onTapPreview: { previewAssetId = aid },
@@ -399,6 +445,7 @@ public struct TextNoteEditorView: View {
                             )
                         }
                     }
+                    .measureContainerWidth(into: $editorContentWidth)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
                 }
@@ -452,217 +499,105 @@ public struct TextNoteEditorView: View {
         }
         .background(palette.bgApp)
         .navigationBarHidden(true)
-        .onAppear {
-            let tok = flushToken
-            viewModel.registerEditorFlushHandler(token: tok) { @MainActor in
-                flushSaveImmediately()
-            }
-        }
-        .onDisappear {
-            debounceTask?.cancel()
-            debounceTask = nil
-            viewModel.unregisterEditorFlushHandler(token: flushToken)
-            if !isDeleted {
-                flushSaveImmediately()
-            }
-        }
-        .onChange(of: viewModel.activeNote) { nextNote in
-            guard let nextNote, nextNote.id == currentNote.id else { return }
-            if nextNote.syncMeta.rev != currentNote.syncMeta.rev ||
-                nextNote.content != currentNote.content ||
-                nextNote.title != currentNote.title {
-                debounceTask?.cancel()
-                debounceTask = nil
-                isDirty = false
-                let mdRaw = nextNote.content["markdown"]?.stringValue
-                let htmlRaw = nextNote.content["html"]?.stringValue ?? ""
-                let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
-                    (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
-                )
-                let nextEmbeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
-                let nextVoice = parseTextVoiceClips(nextNote.content)
-                let nextDocs = parseTextDocAttachments(nextNote.content)
-                let rebuiltSegs = Self.makeEditableSegments(
-                    markdown: resolvedMd,
-                    embeds: nextEmbeds,
-                    voiceClips: nextVoice,
-                    docAttachments: nextDocs
-                )
-                let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
-                currentNote = nextNote
-                if title != nextNote.title {
-                    suppressNextAutoSave = true
-                    title = nextNote.title
-                }
-                markdownBody = canonicalMd
-                editSegments = rebuiltSegs
-                focusedSegmentId = rebuiltSegs.last(where: {
-                    if case .text = $0 { return true }
-                    return false
-                })?.id
-                embeds = nextEmbeds
-                voiceClips = nextVoice
-                docAttachments = nextDocs
-                linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
-                saveStatus = "已保存"
-            }
-        }
-        .onChange(of: selectedPhotoItem) { newItem in
-            guard let newItem else { return }
-            Task {
-                let isVideo = newItem.supportedContentTypes.contains {
-                    $0.conforms(to: .movie) || $0.conforms(to: .video)
-                }
-                if isVideo {
-                    saveStatus = "正在转换动图…"
-                    do {
-                        guard let picked = try await newItem.loadTransferable(type: PickedVideoTransferable.self) else {
-                            saveStatus = isDirty ? "未保存" : "已保存"
-                            viewModel.showToast("读取视频失败")
-                            selectedPhotoItem = nil
-                            return
-                        }
-                        defer { try? FileManager.default.removeItem(at: picked.url) }
-                        let gifData = try await VideoGifConverter.convertVideoToGif(url: picked.url)
-                        insertImageData(gifData, mime: "image/gif", toastOnSuccess: "已插入动图")
-                    } catch let vErr as VaultError {
-                        saveStatus = isDirty ? "未保存" : "已保存"
-                        viewModel.showToast(vErr.localizedDescription)
-                    } catch {
-                        saveStatus = isDirty ? "未保存" : "已保存"
-                        viewModel.showToast("动图转换失败")
-                    }
-                } else if let data = try? await newItem.loadTransferable(type: Data.self) {
-                    let effMime = ImageTranscoder.isGifBytes(data) ? "image/gif" : "image/jpeg"
-                    insertImageData(data, mime: effMime)
-                } else {
-                    viewModel.showToast("读取图片失败")
-                }
-                selectedPhotoItem = nil
-            }
-        }
-        .fileImporter(
-            isPresented: $showOcrFileImporter,
-            allowedContentTypes: [.pdf, .image],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let first = urls.first {
-                    handleImportedOcrFile(url: first)
-                }
-            case .failure:
-                viewModel.showToast("读取文件失败")
-            }
-        }
-        .sheet(isPresented: $showMetaSheet) {
-            EditorMetaSheetView(
-                note: $currentNote,
-                notebooks: viewModel.config.notebooks
-            ) { updatedMeta in
-                currentNote = updatedMeta
-                flushSaveImmediately()
-            }
-            .environment(\.runPalette, palette)
-        }
-        .sheet(isPresented: $showTableSheet) {
-            InteractiveTableEditorSheet { tableMd in
-                appendOcrTextIntoFocusedSegment(tableMd)
-                flushSaveImmediately()
-            }
-            .environment(\.runPalette, palette)
-        }
-        .sheet(isPresented: $showVoicePickerSheet) {
-            VoiceNotePickerSheetView(vault: viewModel.vault) { pickedClip in
-                insertVoiceClipInline(pickedClip, autoStart: false)
-            }
-            .environment(\.runPalette, palette)
-        }
-        .fileImporter(
-            isPresented: $showInlineAudioImporter,
-            allowedContentTypes: [.audio],
-            allowsMultipleSelection: false
-        ) { res in
-            if case .success(let urls) = res, let first = urls.first {
-                importInlineAudioFile(url: first)
-            }
-        }
-        .background(
-            Color.clear.frame(width: 0, height: 0)
-                .fileImporter(
-                    isPresented: $showInlineDocImporter,
-                    allowedContentTypes: [.item],
-                    allowsMultipleSelection: false
-                ) { res in
-                    if case .success(let urls) = res, let first = urls.first {
-                        importInlineDocFile(url: first)
-                    }
-                }
-        )
-        .sheet(isPresented: $showTranslateSheet) {
-            let fullSrc = editSegments.compactMap { seg -> String? in
-                if case .text(_, let t) = seg, !t.isEmpty { return t }
-                return nil
-            }.joined(separator: "\n")
-            TranslateTextSheetView(
-                initialText: fullSrc,
-                voiceConfig: viewModel.config.voice,
-                primaryActionTitle: "插入下方"
-            ) { translated in
-                if !translated.isEmpty {
-                    appendOcrTextIntoFocusedSegment(translated)
+    }
+
+    private func applyEditorLifecycle<Content: View>(to view: Content) -> some View {
+        view
+            .onAppear {
+                let tok = flushToken
+                viewModel.registerEditorFlushHandler(token: tok) { @MainActor in
                     flushSaveImmediately()
                 }
             }
-            .environment(\.runPalette, palette)
-        }
-        .fullScreenCover(isPresented: $showPresenter) {
-            NotePresenterSheet(note: buildNoteSnapshot())
-                .environmentObject(viewModel)
-                .environment(\.runPalette, palette)
-        }
-        .fullScreenCover(isPresented: $showCameraSheet) {
-            let rectifyAfterCapture = cameraForRectify
-            CameraCapturePickerView { image in
-                if rectifyAfterCapture {
-                    guard let jpeg = image.jpegData(compressionQuality: 0.92) else { return }
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 320_000_000)
-                        perspectiveCropReq = PerspectiveCropRequest(
-                            imageData: jpeg,
-                            mime: "image/jpeg",
-                            mode: .cameraCapture
-                        )
-                    }
-                } else if let jpeg = image.jpegData(compressionQuality: 0.9) {
-                    insertImageData(jpeg, mime: "image/jpeg")
+            .onDisappear {
+                gifConvertTask?.cancel()
+                gifConvertTask = nil
+                debounceTask?.cancel()
+                debounceTask = nil
+                viewModel.unregisterEditorFlushHandler(token: flushToken)
+                if !isDeleted {
+                    flushSaveImmediately()
                 }
             }
-            .ignoresSafeArea()
-        }
-        .fullScreenCover(item: $perspectiveCropReq) { req in
-            PerspectiveCropSheet(request: req) { rectifiedJpeg, secondaryToggleOn in
-                handlePerspectiveConfirmed(
-                    request: req,
-                    rectifiedJpeg: rectifiedJpeg,
-                    secondaryToggleOn: secondaryToggleOn
-                )
+            .onChange(of: viewModel.activeNote) { nextNote in
+                handleActiveNoteChanged(nextNote)
             }
-        }
-        .sheet(item: $scopedPdfDoc) { pdfSession in
-            PdfZoneOcrSheet(
-                session: pdfSession,
-                ocrConfig: viewModel.config.ocr
-            ) { mzResult, enabledZoneKeys in
-                let initFmt: String = containsGfmTableSeparator(mzResult.main.markdown) ? "markdown" : "text"
-                let initText = enabledZoneKeys.count >= 2
-                    ? (initFmt == "markdown" && !mzResult.merged.markdown.isEmpty ? mzResult.merged.markdown : mzResult.merged.text)
-                    : (initFmt == "markdown" && !mzResult.main.markdown.isEmpty ? mzResult.main.markdown : mzResult.main.text)
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 320_000_000)
+            .onChange(of: selectedPhotoItem) { newItem in
+                handlePickedPhotoOrVideo(newItem)
+            }
+            .fileImporter(
+                isPresented: $showUnifiedFileImporter,
+                allowedContentTypes: activeFileImportKind?.allowedTypes ?? [.item],
+                allowsMultipleSelection: false
+            ) { result in
+                handleUnifiedFileImportResult(result)
+            }
+    }
+
+    private func applyEditorPresentations<Content: View>(to view: Content) -> some View {
+        applyEditorCovers(to: applyEditorSheets(to: view))
+    }
+
+    private func applyEditorSheets<Content: View>(to view: Content) -> some View {
+        view
+            .sheet(isPresented: $showMetaSheet) {
+                EditorMetaSheetView(
+                    note: $currentNote,
+                    notebooks: viewModel.config.notebooks
+                ) { updatedMeta in
+                    currentNote = updatedMeta
+                    isDirty = true
+                    flushSaveImmediately()
+                }
+                .environment(\.runPalette, palette)
+            }
+            .sheet(isPresented: $showTableSheet) {
+                InteractiveTableEditorSheet { tableMd in
+                    appendOcrTextIntoFocusedSegment(tableMd)
+                    flushSaveImmediately()
+                }
+                .environment(\.runPalette, palette)
+            }
+            .sheet(isPresented: $showVoicePickerSheet) {
+                VoiceNotePickerSheetView(vault: viewModel.vault) { pickedClip in
+                    insertVoiceClipInline(pickedClip, autoStart: false)
+                }
+                .environment(\.runPalette, palette)
+            }
+            .sheet(isPresented: $showTranslateSheet) {
+                let fullSrc = editSegments.compactMap { seg -> String? in
+                    if case .text(_, let t) = seg, !t.isEmpty { return t }
+                    return nil
+                }.joined(separator: "\n")
+                TranslateTextSheetView(
+                    initialText: fullSrc,
+                    voiceConfig: viewModel.config.voice,
+                    primaryActionTitle: "插入下方"
+                ) { translated in
+                    if !translated.isEmpty {
+                        appendOcrTextIntoFocusedSegment(translated)
+                        flushSaveImmediately()
+                    }
+                }
+                .environment(\.runPalette, palette)
+            }
+            .sheet(item: $scopedPdfDoc, onDismiss: {
+                if let draft = pendingDraftAfterPdf {
+                    pendingDraftAfterPdf = nil
+                    ocrDraft = draft
+                }
+            }) { pdfSession in
+                PdfZoneOcrSheet(
+                    session: pdfSession,
+                    ocrConfig: viewModel.config.ocr
+                ) { mzResult, enabledZoneKeys in
+                    let initFmt: String = containsGfmTableSeparator(mzResult.main.markdown) ? "markdown" : "text"
+                    let initText = enabledZoneKeys.count >= 2
+                        ? (initFmt == "markdown" && !mzResult.merged.markdown.isEmpty ? mzResult.merged.markdown : mzResult.merged.text)
+                        : (initFmt == "markdown" && !mzResult.main.markdown.isEmpty ? mzResult.main.markdown : mzResult.main.text)
                     activeDraftAssetIds = []
                     alreadyAutoIndexedDraftText = ""
-                    ocrDraft = OcrDraftPayload(
+                    pendingDraftAfterPdf = OcrDraftPayload(
                         assetIds: [],
                         initialFormat: initFmt,
                         initialText: initText,
@@ -673,69 +608,244 @@ public struct TextNoteEditorView: View {
                         allowRectify: false
                     )
                 }
+                .environment(\.runPalette, palette)
             }
-            .environment(\.runPalette, palette)
-        }
-        .sheet(isPresented: $showOcrPicker) {
-            ocrMultiImagePickerSheet
-        }
-        .sheet(item: $ocrDraft) { draft in
-            OcrResultEditorSheet(
-                draft: draft,
-                ocrConfig: viewModel.config.ocr,
-                voiceConfig: viewModel.config.voice,
-                primaryActionTitle: "插入正文",
-                onReplaceAsset: { oldAssetId, newBytes, mime in
-                    replaceNoteAssetCleanly(oldAssetId: oldAssetId, newBytes: newBytes, mime: mime)
-                },
-                onAutoIndexReplaced: { txt, ids in
-                    let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty else { return }
-                    activeDraftAssetIds = ids
-                    saveOcrToIndex(text: clean, assetIds: ids)
-                    alreadyAutoIndexedDraftText = clean
-                },
-                onCopy: { txt in
-                    UIPasteboard.general.string = txt
-                    viewModel.showToast("已复制")
-                },
-                onIndexOnly: { txt in
-                    let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if clean != alreadyAutoIndexedDraftText {
-                        saveOcrToIndex(text: clean, assetIds: activeDraftAssetIds)
-                    }
-                    viewModel.showToast("已存入检索索引")
-                },
-                onPrimaryAction: { txt in
-                    let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if clean != alreadyAutoIndexedDraftText {
-                        saveOcrToIndex(text: clean, assetIds: activeDraftAssetIds)
-                    }
-                    appendOcrTextIntoFocusedSegment(txt)
-                    flushSaveImmediately()
-                    viewModel.showToast("已插入正文")
+            .sheet(isPresented: $showOcrPicker, onDismiss: {
+                guard let action = pendingOcrPickerAction else { return }
+                pendingOcrPickerAction = nil
+                switch action {
+                case .cameraRectify:
+                    requestCameraAndOpen(forRectify: true)
+                case .importFile:
+                    presentFileImporter(.ocrFile)
+                case .rectifyAsset(let aid):
+                    openRectifierForAsset(aid)
                 }
-            )
-            .environment(\.runPalette, palette)
-        }
-        .fullScreenCover(item: Binding(
-            get: { previewAssetId.map { IdentifiableAsset(id: $0) } },
-            set: { previewAssetId = $0?.id }
-        )) { item in
-            FullscreenAssetImageViewer(
-                assetId: item.id,
-                vault: viewModel.vault,
-                onRequestRectify: {
-                    let targetId = item.id
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 320_000_000)
-                        openRectifierForAsset(targetId)
-                    }
-                },
-                onToast: { msg in
-                    viewModel.showToast(msg)
+            }) {
+                ocrMultiImagePickerSheet
+            }
+            .sheet(item: $ocrDraft) { draft in
+                ocrResultEditorContent(for: draft)
+            }
+    }
+
+    private func applyEditorCovers<Content: View>(to view: Content) -> some View {
+        view
+            .fullScreenCover(isPresented: $showPresenter) {
+                NotePresenterSheet(note: buildNoteSnapshot())
+                    .environmentObject(viewModel)
+                    .environment(\.runPalette, palette)
+            }
+            .fullScreenCover(isPresented: $showCameraSheet, onDismiss: {
+                if let req = pendingCropAfterCamera {
+                    pendingCropAfterCamera = nil
+                    perspectiveCropReq = req
                 }
+            }) {
+                let rectifyAfterCapture = cameraForRectify
+                CameraCapturePickerView { image in
+                    if rectifyAfterCapture {
+                        guard let jpeg = image.jpegData(compressionQuality: 0.92) else { return }
+                        pendingCropAfterCamera = PerspectiveCropRequest(
+                            imageData: jpeg,
+                            mime: "image/jpeg",
+                            mode: .cameraCapture
+                        )
+                    } else if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                        insertImageData(jpeg, mime: "image/jpeg")
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .fullScreenCover(item: $perspectiveCropReq, onDismiss: {
+                if let draft = pendingDraftAfterCrop {
+                    pendingDraftAfterCrop = nil
+                    ocrDraft = draft
+                }
+            }) { req in
+                PerspectiveCropSheet(request: req) { rectifiedJpeg, secondaryToggleOn in
+                    handlePerspectiveConfirmed(
+                        request: req,
+                        rectifiedJpeg: rectifiedJpeg,
+                        secondaryToggleOn: secondaryToggleOn
+                    )
+                }
+            }
+            .fullScreenCover(item: Binding(
+                get: { previewAssetId.map { IdentifiableAsset(id: $0) } },
+                set: { previewAssetId = $0?.id }
+            ), onDismiss: {
+                if let aid = pendingRectifyAssetAfterPreview {
+                    pendingRectifyAssetAfterPreview = nil
+                    openRectifierForAsset(aid)
+                }
+            }) { item in
+                FullscreenAssetImageViewer(
+                    assetId: item.id,
+                    vault: viewModel.vault,
+                    onRequestRectify: {
+                        pendingRectifyAssetAfterPreview = item.id
+                    },
+                    onToast: { msg in
+                        viewModel.showToast(msg)
+                    }
+                )
+            }
+    }
+
+    private func ocrResultEditorContent(for draft: OcrDraftPayload) -> some View {
+        OcrResultEditorSheet(
+            draft: draft,
+            ocrConfig: viewModel.config.ocr,
+            voiceConfig: viewModel.config.voice,
+            primaryActionTitle: "插入正文",
+            onReplaceAsset: { oldAssetId, newBytes, mime in
+                replaceNoteAssetCleanly(oldAssetId: oldAssetId, newBytes: newBytes, mime: mime)
+            },
+            onAutoIndexReplaced: { txt, ids in
+                let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return }
+                activeDraftAssetIds = ids
+                saveOcrToIndex(text: clean, assetIds: ids)
+                alreadyAutoIndexedDraftText = clean
+            },
+            onCopy: { txt in
+                UIPasteboard.general.string = txt
+                viewModel.showToast("已复制")
+            },
+            onIndexOnly: { txt in
+                let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean != alreadyAutoIndexedDraftText {
+                    saveOcrToIndex(text: clean, assetIds: activeDraftAssetIds)
+                }
+                viewModel.showToast("已存入检索索引")
+            },
+            onPrimaryAction: { txt in
+                let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean != alreadyAutoIndexedDraftText {
+                    saveOcrToIndex(text: clean, assetIds: activeDraftAssetIds)
+                }
+                appendOcrTextIntoFocusedSegment(txt)
+                flushSaveImmediately()
+                viewModel.showToast("已插入正文")
+            }
+        )
+        .environment(\.runPalette, palette)
+    }
+
+    private func handleActiveNoteChanged(_ nextNote: Note?) {
+        guard let nextNote, nextNote.id == currentNote.id else { return }
+        if nextNote.syncMeta.rev != currentNote.syncMeta.rev ||
+            nextNote.content != currentNote.content ||
+            nextNote.title != currentNote.title {
+            debounceTask?.cancel()
+            debounceTask = nil
+            isDirty = false
+            let mdRaw = nextNote.content["markdown"]?.stringValue
+            let htmlRaw = nextNote.content["html"]?.stringValue ?? ""
+            let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
+                (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
             )
+            let nextEmbeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
+            let nextVoice = parseTextVoiceClips(nextNote.content)
+            let nextDocs = parseTextDocAttachments(nextNote.content)
+            let rebuiltSegs = Self.makeEditableSegments(
+                markdown: resolvedMd,
+                embeds: nextEmbeds,
+                voiceClips: nextVoice,
+                docAttachments: nextDocs
+            )
+            let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
+            currentNote = nextNote
+            if title != nextNote.title {
+                suppressNextAutoSave = true
+                title = nextNote.title
+            }
+            markdownBody = canonicalMd
+            editSegments = rebuiltSegs
+            focusedSegmentId = rebuiltSegs.last(where: {
+                if case .text = $0 { return true }
+                return false
+            })?.id
+            embeds = nextEmbeds
+            voiceClips = nextVoice
+            docAttachments = nextDocs
+            linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
+            saveStatus = "已保存"
+        } else {
+            currentNote.pinned = nextNote.pinned
+            currentNote.favorite = nextNote.favorite
+            currentNote.notebookId = nextNote.notebookId
+            currentNote.tags = nextNote.tags
+            currentNote.trashed = nextNote.trashed
+            currentNote.trashedAt = nextNote.trashedAt
+            currentNote.syncMeta = nextNote.syncMeta
+        }
+    }
+
+    private func handlePickedPhotoOrVideo(_ newItem: PhotosPickerItem?) {
+        guard let newItem else { return }
+        gifConvertTask?.cancel()
+        gifConvertTask = Task { @MainActor in
+            defer {
+                gifConvertTask = nil
+                selectedPhotoItem = nil
+            }
+            let isVideo = newItem.supportedContentTypes.contains {
+                $0.conforms(to: .movie) || $0.conforms(to: .video)
+            }
+            if isVideo {
+                saveStatus = "正在转换动图…"
+                do {
+                    guard let picked = try await newItem.loadTransferable(type: PickedVideoTransferable.self) else {
+                        saveStatus = isDirty ? "未保存" : "已保存"
+                        viewModel.showToast("读取视频失败")
+                        return
+                    }
+                    defer { try? FileManager.default.removeItem(at: picked.url) }
+                    try Task.checkCancellation()
+                    let gifData = try await VideoGifConverter.convertVideoToGif(url: picked.url)
+                    try Task.checkCancellation()
+                    insertImageData(gifData, mime: "image/gif", toastOnSuccess: "已插入动图")
+                } catch is CancellationError {
+                    saveStatus = isDirty ? "未保存" : "已保存"
+                } catch let vErr as VaultError {
+                    saveStatus = isDirty ? "未保存" : "已保存"
+                    viewModel.showToast(vErr.localizedDescription)
+                } catch {
+                    saveStatus = isDirty ? "未保存" : "已保存"
+                    if !Task.isCancelled && (error as NSError).code != NSUserCancelledError {
+                        viewModel.showToast("动图转换失败")
+                    }
+                }
+            } else if let data = try? await newItem.loadTransferable(type: Data.self) {
+                guard !Task.isCancelled else { return }
+                let effMime = ImageTranscoder.isGifBytes(data) ? "image/gif" : "image/jpeg"
+                insertImageData(data, mime: effMime)
+            } else if !Task.isCancelled {
+                viewModel.showToast("读取图片失败")
+            }
+        }
+    }
+
+    private func handleUnifiedFileImportResult(_ result: Result<[URL], Error>) {
+        let kind = activeFileImportKind
+        activeFileImportKind = nil
+        switch result {
+        case .success(let urls):
+            guard let first = urls.first, let kind else { return }
+            switch kind {
+            case .ocrFile:
+                handleImportedOcrFile(url: first)
+            case .inlineAudio:
+                importInlineAudioFile(url: first)
+            case .inlineDoc:
+                importInlineDocFile(url: first)
+            }
+        case .failure(let err):
+            if (err as NSError).code != NSUserCancelledError {
+                viewModel.showToast("读取文件失败")
+            }
         }
     }
 
@@ -767,6 +877,15 @@ public struct TextNoteEditorView: View {
             Text(saveStatus)
                 .font(.system(size: 11))
                 .foregroundStyle(palette.textMuted)
+
+            if gifConvertTask != nil {
+                Button("取消") {
+                    gifConvertTask?.cancel()
+                    gifConvertTask = nil
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.danger)
+            }
 
             Spacer()
 
@@ -852,8 +971,11 @@ public struct TextNoteEditorView: View {
                     Button(role: .destructive) {
                         debounceTask?.cancel()
                         debounceTask = nil
+                        gifConvertTask?.cancel()
+                        gifConvertTask = nil
                         isDirty = false
                         isDeleted = true
+                        recorderRegistry.cancelAllActiveRecordings()
                         viewModel.clearEditorFlushHandler()
                         try? viewModel.vault.deleteNote(noteId: currentNote.id, permanent: false)
                         Task { await viewModel.closeActiveNote() }
@@ -911,7 +1033,7 @@ public struct TextNoteEditorView: View {
 
                     Menu {
                         Button {
-                            showInlineDocImporter = true
+                            presentFileImporter(.inlineDoc)
                         } label: {
                             Label("导入文件", systemImage: "doc.badge.plus")
                         }
@@ -952,7 +1074,7 @@ public struct TextNoteEditorView: View {
                             Label("插入语音笔记", systemImage: "waveform")
                         }
                         Button {
-                            showInlineAudioImporter = true
+                            presentFileImporter(.inlineAudio)
                         } label: {
                             Label("导入音频", systemImage: "waveform.badge.plus")
                         }
@@ -998,7 +1120,7 @@ public struct TextNoteEditorView: View {
                                 Label("拍照矫正", systemImage: "camera.viewfinder")
                             }
                             Button {
-                                showOcrFileImporter = true
+                                presentFileImporter(.ocrFile)
                             } label: {
                                 Label("选择文件", systemImage: "doc")
                             }
@@ -1051,11 +1173,8 @@ public struct TextNoteEditorView: View {
                     }
 
                     Button {
-                        Task { @MainActor in
-                            showOcrPicker = false
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            requestCameraAndOpen(forRectify: true)
-                        }
+                        pendingOcrPickerAction = .cameraRectify
+                        showOcrPicker = false
                     } label: {
                         Text("拍照矫正")
                             .font(.system(size: 13, weight: .medium))
@@ -1067,11 +1186,8 @@ public struct TextNoteEditorView: View {
                     }
 
                     Button {
-                        Task { @MainActor in
-                            showOcrPicker = false
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showOcrFileImporter = true
-                        }
+                        pendingOcrPickerAction = .importFile
+                        showOcrPicker = false
                     } label: {
                         Text("选择文件")
                             .font(.system(size: 13, weight: .medium))
@@ -1100,12 +1216,8 @@ public struct TextNoteEditorView: View {
                                     runOcr(assetIds: [item.assetId])
                                 },
                                 onTapRectify: {
-                                    let aid = item.assetId
-                                    Task { @MainActor in
-                                        showOcrPicker = false
-                                        try? await Task.sleep(nanoseconds: 320_000_000)
-                                        openRectifierForAsset(aid)
-                                    }
+                                    pendingOcrPickerAction = .rectifyAsset(item.assetId)
+                                    showOcrPicker = false
                                 },
                                 onTapDelete: nil
                             )
@@ -1181,7 +1293,10 @@ public struct TextNoteEditorView: View {
         }
     }
 
-    private func flushSaveImmediately() {
+    private func flushSaveImmediately(finalizeRecorders: Bool = true) {
+        if finalizeRecorders && !isDeleted {
+            recorderRegistry.finalizeAllActiveRecordings()
+        }
         debounceTask?.cancel()
         debounceTask = nil
         guard !isDeleted, viewModel.vaultStatus.unlocked, isDirty else { return }
@@ -1191,6 +1306,15 @@ public struct TextNoteEditorView: View {
             currentNote = (try? viewModel.vault.getNote(noteId: snap.id)) ?? snap
             saveStatus = "已保存"
         }
+    }
+
+    private func isKnownValidAssetId(_ rawAid: String) -> Bool {
+        let aid = rawAid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard NoteCodec.isValidAssetId(aid) else { return false }
+        if embeds.contains(where: { $0.assetId.caseInsensitiveCompare(aid) == .orderedSame }) {
+            return true
+        }
+        return (try? viewModel.vault.getAssetBytes(assetId: aid)) != nil
     }
 
     private func segmentTextBinding(for segId: UUID) -> Binding<String> {
@@ -1212,28 +1336,61 @@ public struct TextNoteEditorView: View {
                     let ns = nextVal as NSString
                     if regex.firstMatch(in: nextVal, range: NSRange(location: 0, length: ns.length)) != nil {
                         let expandedBlocks = NoteCodec.parseBodyBlocks(markdown: nextVal)
-                        let expandedItems: [EditableSegmentItem] = expandedBlocks.map { b in
-                            switch b {
-                            case .text(let s): return .text(id: UUID(), content: s)
-                            case .image(let aid, let alt, let w, let wr):
-                                if !embeds.contains(where: { $0.assetId.caseInsensitiveCompare(aid) == .orderedSame }) {
-                                    embeds.append(TextEmbedItem(assetId: aid, mime: "image/jpeg", name: "image"))
-                                }
-                                return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
-                            case .voice(let vid):
-                                return .voice(id: UUID(), voiceId: vid)
-                            case .doc(let did):
-                                return .doc(id: UUID(), docId: did)
+                        var expandedItems: [EditableSegmentItem] = []
+                        var didExpandAnyMedia = false
+
+                        func appendOrMergeText(_ textPiece: String) {
+                            if let lastIdx = expandedItems.indices.last,
+                               case .text(let prevId, let prevStr) = expandedItems[lastIdx] {
+                                expandedItems[lastIdx] = .text(id: prevId, content: "\(prevStr)\n\(textPiece)")
+                            } else {
+                                expandedItems.append(.text(id: UUID(), content: textPiece))
                             }
                         }
-                        editSegments.replaceSubrange(idx...idx, with: expandedItems)
-                        focusedSegmentId = expandedItems.last(where: {
-                            if case .text = $0 { return true }
-                            return false
-                        })?.id ?? focusedSegmentId
-                        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
-                        scheduleAutoSave()
-                        return
+
+                        for b in expandedBlocks {
+                            switch b {
+                            case .text(let s):
+                                appendOrMergeText(s)
+                            case .image(let aid, let alt, let w, let wr):
+                                if isKnownValidAssetId(aid) {
+                                    let cleanAid = aid.lowercased()
+                                    if !embeds.contains(where: { $0.assetId.caseInsensitiveCompare(cleanAid) == .orderedSame }) {
+                                        embeds.append(TextEmbedItem(assetId: cleanAid, mime: "image/jpeg", name: "image"))
+                                    }
+                                    expandedItems.append(.image(id: UUID(), assetId: cleanAid, alt: alt, widthPercent: w, wrapMode: wr))
+                                    didExpandAnyMedia = true
+                                } else {
+                                    let formattedAlt = NoteCodec.formatImageAltMeta(alt, widthPercent: w, wrapMode: wr)
+                                    appendOrMergeText("![\(formattedAlt)](asset://\(aid))")
+                                }
+                            case .voice(let vid):
+                                if voiceClips.contains(where: { $0.id == vid }) {
+                                    expandedItems.append(.voice(id: UUID(), voiceId: vid))
+                                    didExpandAnyMedia = true
+                                } else {
+                                    appendOrMergeText("![语音](voice://\(vid))")
+                                }
+                            case .doc(let did):
+                                if docAttachments.contains(where: { $0.id == did }) {
+                                    expandedItems.append(.doc(id: UUID(), docId: did))
+                                    didExpandAnyMedia = true
+                                } else {
+                                    appendOrMergeText("![文档](doc://\(did))")
+                                }
+                            }
+                        }
+
+                        if didExpandAnyMedia {
+                            editSegments.replaceSubrange(idx...idx, with: expandedItems)
+                            focusedSegmentId = expandedItems.last(where: {
+                                if case .text = $0 { return true }
+                                return false
+                            })?.id ?? focusedSegmentId
+                            markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+                            scheduleAutoSave()
+                            return
+                        }
                     }
                 }
                 editSegments[idx] = .text(id: segId, content: nextVal)
@@ -1558,7 +1715,7 @@ public struct TextNoteEditorView: View {
             return
         }
         guard bytes.count <= VoiceClient.maxAudioUploadBytes else {
-            viewModel.showToast("音频过大（上限 50MB）")
+            viewModel.showToast("音频过大")
             return
         }
         let ext = url.pathExtension.lowercased().isEmpty ? "m4a" : url.pathExtension.lowercased()
@@ -1866,9 +2023,8 @@ public struct TextNoteEditorView: View {
                 } else {
                     alreadyAutoIndexedDraftText = ""
                 }
-                try? await Task.sleep(nanoseconds: 250_000_000)
                 activeDraftAssetIds = resolvedAssetIds
-                ocrDraft = OcrDraftPayload(
+                let nextDraft = OcrDraftPayload(
                     assetIds: resolvedAssetIds,
                     initialFormat: "text",
                     initialText: clean,
@@ -1876,6 +2032,11 @@ public struct TextNoteEditorView: View {
                     sources: [src],
                     allowRectify: true
                 )
+                if perspectiveCropReq == nil {
+                    ocrDraft = nextDraft
+                } else {
+                    pendingDraftAfterCrop = nextDraft
+                }
             } else {
                 viewModel.showToast(res.error.isEmpty ? "未识别到文字" : res.error)
             }
@@ -2089,7 +2250,12 @@ public struct TextNoteEditorView: View {
         }
         let nextMd = lines.joined(separator: "\n")
         markdownBody = nextMd
-        editSegments = Self.makeEditableSegments(markdown: nextMd, embeds: embeds)
+        editSegments = Self.makeEditableSegments(
+            markdown: nextMd,
+            embeds: embeds,
+            voiceClips: voiceClips,
+            docAttachments: docAttachments
+        )
         isDirty = true
         flushSaveImmediately()
     }
