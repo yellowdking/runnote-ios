@@ -43,7 +43,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
 public final class FtsSearchEngine: @unchecked Sendable {
     public static let validScopes: Set<String> = ["all", "text", "voice", "attachment", "ocr"]
 
-    private struct ParsedQueryTerm {
+    internal struct ParsedQueryTerm {
         var raw: String
         var subWords: [String]
         var ftsTokens: [String]
