@@ -67,6 +67,9 @@ extension OcrClient {
     /// Queries `/v1/models` and caches advertised server `capabilities` (e.g. `"zones_v1"`, `"pages_v1"`, `"dual_markdown"`).
     public static func fetchCapabilities(config: OcrConfig, timeout: TimeInterval = 8.0) async -> Set<String> {
         let cleanMode = RelayGate.normalizeMode(config.mode)
+        if cleanMode == RelayGate.modeOffline {
+            return []
+        }
         let (effHost, effPort): (String, Int)
         if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
@@ -253,6 +256,26 @@ extension OcrClient {
         timeout: TimeInterval = 110.0
     ) async -> RawZoneBatchResponse {
         let cleanMode = RelayGate.normalizeMode(config.mode)
+        if cleanMode == RelayGate.modeOffline {
+            guard !payloadBytes.isEmpty else {
+                return RawZoneBatchResponse(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
+            }
+            guard payloadBytes.count <= maxUploadBytes else {
+                return RawZoneBatchResponse(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
+            }
+            do {
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try OfflineAiEngine.shared.recognizeImageData(payloadBytes)
+                }.value
+                let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pair = ZoneTextPair(text: clean, markdown: clean)
+                return RawZoneBatchResponse(ok: true, hasServerZones: false, main: pair, merged: pair)
+            } catch let vErr as VaultError {
+                return RawZoneBatchResponse(ok: false, error: vErr.localizedDescription, code: "OFFLINE_ERR")
+            } catch {
+                return RawZoneBatchResponse(ok: false, error: "识别失败", code: "OFFLINE_ERR")
+            }
+        }
         let (effHost, effPort): (String, Int)
         if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()

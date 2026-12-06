@@ -18,6 +18,9 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
 
     public var configured: Bool {
         let m = RelayGate.normalizeMode(mode)
+        if m == RelayGate.modeOffline {
+            return true
+        }
         if m == RelayGate.modeCustom {
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -808,6 +811,9 @@ public enum VoiceClient {
 
     public static func ping(config: VoiceConfig) async -> PingResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
+        if cleanMode == RelayGate.modeOffline {
+            return OfflineAiEngine.shared.offlinePingVoice()
+        }
         guard RelayGate.isRelayActive(cleanMode) else {
             DiagLogger.shared.record(domain: "voice", code: "RELAY_DISABLED", stage: "ping", ok: false)
             return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
@@ -817,6 +823,9 @@ public enum VoiceClient {
 
     public static func ping(host: String = "", port: Int = defaultVoicePort, mode: String = "builtin") async -> PingResult {
         let cleanMode = RelayGate.normalizeMode(mode)
+        if cleanMode == RelayGate.modeOffline {
+            return OfflineAiEngine.shared.offlinePingVoice()
+        }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let (effHost, effPort): (String, Int)
         if cleanMode == RelayGate.modeBuiltinCn {
@@ -874,6 +883,41 @@ public enum VoiceClient {
         lang: String = "zh"
     ) async -> TranscribeResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
+        if cleanMode == RelayGate.modeOffline {
+            guard !audioBytes.isEmpty else {
+                return TranscribeResult(ok: false, error: "录音数据为空", code: "EMPTY")
+            }
+            guard audioBytes.count <= maxAudioUploadBytes else {
+                return TranscribeResult(ok: false, error: "单段音频过大", code: "TOO_LARGE")
+            }
+            let lowerMime = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ext: String = {
+                if lowerMime.contains("mpeg") || lowerMime.contains("mp3") { return "mp3" }
+                if lowerMime.contains("wav") { return "wav" }
+                if lowerMime.contains("aac") { return "aac" }
+                if lowerMime.contains("ogg") { return "ogg" }
+                return "m4a"
+            }()
+            let cleanLang = lang.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effLang = cleanLang.isEmpty ? "zh-CN" : cleanLang
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            do {
+                let res = try await OfflineAiEngine.shared.transcribeAudioData(
+                    audioBytes,
+                    fileExtension: ext,
+                    language: effLang
+                )
+                let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                DiagLogger.shared.record(domain: "voice", code: res.ok ? "OK_OFFLINE" : res.code, stage: "transcribe", ok: res.ok, durationMs: ms)
+                return res
+            } catch is CancellationError {
+                return TranscribeResult(ok: false, error: "已取消", code: "CANCELLED")
+            } catch {
+                let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                DiagLogger.shared.record(domain: "voice", code: "OFFLINE_ERR", stage: "transcribe", ok: false, durationMs: ms)
+                return TranscribeResult(ok: false, error: "转写失败", code: "OFFLINE_ERR")
+            }
+        }
         let (effHost, effPort): (String, Int)
         if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
@@ -936,14 +980,6 @@ public enum VoiceClient {
         config: VoiceConfig = VoiceConfig()
     ) async -> TranslateResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
-        let (effHost, effPort): (String, Int)
-        if cleanMode == RelayGate.modeBuiltinCn {
-            (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == RelayGate.modeCustom {
-            (effHost, effPort) = (config.host, config.port)
-        } else {
-            return TranslateResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
-        }
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else {
             return TranslateResult(ok: false, error: "待翻译内容为空", code: "EMPTY")
@@ -951,6 +987,27 @@ public enum VoiceClient {
         let cleanTarget = targetLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ["zh", "en", "ja", "ko"].contains(cleanTarget) else {
             return TranslateResult(ok: false, error: "不支持的目标语言", code: "INVALID_LANG")
+        }
+        if cleanMode == RelayGate.modeOffline {
+            let detectedSrc = OfflineAiEngine.shared.detectSourceLanguage(cleanText, targetLang: cleanTarget)
+            if OfflineAiEngine.shared.resolveTranslationLanguages(for: cleanText, targetLang: cleanTarget) == nil {
+                return TranslateResult(ok: true, text: cleanText, sourceLang: detectedSrc, targetLang: cleanTarget)
+            }
+            return TranslateResult(
+                ok: false,
+                sourceLang: detectedSrc,
+                targetLang: cleanTarget,
+                error: "当前系统版本暂不支持离线翻译",
+                code: "OFFLINE_UI_REQUIRED"
+            )
+        }
+        let (effHost, effPort): (String, Int)
+        if cleanMode == RelayGate.modeBuiltinCn {
+            (effHost, effPort) = unsealBuiltinEndpoint()
+        } else if cleanMode == RelayGate.modeCustom {
+            (effHost, effPort) = (config.host, config.port)
+        } else {
+            return TranslateResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
         guard !effHost.isEmpty, let ep = try? parseEndpoint(effHost, port: effPort) else {
             return TranslateResult(ok: false, error: "请先配置翻译服务", code: "NOT_CONFIGURED")

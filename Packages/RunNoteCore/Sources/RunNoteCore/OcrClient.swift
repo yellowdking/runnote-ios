@@ -462,6 +462,9 @@ public enum OcrClient {
 
     public static func ping(config: OcrConfig) async -> PingResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
+        if cleanMode == RelayGate.modeOffline {
+            return OfflineAiEngine.shared.offlinePingOcr()
+        }
         guard RelayGate.isRelayActive(cleanMode) else {
             DiagLogger.shared.record(domain: "ocr", code: "RELAY_DISABLED", stage: "ping", ok: false)
             return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
@@ -471,6 +474,9 @@ public enum OcrClient {
 
     public static func ping(host: String = "", port: Int = 18620, mode: String = "builtin") async -> PingResult {
         let cleanMode = RelayGate.normalizeMode(mode)
+        if cleanMode == RelayGate.modeOffline {
+            return OfflineAiEngine.shared.offlinePingOcr()
+        }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let (effHost, effPort): (String, Int)
         if cleanMode == RelayGate.modeBuiltinCn {
@@ -545,7 +551,7 @@ public enum OcrClient {
         config: OcrConfig
     ) async -> RecognizeResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
-        guard RelayGate.isRelayActive(cleanMode) else {
+        guard cleanMode == RelayGate.modeOffline || RelayGate.isRelayActive(cleanMode) else {
             return RecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
         return await autoIndexQueue.enqueue {
@@ -567,6 +573,31 @@ public enum OcrClient {
         timeout: TimeInterval = 90.0
     ) async -> RecognizeResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
+        if cleanMode == RelayGate.modeOffline {
+            guard !imageBytes.isEmpty else {
+                return RecognizeResult(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
+            }
+            guard imageBytes.count <= maxUploadBytes else {
+                return RecognizeResult(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
+            }
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            do {
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try OfflineAiEngine.shared.recognizeImageData(imageBytes)
+                }.value
+                let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                DiagLogger.shared.record(domain: "ocr", code: "OK_OFFLINE", stage: "recognize", ok: res.ok, durationMs: ms)
+                return res
+            } catch let vErr as VaultError {
+                let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                DiagLogger.shared.record(domain: "ocr", code: "OFFLINE_ERR", stage: "recognize", ok: false, durationMs: ms)
+                return RecognizeResult(ok: false, error: vErr.localizedDescription, code: "OFFLINE_ERR")
+            } catch {
+                let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                DiagLogger.shared.record(domain: "ocr", code: "OFFLINE_ERR", stage: "recognize", ok: false, durationMs: ms)
+                return RecognizeResult(ok: false, error: "识别失败", code: "OFFLINE_ERR")
+            }
+        }
         let (effHost, effPort): (String, Int)
         if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
