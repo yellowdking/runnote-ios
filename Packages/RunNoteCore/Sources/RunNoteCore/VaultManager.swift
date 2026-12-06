@@ -62,6 +62,7 @@ public final class VaultManager: @unchecked Sendable {
     internal var index: [String: NoteSummary] = [:]
     internal var docTextCache: [String: String] = [:]
     internal var nonDocAssetIds: Set<String> = []
+    internal var unlockedNoteIds: Set<String> = []
     internal var lastSnapshotMeta: [String: (ts: TimeInterval, hash: String)] = [:]
     internal var lastLocalSnapSecKey: String = ""
     internal var lastLocalSnapSubSeq: Int = 0
@@ -321,6 +322,7 @@ public final class VaultManager: @unchecked Sendable {
             index.removeAll()
             docTextCache.removeAll()
             nonDocAssetIds.removeAll()
+            unlockedNoteIds.removeAll(keepingCapacity: false)
             ftsEngine.close()
             lastSnapshotMeta.removeAll()
 
@@ -391,6 +393,7 @@ public final class VaultManager: @unchecked Sendable {
         VaultCrypto.zeroData(&dek)
         dek = unwrapped
         bumpStateEpochUnlocked()
+        unlockedNoteIds.removeAll(keepingCapacity: false)
         lastSnapshotMeta.removeAll()
 
         if let migratedSync = pendingMigratedSyncState {
@@ -477,6 +480,7 @@ public final class VaultManager: @unchecked Sendable {
             ftsEngine.close()
             docTextCache.removeAll(keepingCapacity: false)
             nonDocAssetIds.removeAll(keepingCapacity: false)
+            unlockedNoteIds.removeAll(keepingCapacity: false)
             VaultCrypto.zeroData(&dek)
             bumpStateEpochUnlocked()
             index.removeAll()
@@ -491,6 +495,7 @@ public final class VaultManager: @unchecked Sendable {
             ftsEngine.close()
             docTextCache.removeAll(keepingCapacity: false)
             nonDocAssetIds.removeAll(keepingCapacity: false)
+            unlockedNoteIds.removeAll(keepingCapacity: false)
             VaultCrypto.zeroData(&dek)
             VaultCrypto.zeroData(&pendingMigratedSyncState)
             bumpStateEpochUnlocked()
@@ -843,7 +848,8 @@ public final class VaultManager: @unchecked Sendable {
             sortOrder: sortVal,
             content: raw.content,
             conflictOf: raw.conflictOf,
-            syncMeta: raw.syncMeta
+            syncMeta: raw.syncMeta,
+            noteLock: raw.noteLock
         )
         let cleanOcr = String((prevOcrText.isEmpty ? cleanNote.syncMeta.ocrText : prevOcrText).prefix(4000))
         var sm = NoteCodec.normalizeSyncMeta(cleanNote.syncMeta, note: cleanNote)
@@ -926,11 +932,14 @@ public final class VaultManager: @unchecked Sendable {
                 sortOrder: sortVal,
                 content: note.content,
                 conflictOf: note.conflictOf ?? existingDisk?.conflictOf,
-                syncMeta: note.syncMeta
+                syncMeta: note.syncMeta,
+                noteLock: note.noteLock
             )
 
             let prevSync = NoteCodec.normalizeSyncMeta(existingDisk?.syncMeta ?? note.syncMeta, note: existingDisk ?? cleanBase)
-            let prevOcr = String((existingMeta?.ocrText ?? existingDisk?.syncMeta.ocrText ?? "").prefix(4000))
+            let diskOcr = existingDisk?.syncMeta.ocrText ?? ""
+            let metaOcr = existingMeta?.ocrText ?? ""
+            let prevOcr = String((!diskOcr.isEmpty ? diskOcr : metaOcr).prefix(4000))
             let newHash = NoteCodec.computeNoteContentHash(cleanBase)
             var nextSync = prevSync
             if existingDisk != nil && newHash != prevSync.contentHash {
@@ -961,6 +970,7 @@ public final class VaultManager: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: f)
                 try? FileManager.default.removeItem(at: try noteHistoryDir(noteId))
                 lastSnapshotMeta.removeValue(forKey: noteId)
+                unlockedNoteIds.remove(noteId)
                 index.removeValue(forKey: noteId)
                 ftsEngine.remove(noteId: noteId)
                 try persistIndex()
@@ -1044,6 +1054,7 @@ public final class VaultManager: @unchecked Sendable {
                 if let f = try? noteFile(nid) { try? FileManager.default.removeItem(at: f) }
                 if let hd = try? noteHistoryDir(nid) { try? FileManager.default.removeItem(at: hd) }
                 lastSnapshotMeta.removeValue(forKey: nid)
+                unlockedNoteIds.remove(nid)
                 index.removeValue(forKey: nid)
                 ftsEngine.remove(noteId: nid)
                 purgedCount += 1
@@ -1069,6 +1080,7 @@ public final class VaultManager: @unchecked Sendable {
                 if let f = try? noteFile(nid) { try? FileManager.default.removeItem(at: f) }
                 if let hd = try? noteHistoryDir(nid) { try? FileManager.default.removeItem(at: hd) }
                 lastSnapshotMeta.removeValue(forKey: nid)
+                unlockedNoteIds.remove(nid)
                 index.removeValue(forKey: nid)
                 ftsEngine.remove(noteId: nid)
             }
@@ -1080,7 +1092,13 @@ public final class VaultManager: @unchecked Sendable {
 
     public func duplicateNote(noteId: String) throws -> Note {
         try synchronized {
+            if isNoteLockedEffectiveUnlocked(noteId) {
+                throw VaultError.locked
+            }
             let src = try getNote(noteId: noteId)
+            if src.noteLock?.enabled == true && !unlockedNoteIds.contains(src.id) {
+                throw VaultError.locked
+            }
             return try createNote(
                 type: src.type,
                 title: "\(src.title) (副本)",
@@ -1088,6 +1106,148 @@ public final class VaultManager: @unchecked Sendable {
                 tags: src.tags,
                 content: src.content
             )
+        }
+    }
+
+    // MARK: - Per-Note Secondary Privacy Lock
+
+    internal func isNoteLockedEffectiveUnlocked(_ noteId: String, note: Note? = nil) -> Bool {
+        let cleanId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        guard let key = dek else { return true }
+        if unlockedNoteIds.contains(cleanId) {
+            return false
+        }
+        if let n = note {
+            return n.noteLock?.enabled == true
+        }
+        if let summary = index[cleanId] {
+            return summary.noteLocked
+        }
+        if let f = try? noteFile(cleanId),
+           FileManager.default.fileExists(atPath: f.path),
+           let diskNote = try? readEncryptedNote(f, noteId: cleanId, key: key) {
+            return diskNote.noteLock?.enabled == true
+        }
+        return false
+    }
+
+    public func isNoteLockedEffective(_ noteId: String) -> Bool {
+        synchronized {
+            isNoteLockedEffectiveUnlocked(noteId)
+        }
+    }
+
+    private func matchesNotePasscode(_ note: Note, passcode: String, lockInfo: NoteLockInfo) -> Bool {
+        if NotePrivacyLockEngine.verifyNotePasscode(noteId: note.id, passcode: passcode, lockInfo: lockInfo) {
+            return true
+        }
+        if let origId = note.conflictOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !origId.isEmpty,
+           NotePrivacyLockEngine.verifyNotePasscode(noteId: origId, passcode: passcode, lockInfo: lockInfo) {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    public func setNoteLock(
+        noteId: String,
+        passcode: String,
+        biometricAllowed: Bool = true,
+        currentPasscode: String = ""
+    ) throws -> NoteSummary {
+        try synchronized {
+            _ = try requireUnlocked()
+            guard passcode.count >= NotePrivacyLockEngine.minPasscodeLength else {
+                throw VaultError.invalidArgument("口令至少 4 位")
+            }
+            var note = try getNote(noteId: noteId)
+            if let existingLock = note.noteLock, existingLock.enabled {
+                guard matchesNotePasscode(note, passcode: currentPasscode, lockInfo: existingLock) else {
+                    throw VaultError.authFailed("口令错误")
+                }
+            }
+            let newLock = try NotePrivacyLockEngine.createNoteLockInfo(
+                noteId: note.id,
+                passcode: passcode,
+                biometricAllowed: biometricAllowed,
+                nowIso: NoteCodec.utcNowIso()
+            )
+            note.noteLock = newLock
+            unlockedNoteIds.insert(note.id)
+            return try saveNote(note, skipAutoHistory: true)
+        }
+    }
+
+    @discardableResult
+    public func unlockNoteWithPasscode(noteId: String, passcode: String) throws -> Note {
+        try synchronized {
+            _ = try requireUnlocked()
+            let note = try getNote(noteId: noteId)
+            if let lockInfo = note.noteLock, lockInfo.enabled {
+                guard matchesNotePasscode(note, passcode: passcode, lockInfo: lockInfo) else {
+                    throw VaultError.authFailed("口令错误")
+                }
+            }
+            unlockedNoteIds.insert(note.id)
+            let summary = index[note.id] ?? NoteCodec.makeNoteSummary(note: note, prevOcrText: note.syncMeta.ocrText)
+            index[note.id] = summary
+            syncFtsForNoteUnlocked(note, summary: summary, persistDocCache: true)
+            return note
+        }
+    }
+
+    @discardableResult
+    public func unlockNoteWithBiometrics(noteId: String) throws -> Note {
+        try synchronized {
+            _ = try requireUnlocked()
+            let note = try getNote(noteId: noteId)
+            if let lockInfo = note.noteLock, lockInfo.enabled {
+                guard lockInfo.biometricAllowed else {
+                    throw VaultError.authFailed("未允许生物识别")
+                }
+            }
+            unlockedNoteIds.insert(note.id)
+            let summary = index[note.id] ?? NoteCodec.makeNoteSummary(note: note, prevOcrText: note.syncMeta.ocrText)
+            index[note.id] = summary
+            syncFtsForNoteUnlocked(note, summary: summary, persistDocCache: true)
+            return note
+        }
+    }
+
+    @discardableResult
+    public func relockNote(noteId: String) throws -> NoteSummary {
+        try synchronized {
+            _ = try requireUnlocked()
+            let note = try getNote(noteId: noteId)
+            unlockedNoteIds.remove(note.id)
+            let summary = NoteCodec.makeNoteSummary(note: note, prevOcrText: note.syncMeta.ocrText)
+            index[note.id] = summary
+            syncFtsForNoteUnlocked(note, summary: summary, persistDocCache: false)
+            return summary
+        }
+    }
+
+    @discardableResult
+    public func removeNoteLock(
+        noteId: String,
+        passcode: String = "",
+        biometricVerified: Bool = false
+    ) throws -> NoteSummary {
+        try synchronized {
+            _ = try requireUnlocked()
+            var note = try getNote(noteId: noteId)
+            if let lockInfo = note.noteLock, lockInfo.enabled {
+                let bioOk = biometricVerified && lockInfo.biometricAllowed
+                let passOk = !passcode.isEmpty && matchesNotePasscode(note, passcode: passcode, lockInfo: lockInfo)
+                guard bioOk || passOk else {
+                    throw VaultError.authFailed("口令错误")
+                }
+            }
+            note.noteLock = nil
+            unlockedNoteIds.remove(note.id)
+            return try saveNote(note, skipAutoHistory: true)
         }
     }
 
