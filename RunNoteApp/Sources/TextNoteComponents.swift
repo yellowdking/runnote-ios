@@ -649,16 +649,43 @@ struct TextEmbedThumbCard: View {
     }
 }
 
+struct MeasuredWidthPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+extension View {
+    func measureContainerWidth(into binding: Binding<CGFloat>) -> some View {
+        background(
+            GeometryReader { geo in
+                Color.clear.preference(key: MeasuredWidthPreferenceKey.self, value: geo.size.width)
+            }
+        )
+        .onPreferenceChange(MeasuredWidthPreferenceKey.self) { next in
+            if next > 0 && abs(next - binding.wrappedValue) > 0.5 {
+                binding.wrappedValue = next
+            }
+        }
+    }
+}
+
 struct InlineVaultImageView: View {
     let assetId: String
     let vault: VaultManager
     var widthPercent: Int = 100
+    var availableWidth: CGFloat? = nil
     let onTap: () -> Void
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
+    @State private var localMeasuredWidth: CGFloat = 0
 
     var body: some View {
-        GeometryReader { _ in EmptyView() }.frame(height: 0)
+        let refWidth = max(240, availableWidth ?? (localMeasuredWidth > 0 ? localMeasuredWidth : (UIScreen.main.bounds.width - 36)))
+        let clampedPct = CGFloat(min(100, max(20, widthPercent))) / 100.0
+
         Group {
             if let uiImage {
                 Image(uiImage: uiImage)
@@ -677,8 +704,9 @@ struct InlineVaultImageView: View {
                     .frame(height: 110)
             }
         }
-        .scaleEffect(x: 1.0, y: 1.0)
-        .frame(maxWidth: widthPercent >= 99 ? .infinity : max(72, (UIScreen.main.bounds.width - 36) * CGFloat(min(100, max(20, widthPercent))) / 100.0), alignment: .leading)
+        .frame(maxWidth: widthPercent >= 99 ? .infinity : max(72, refWidth * clampedPct), alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .measureContainerWidth(into: $localMeasuredWidth)
         .task(id: assetId) {
             let v = vault
             let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
@@ -710,6 +738,7 @@ struct InlineEditableImageCard: View {
     var widthPercent: Int = 100
     var wrapMode: String = "none"
     var fillContainerWidth: Bool = false
+    var availableWidth: CGFloat? = nil
     var canMoveUp: Bool = false
     var canMoveDown: Bool = false
     let onTapPreview: () -> Void
@@ -729,7 +758,7 @@ struct InlineEditableImageCard: View {
     @State private var dragStartFullWidth: CGFloat = 340
 
     var body: some View {
-        let fullRefWidth = max(240, UIScreen.main.bounds.width - 36)
+        let fullRefWidth = max(240, availableWidth ?? (UIScreen.main.bounds.width - 36))
         let targetWidth: CGFloat? = fillContainerWidth
             ? nil
             : (widthPercent >= 99 ? nil : max(72, fullRefWidth * CGFloat(min(100, max(20, widthPercent))) / 100.0))
@@ -1225,6 +1254,7 @@ struct TextMarkdownPreviewPane: View {
     let onToggleTodoLine: (Int) -> Void
 
     @Environment(\.runPalette) private var palette
+    @State private var previewWidth: CGFloat = 0
 
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
     private static let inlineVoiceRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]+)\\)")
@@ -1262,7 +1292,7 @@ struct TextMarkdownPreviewPane: View {
                         renderLine(rawLine, index: idx)
                     case .wrappedImage(_, let aid, let wPct, let wrapMode, let text):
                         let frac = CGFloat(min(62, max(28, wPct))) / 100.0
-                        let fullW = max(240, UIScreen.main.bounds.width - 36)
+                        let fullW = max(240, previewWidth > 0 ? previewWidth : (UIScreen.main.bounds.width - 36))
                         HStack(alignment: .top, spacing: 12) {
                             if wrapMode == "left" {
                                 InlineVaultImageView(assetId: aid, vault: vault, widthPercent: 100) {
@@ -1295,13 +1325,18 @@ struct TextMarkdownPreviewPane: View {
                 }
 
                 ForEach(extraEmbeds) { item in
-                    InlineVaultImageView(assetId: item.assetId, vault: vault) {
+                    InlineVaultImageView(
+                        assetId: item.assetId,
+                        vault: vault,
+                        availableWidth: previewWidth > 0 ? previewWidth : nil
+                    ) {
                         onPreviewAsset(item.assetId)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .measureContainerWidth(into: $previewWidth)
     }
 
     private func parsePreviewBlocks(_ source: String) -> [PreviewBlock] {
@@ -1538,7 +1573,12 @@ struct TextMarkdownPreviewPane: View {
             }
 
             ForEach(Array( (extractImageMetas(in: trimmed) ?? []).enumerated() ), id: \.offset) { _, meta in
-                InlineVaultImageView(assetId: meta.assetId, vault: vault, widthPercent: meta.widthPercent) {
+                InlineVaultImageView(
+                    assetId: meta.assetId,
+                    vault: vault,
+                    widthPercent: meta.widthPercent,
+                    availableWidth: previewWidth > 0 ? previewWidth : nil
+                ) {
                     onPreviewAsset(meta.assetId)
                 }
             }
