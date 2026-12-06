@@ -149,6 +149,7 @@ public struct SyncPeerInfo: Codable, Sendable, Equatable {
     public var peerLastHash: String
     public var lastSyncedAt: String
     public var autoPush: Bool
+    public var syncedAssetIds: [String]
 
     public init(
         label: String = "已配对设备",
@@ -157,7 +158,8 @@ public struct SyncPeerInfo: Codable, Sendable, Equatable {
         lastSyncedHash: String = "",
         peerLastHash: String = "",
         lastSyncedAt: String = "",
-        autoPush: Bool = false
+        autoPush: Bool = false,
+        syncedAssetIds: [String] = []
     ) {
         self.label = label
         self.platform = platform
@@ -166,10 +168,23 @@ public struct SyncPeerInfo: Codable, Sendable, Equatable {
         self.peerLastHash = peerLastHash
         self.lastSyncedAt = lastSyncedAt
         self.autoPush = autoPush
+        self.syncedAssetIds = Self.sanitizeAssetIds(syncedAssetIds)
+    }
+
+    internal static func sanitizeAssetIds(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for item in raw {
+            let clean = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clean.count == 64, NoteCodec.isValidAssetId(clean), seen.insert(clean).inserted {
+                out.append(clean)
+            }
+        }
+        return out
     }
 
     enum CodingKeys: String, CodingKey {
-        case label, platform, lastSyncedRev, lastSyncedHash, peerLastHash, lastSyncedAt, autoPush
+        case label, platform, lastSyncedRev, lastSyncedHash, peerLastHash, lastSyncedAt, autoPush, syncedAssetIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -181,8 +196,11 @@ public struct SyncPeerInfo: Codable, Sendable, Equatable {
         self.peerLastHash = (try? c.decodeIfPresent(String.self, forKey: .peerLastHash)) ?? ""
         self.lastSyncedAt = (try? c.decodeIfPresent(String.self, forKey: .lastSyncedAt)) ?? ""
         self.autoPush = (try? c.decodeIfPresent(Bool.self, forKey: .autoPush)) ?? false
+        self.syncedAssetIds = Self.sanitizeAssetIds((try? c.decodeIfPresent([String].self, forKey: .syncedAssetIds)) ?? [])
     }
 }
+
+public typealias PeerSyncRecord = SyncPeerInfo
 
 public struct SyncMeta: Codable, Sendable, Equatable {
     public var rev: Int
@@ -344,7 +362,8 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
                             lastSyncedHash: pObj["lastSyncedHash"]?.stringValue ?? "",
                             peerLastHash: pObj["peerLastHash"]?.stringValue ?? "",
                             lastSyncedAt: pObj["lastSyncedAt"]?.stringValue ?? "",
-                            autoPush: pObj["autoPush"]?.boolValue ?? false
+                            autoPush: pObj["autoPush"]?.boolValue ?? false,
+                            syncedAssetIds: pObj["syncedAssetIds"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                         )
                     }
                 }
@@ -390,6 +409,7 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
                 "peerLastHash": .string(p.peerLastHash),
                 "lastSyncedAt": .string(p.lastSyncedAt),
                 "autoPush": .bool(p.autoPush),
+                "syncedAssetIds": .array(p.syncedAssetIds.map { .string($0) }),
             ])
         }
         var root: [String: JSONValue] = [
@@ -535,6 +555,8 @@ public struct SearchResult: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public typealias SearchResultItem = SearchResult
+
 public struct NoteVersionSummary: Codable, Sendable, Equatable, Identifiable {
     public var id: String { versionId }
     public var versionId: String
@@ -666,6 +688,20 @@ public struct RestoreResult: Codable, Sendable, Equatable {
     public init(status: VaultStatus, needsUnlock: Bool) {
         self.status = status
         self.needsUnlock = needsUnlock
+    }
+}
+
+public typealias RestoreBackupResult = RestoreResult
+
+public struct LocalSnapshotInfo: Codable, Sendable, Identifiable, Equatable {
+    public var id: String
+    public var createdAt: String
+    public var sizeBytes: Int64
+
+    public init(id: String, createdAt: String, sizeBytes: Int64) {
+        self.id = id
+        self.createdAt = createdAt
+        self.sizeBytes = max(0, sizeBytes)
     }
 }
 
