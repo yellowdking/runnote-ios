@@ -46,6 +46,8 @@ public final class AppViewModel: ObservableObject {
     @Published public var showSyncSheet: Bool = false
     @Published public var syncShareNote: NoteSummary?
     @Published public var historyTargetNoteId: String?
+    @Published public var noteLockSetupTargetId: String?
+    @Published public var noteLockStateRevision: UInt64 = 0
     @Published public var shareSheetPayload: ActivityShareItem?
     @Published public var isPrivacyCurtainVisible: Bool = false {
         didSet {
@@ -66,7 +68,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "4.1.0")
+        let v = VaultManager(appVersion: "4.2.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -246,6 +248,8 @@ public final class AppViewModel: ObservableObject {
         showQuickCaptureSheet = false
         showTodoBoardSheet = false
         showKnowledgeGraphSheet = false
+        noteLockSetupTargetId = nil
+        noteLockStateRevision &+= 1
         shareSheetPayload = nil
         Self.cleanupTemporaryExports()
     }
@@ -472,8 +476,12 @@ public final class AppViewModel: ObservableObject {
         await flushActiveEditorIfNeeded()
         guard openNoteGeneration == gen, vaultStatus.unlocked else { return }
         guard let full = try? vault.getNote(noteId: id) else { return }
+        if vault.isNoteLockedEffective(full.id) {
+            clearEditorFlushHandler()
+        }
         activeNote = full
         selectedNoteId = full.id
+        noteLockStateRevision &+= 1
         _ = try? vault.saveConfig { $0.lastNoteId = full.id }
     }
 
@@ -539,9 +547,131 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func duplicateNote(_ summary: NoteSummary) {
+        if vault.isNoteLockedEffective(summary.id) {
+            showToast("请先解锁")
+            return
+        }
         guard let copy = try? vault.duplicateNote(noteId: summary.id) else { return }
         refreshNotes()
         showToast("已创建副本：\(copy.title)")
+    }
+
+    // MARK: - Per-Note Secondary Privacy Lock
+
+    public var isCurrentNoteLocked: Bool {
+        _ = noteLockStateRevision
+        guard let note = activeNote else { return false }
+        guard vaultStatus.unlocked else { return true }
+        return vault.isNoteLockedEffective(note.id)
+    }
+
+    public func isNoteLockedEffective(_ noteId: String) -> Bool {
+        _ = noteLockStateRevision
+        guard vaultStatus.unlocked else { return true }
+        return vault.isNoteLockedEffective(noteId)
+    }
+
+    public func canUseBiometricForNote(_ note: Note) -> Bool {
+        guard let nl = note.noteLock, nl.enabled, nl.biometricAllowed else {
+            return false
+        }
+        return NotePrivacyLockEngine.canUseBiometrics()
+    }
+
+    public func openNoteLockSetup(forNoteId noteId: String) async {
+        recordUserActivity()
+        if activeNote?.id == noteId && !isCurrentNoteLocked {
+            await flushActiveEditorIfNeeded()
+        }
+        noteLockSetupTargetId = noteId
+    }
+
+    public func unlockActiveNoteWithPasscode(_ passcode: String) throws {
+        recordUserActivity()
+        guard let cur = activeNote else { return }
+        let unlocked = try vault.unlockNoteWithPasscode(noteId: cur.id, passcode: passcode)
+        activeNote = unlocked
+        noteLockStateRevision &+= 1
+        refreshNotes()
+    }
+
+    @discardableResult
+    public func unlockActiveNoteWithBiometrics() async -> Bool {
+        recordUserActivity()
+        guard let cur = activeNote, canUseBiometricForNote(cur) else { return false }
+        let ok = await NotePrivacyLockEngine.evaluateBiometrics(reason: "解锁笔记")
+        guard ok else { return false }
+        guard let unlocked = try? vault.unlockNoteWithBiometrics(noteId: cur.id) else {
+            return false
+        }
+        activeNote = unlocked
+        noteLockStateRevision &+= 1
+        refreshNotes()
+        return true
+    }
+
+    public func configureNoteLock(
+        noteId: String,
+        passcode: String,
+        biometricAllowed: Bool,
+        currentPasscode: String = ""
+    ) async throws {
+        recordUserActivity()
+        let wasLockedBefore = (try? vault.getNote(noteId: noteId))?.noteLock?.enabled == true
+        if activeNote?.id == noteId && !isCurrentNoteLocked {
+            await flushActiveEditorIfNeeded()
+        }
+        _ = try vault.setNoteLock(
+            noteId: noteId,
+            passcode: passcode,
+            biometricAllowed: biometricAllowed,
+            currentPasscode: currentPasscode
+        )
+        if activeNote?.id == noteId, let refreshed = try? vault.getNote(noteId: noteId) {
+            activeNote = refreshed
+        }
+        noteLockStateRevision &+= 1
+        refreshNotes()
+        autoPushNoteIfConfigured(noteId: noteId)
+        showToast(wasLockedBefore ? "已修改口令" : "已加锁")
+    }
+
+    public func relockNoteNow(noteId: String) async {
+        recordUserActivity()
+        if activeNote?.id == noteId && !isCurrentNoteLocked {
+            await flushActiveEditorIfNeeded()
+            clearEditorFlushHandler()
+        }
+        _ = try? vault.relockNote(noteId: noteId)
+        if activeNote?.id == noteId, let refreshed = try? vault.getNote(noteId: noteId) {
+            activeNote = refreshed
+        }
+        noteLockStateRevision &+= 1
+        refreshNotes()
+        showToast("已加锁")
+    }
+
+    public func removeNoteLock(
+        noteId: String,
+        passcode: String = "",
+        biometricVerified: Bool = false
+    ) async throws {
+        recordUserActivity()
+        if activeNote?.id == noteId && !isCurrentNoteLocked {
+            await flushActiveEditorIfNeeded()
+        }
+        _ = try vault.removeNoteLock(
+            noteId: noteId,
+            passcode: passcode,
+            biometricVerified: biometricVerified
+        )
+        if activeNote?.id == noteId, let refreshed = try? vault.getNote(noteId: noteId) {
+            activeNote = refreshed
+        }
+        noteLockStateRevision &+= 1
+        refreshNotes()
+        autoPushNoteIfConfigured(noteId: noteId)
+        showToast("已移除锁")
     }
 
     public func moveNoteOrder(_ summary: NoteSummary, direction: Int) {
@@ -626,6 +756,10 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func openHistorySheet(forNoteId noteId: String) async {
+        if vault.isNoteLockedEffective(noteId) {
+            showToast("请先解锁")
+            return
+        }
         await flushActiveEditorIfNeeded()
         historyTargetNoteId = noteId
     }
@@ -653,6 +787,10 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func presentMarkdownShare(for note: Note) async {
+        if vault.isNoteLockedEffective(note.id) {
+            showToast("请先解锁")
+            return
+        }
         await flushActiveEditorIfNeeded()
         let latest = (try? vault.getNote(noteId: note.id)) ?? note
         let md = NoteCodec.exportNoteAsMarkdown(latest)
@@ -667,6 +805,10 @@ public final class AppViewModel: ObservableObject {
 
     public func presentPdfShare(for note: Note) async {
         recordUserActivity()
+        if vault.isNoteLockedEffective(note.id) {
+            showToast("请先解锁")
+            return
+        }
         await flushActiveEditorIfNeeded()
         let v = vault
         let latest = (try? v.getNote(noteId: note.id)) ?? note
@@ -697,6 +839,10 @@ public final class AppViewModel: ObservableObject {
 
     public func presentLongImageShare(for note: Note) async {
         recordUserActivity()
+        if vault.isNoteLockedEffective(note.id) {
+            showToast("请先解锁")
+            return
+        }
         await flushActiveEditorIfNeeded()
         let v = vault
         let latest = (try? v.getNote(noteId: note.id)) ?? note
@@ -726,6 +872,10 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func presentPdfShare(forSummary summary: NoteSummary) async {
+        if vault.isNoteLockedEffective(summary.id) {
+            showToast("请先解锁")
+            return
+        }
         await flushActiveEditorIfNeeded()
         guard let full = try? vault.getNote(noteId: summary.id) else {
             showToast("导出失败")
@@ -735,6 +885,10 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func presentLongImageShare(forSummary summary: NoteSummary) async {
+        if vault.isNoteLockedEffective(summary.id) {
+            showToast("请先解锁")
+            return
+        }
         await flushActiveEditorIfNeeded()
         guard let full = try? vault.getNote(noteId: summary.id) else {
             showToast("导出失败")
@@ -1049,6 +1203,8 @@ public final class AppViewModel: ObservableObject {
             BiometricDekStore.clear()
             activeNote = nil
             selectedNoteId = nil
+            noteLockSetupTargetId = nil
+            noteLockStateRevision &+= 1
             Self.cleanupTemporaryExports()
             if res.needsUnlock || !res.status.unlocked {
                 notes = []
@@ -1103,6 +1259,8 @@ public final class AppViewModel: ObservableObject {
             vaultStatus = res.status
             activeNote = nil
             selectedNoteId = nil
+            noteLockSetupTargetId = nil
+            noteLockStateRevision &+= 1
             Self.cleanupTemporaryExports()
             if res.needsUnlock || !res.status.unlocked {
                 notes = []
