@@ -82,6 +82,31 @@ public struct NoteListView: View {
                             viewModel.refreshNotes()
                         }
 
+                        Button {
+                            Task { await viewModel.openTodoBoard() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                Text("待办")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(palette.textSecondary)
+                                if viewModel.pendingTodoCount > 0 {
+                                    Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(palette.onAccent)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 15, minHeight: 15)
+                                        .background(palette.accent, in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(palette.bgInset, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
                         ForEach(viewModel.config.notebooks) { nb in
                             let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == nb.id
                             filterChip(
@@ -285,6 +310,25 @@ public struct NoteListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await viewModel.openTodoBoard() }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 15, weight: .medium))
+                        if viewModel.pendingTodoCount > 0 {
+                            Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(palette.onAccent)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 15, minHeight: 15)
+                                .background(palette.accent, in: Capsule())
+                                .offset(x: 7, y: -6)
+                        }
+                    }
+                }
+                .accessibilityLabel("待办")
+
                 Button {
                     viewModel.presentQuickCapture(mode: .text)
                 } label: {

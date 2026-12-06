@@ -145,6 +145,13 @@ public struct MainShellView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $viewModel.showTodoBoardSheet) {
+            TodoBoardSheetView()
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $viewModel.showSearchSheet) {
             SearchSheet()
                 .environmentObject(viewModel)
@@ -180,6 +187,7 @@ public struct MainShellView: View {
         .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
             if !unlocked {
                 viewModel.showQuickCaptureSheet = false
+                viewModel.showTodoBoardSheet = false
                 viewModel.historyTargetNoteId = nil
                 viewModel.showSyncSheet = false
                 viewModel.showSearchSheet = false
@@ -210,21 +218,47 @@ public struct MainShellView: View {
                         Text("选择或新建笔记")
                             .font(.system(size: 15))
                             .foregroundStyle(palette.textMuted)
-                        Button {
-                            viewModel.presentQuickCapture(mode: .text)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "bolt.horizontal.circle")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Text("速记")
-                                    .font(.system(size: 13, weight: .semibold))
+                        HStack(spacing: 10) {
+                            Button {
+                                viewModel.presentQuickCapture(mode: .text)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "bolt.horizontal.circle")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text("速记")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(palette.accentSoft, in: Capsule())
                             }
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(palette.accentSoft, in: Capsule())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task { await viewModel.openTodoBoard() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "checklist")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text("待办")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    if viewModel.pendingTodoCount > 0 {
+                                        Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(palette.onAccent)
+                                            .padding(.horizontal, 5)
+                                            .frame(minWidth: 16, minHeight: 16)
+                                            .background(palette.accent, in: Capsule())
+                                    }
+                                }
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(palette.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(palette.bgApp)
