@@ -3,6 +3,15 @@ import Foundation
 extension VaultManager {
     // MARK: - Encrypted Assets (`.rna`)
 
+    public func hasAsset(_ assetId: String) -> Bool {
+        let aid = assetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard NoteCodec.isValidAssetId(aid) else { return false }
+        return synchronized {
+            guard dek != nil else { return false }
+            return FileManager.default.fileExists(atPath: assetsDir.appendingPathComponent("\(aid).rna").path)
+        }
+    }
+
     public func saveAsset(rawBytes: Data, mime: String = "image/png", transcodeIfNeeded: Bool = true) throws -> (assetId: String, mime: String) {
         guard isUnlocked else { throw VaultError.locked }
         guard !rawBytes.isEmpty else { throw VaultError.invalidArgument("图片数据为空") }
@@ -266,6 +275,7 @@ extension VaultManager {
 
             let safeMinAge = max(0.0, minAgeSec)
             var removed = 0
+            var cacheChanged = false
             for (aid, url) in assetMap where !referenced.contains(aid) {
                 if safeMinAge > 0 {
                     let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
@@ -274,7 +284,16 @@ extension VaultManager {
                         continue
                     }
                 }
-                if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+                if (try? fm.removeItem(at: url)) != nil {
+                    removed += 1
+                    nonDocAssetIds.remove(aid)
+                    if docTextCache.removeValue(forKey: aid) != nil {
+                        cacheChanged = true
+                    }
+                }
+            }
+            if cacheChanged {
+                try? persistDocTextCache()
             }
             return removed
         }
