@@ -111,7 +111,13 @@ public enum TodoAggregator {
         let cal = Calendar.current
 
         for summary in summaries where !summary.trashed {
+            if vault.isNoteLockedEffective(summary.id) {
+                continue
+            }
             guard let note = try? vault.getNote(noteId: summary.id), !note.trashed else {
+                continue
+            }
+            if note.noteLock?.enabled == true && vault.isNoteLockedEffective(note.id) {
                 continue
             }
             let items = extractTodos(from: note, calendar: cal)
@@ -132,7 +138,13 @@ public enum TodoAggregator {
         guard itemIndex >= 0 else {
             throw VaultError.invalidArgument("待办序号无效")
         }
+        if vault.isNoteLockedEffective(noteId) {
+            throw VaultError.locked
+        }
         var note = try vault.getNote(noteId: noteId)
+        if vault.isNoteLockedEffective(note.id) {
+            throw VaultError.locked
+        }
         guard !note.trashed else {
             throw VaultError.notFound("笔记位于废纸篓中")
         }
@@ -199,7 +211,13 @@ public enum TodoAggregator {
             }
         }
 
+        if vault.isNoteLockedEffective(noteId) {
+            throw VaultError.locked
+        }
         var note = try vault.getNote(noteId: noteId)
+        if vault.isNoteLockedEffective(note.id) {
+            throw VaultError.locked
+        }
         guard !note.trashed else {
             throw VaultError.notFound("笔记位于废纸篓中")
         }
@@ -285,6 +303,7 @@ public enum TodoAggregator {
         let activeTextNotes = try vault.listNotes(trashed: false, type: "text")
         if let targetSummary = activeTextNotes.first(where: {
             $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == defaultTodoNoteTitle
+                && !vault.isNoteLockedEffective($0.id)
         }) {
             var existingNote = try vault.getNote(noteId: targetSummary.id)
             let prevMdRaw = existingNote.content["markdown"]?.stringValue ?? ""
