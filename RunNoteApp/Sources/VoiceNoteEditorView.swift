@@ -34,6 +34,64 @@ internal func requestMicrophoneAccess(_ completion: @escaping @MainActor (Bool) 
 }
 
 @MainActor
+private final class AudioSessionCoordinator {
+    static let shared = AudioSessionCoordinator()
+    private var activeSessionOwners = Set<ObjectIdentifier>()
+
+    func acquireForRecording(owner: AnyObject) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setActive(true)
+        activeSessionOwners.insert(ObjectIdentifier(owner))
+    }
+
+    func acquireForPlayback(owner: AnyObject) {
+        let session = AVAudioSession.sharedInstance()
+        if activeSessionOwners.isEmpty {
+            try? session.setCategory(.playback, mode: .default)
+        }
+        try? session.setActive(true)
+        activeSessionOwners.insert(ObjectIdentifier(owner))
+    }
+
+    func release(owner: AnyObject) {
+        let id = ObjectIdentifier(owner)
+        guard activeSessionOwners.remove(id) != nil else { return }
+        if activeSessionOwners.isEmpty {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+}
+
+@MainActor
+final class VoiceRecorderFlushRegistry {
+    private var finalizeHandlers: [UUID: () -> Void] = [:]
+    private var cancelHandlers: [UUID: () -> Void] = [:]
+
+    func register(id: UUID, onFinalize: @escaping () -> Void, onCancel: @escaping () -> Void) {
+        finalizeHandlers[id] = onFinalize
+        cancelHandlers[id] = onCancel
+    }
+
+    func unregister(id: UUID) {
+        finalizeHandlers.removeValue(forKey: id)
+        cancelHandlers.removeValue(forKey: id)
+    }
+
+    func finalizeAllActiveRecordings() {
+        for fn in Array(finalizeHandlers.values) {
+            fn()
+        }
+    }
+
+    func cancelAllActiveRecordings() {
+        for fn in Array(cancelHandlers.values) {
+            fn()
+        }
+    }
+}
+
+@MainActor
 private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var isRecording: Bool = false
     @Published var isRecordPaused: Bool = false
@@ -44,6 +102,9 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
     @Published var rateIndex: Int = 0
 
     var onSegmentAutoRotated: ((Data, Int64) -> Void)?
+    var latestClip: VoiceClipData = VoiceClipData()
+    var onUpdateClipCallback: ((VoiceClipData, Bool) -> Void)?
+    var onToastCallback: ((String) -> Void)?
     private var segmentsSnapshot: [VoiceSegment] = []
     private var segOffsets: [Int64] = [0]
     private var vaultRef: VaultManager?
@@ -53,6 +114,51 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
     private var player: AVAudioPlayer?
     private var loadedSegIndex: Int = -1
     private var tickTimer: Timer?
+    private var interruptionObserver: NSObjectProtocol?
+
+    override init() {
+        super.init()
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor [weak self] in
+                self?.handleAudioInterruption(typeRaw: typeRaw)
+            }
+        }
+    }
+
+    deinit {
+        if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func handleAudioInterruption(typeRaw: UInt?) {
+        guard let typeRaw,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+            return
+        }
+        if type == .began {
+            if isRecording && !isRecordPaused {
+                pauseRecording()
+            }
+            if isPlaying {
+                player?.pause()
+                isPlaying = false
+                stopTickerIfIdle()
+                releaseSessionIfIdle()
+            }
+        }
+    }
+
+    private func releaseSessionIfIdle() {
+        if !isRecording && !isPlaying {
+            AudioSessionCoordinator.shared.release(owner: self)
+        }
+    }
 
     func bind(segments: [VoiceSegment], vault: VaultManager) {
         self.segmentsSnapshot = segments
@@ -76,10 +182,8 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
         stopPlayback()
         cleanupRecorderOnly()
 
-        let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true)
+            try AudioSessionCoordinator.shared.acquireForRecording(owner: self)
         } catch {
             return false
         }
@@ -97,6 +201,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
             let rec = try AVAudioRecorder(url: url, settings: settings)
             guard rec.prepareToRecord(), rec.record() else {
                 try? FileManager.default.removeItem(at: url)
+                releaseSessionIfIdle()
                 return false
             }
             recorder = rec
@@ -108,6 +213,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
             return true
         } catch {
             try? FileManager.default.removeItem(at: url)
+            releaseSessionIfIdle()
             return false
         }
     }
@@ -121,6 +227,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
 
     func resumeRecording() {
         guard let rec = recorder, isRecording, isRecordPaused else { return }
+        try? AudioSessionCoordinator.shared.acquireForRecording(owner: self)
         if rec.record() {
             isRecordPaused = false
         }
@@ -139,6 +246,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
         isRecordPaused = false
         currentChunkElapsedMs = 0
         stopTickerIfIdle()
+        releaseSessionIfIdle()
 
         defer { try? FileManager.default.removeItem(at: url) }
         guard let bytes = try? Data(contentsOf: url), !bytes.isEmpty else {
@@ -149,12 +257,41 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
         return (bytes, durMs)
     }
 
+    @discardableResult
+    func finalizeActiveRecordingToVault() -> Bool {
+        guard isRecording, let vault = vaultRef, vault.isUnlocked else {
+            return false
+        }
+        guard let (data, durationMs) = stopRecordingAndCollect(), !data.isEmpty else {
+            return false
+        }
+        guard let saved = try? vault.saveAsset(rawBytes: data, mime: "audio/mp4", transcodeIfNeeded: false) else {
+            onToastCallback?("保存录音失败")
+            return false
+        }
+        var updated = latestClip
+        updated.segments.append(
+            VoiceSegment(
+                assetId: saved.assetId,
+                mime: saved.mime,
+                durationMs: max(500, durationMs),
+                createdAt: NoteCodec.utcNowIso()
+            )
+        )
+        updated.durationMs = updated.segments.reduce(Int64(0)) { $0 + $1.durationMs }
+        latestClip = updated
+        bind(segments: updated.segments, vault: vault)
+        onUpdateClipCallback?(updated, true)
+        return true
+    }
+
     func togglePlayback() {
         guard !isRecording, !segmentsSnapshot.isEmpty else { return }
         if isPlaying, let p = player {
             p.pause()
             isPlaying = false
             stopTickerIfIdle()
+            releaseSessionIfIdle()
             return
         }
         let total = totalStoredDurationMs
@@ -217,9 +354,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
     }
 
     private func configurePlaybackSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
+        AudioSessionCoordinator.shared.acquireForPlayback(owner: self)
     }
 
     private func loadAndPlaySegment(index: Int, localOffsetMs: Int64, autoPlay: Bool) {
@@ -270,6 +405,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
                 self.isPlaying = false
                 self.globalPositionMs = self.totalStoredDurationMs
                 self.stopTickerIfIdle()
+                self.releaseSessionIfIdle()
             }
         }
     }
@@ -280,6 +416,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
         loadedSegIndex = -1
         isPlaying = false
         stopTickerIfIdle()
+        releaseSessionIfIdle()
     }
 
     func cleanupAll() {
@@ -287,6 +424,11 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
         cleanupRecorderOnly()
         tickTimer?.invalidate()
         tickTimer = nil
+        AudioSessionCoordinator.shared.release(owner: self)
+    }
+
+    func cancelRecorderAndDeleteTemp() {
+        cleanupRecorderOnly()
     }
 
     private func cleanupRecorderOnly() {
@@ -299,6 +441,7 @@ private final class VoiceMediaEngine: NSObject, ObservableObject, AVAudioPlayerD
         isRecording = false
         isRecordPaused = false
         currentChunkElapsedMs = 0
+        releaseSessionIfIdle()
     }
 
     private func ensureTickerRunning() {
@@ -356,6 +499,7 @@ public struct VoiceNoteEditorView: View {
     @State private var showMetaSheet: Bool = false
     @State private var showPresenter: Bool = false
     @State private var debounceTask: Task<Void, Never>?
+    @State private var recorderRegistry = VoiceRecorderFlushRegistry()
 
     public init(note: Note, showBackButton: Bool = true, onToggleSidebar: (() -> Void)? = nil) {
         self.showBackButton = showBackButton
@@ -387,12 +531,13 @@ public struct VoiceNoteEditorView: View {
                         compact: false,
                         readOnly: false,
                         autoStartRecord: false,
+                        recorderRegistry: recorderRegistry,
                         onRemoveClip: nil,
                         onUpdateClip: { updated, immediate in
                             clipData = updated
                             if immediate {
                                 isDirty = true
-                                flushSaveImmediately()
+                                flushSaveImmediately(finalizeRecorders: false)
                             } else {
                                 scheduleAutoSave()
                             }
@@ -467,6 +612,14 @@ public struct VoiceNoteEditorView: View {
                 }
                 clipData = parseVoiceNoteContent(nextNote.content)
                 saveStatus = "已保存"
+            } else {
+                currentNote.pinned = nextNote.pinned
+                currentNote.favorite = nextNote.favorite
+                currentNote.notebookId = nextNote.notebookId
+                currentNote.tags = nextNote.tags
+                currentNote.trashed = nextNote.trashed
+                currentNote.trashedAt = nextNote.trashedAt
+                currentNote.syncMeta = nextNote.syncMeta
             }
         }
         .sheet(isPresented: $showMetaSheet) {
@@ -600,6 +753,7 @@ public struct VoiceNoteEditorView: View {
                         debounceTask = nil
                         isDirty = false
                         isDeleted = true
+                        recorderRegistry.cancelAllActiveRecordings()
                         viewModel.clearEditorFlushHandler()
                         try? viewModel.vault.deleteNote(noteId: currentNote.id, permanent: false)
                         Task { await viewModel.closeActiveNote() }
@@ -641,7 +795,10 @@ public struct VoiceNoteEditorView: View {
         }
     }
 
-    private func flushSaveImmediately() {
+    private func flushSaveImmediately(finalizeRecorders: Bool = true) {
+        if finalizeRecorders && !isDeleted {
+            recorderRegistry.finalizeAllActiveRecordings()
+        }
         debounceTask?.cancel()
         debounceTask = nil
         guard !isDeleted, viewModel.vaultStatus.unlocked, isDirty else { return }
@@ -711,12 +868,14 @@ struct VoiceClipCardView: View {
     var compact: Bool = false
     var readOnly: Bool = false
     var autoStartRecord: Bool = false
+    var recorderRegistry: VoiceRecorderFlushRegistry? = nil
     let onRemoveClip: (() -> Void)?
     let onUpdateClip: (VoiceClipData, Bool) -> Void
     let onToast: (String) -> Void
 
     @Environment(\.runPalette) private var palette
     @StateObject private var engine = VoiceMediaEngine()
+    @State private var registryToken = UUID()
 
     @State private var autoStartedOnce: Bool = false
     @State private var showAudioImporter: Bool = false
@@ -822,9 +981,7 @@ struct VoiceClipCardView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            if let finished = engine.stopRecordingAndCollect() {
-                                persistRecordedChunk(data: finished.0, durationMs: finished.1)
-                            }
+                            _ = engine.finalizeActiveRecordingToVault()
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "stop.fill")
@@ -1177,9 +1334,21 @@ struct VoiceClipCardView: View {
                 .strokeBorder(engine.isRecording ? palette.danger.opacity(0.5) : palette.border, lineWidth: 1)
         )
         .onAppear {
+            engine.latestClip = clip
+            engine.onUpdateClipCallback = onUpdateClip
+            engine.onToastCallback = onToast
             engine.bind(segments: clip.segments, vault: vault)
             engine.onSegmentAutoRotated = { data, durMs in
                 persistRecordedChunk(data: data, durationMs: durMs)
+            }
+            if !readOnly, let recorderRegistry {
+                let eng = engine
+                let tok = registryToken
+                recorderRegistry.register(
+                    id: tok,
+                    onFinalize: { _ = eng.finalizeActiveRecordingToVault() },
+                    onCancel: { eng.cancelRecorderAndDeleteTemp() }
+                )
             }
             if let tr = clip.translation, !tr.targetLang.isEmpty {
                 targetLang = tr.targetLang
@@ -1189,10 +1358,17 @@ struct VoiceClipCardView: View {
                 requestAndStartRecording()
             }
         }
-        .onChange(of: clip.segments) { nextSegs in
-            engine.bind(segments: nextSegs, vault: vault)
+        .onChange(of: clip) { nextClip in
+            engine.latestClip = nextClip
+            engine.onUpdateClipCallback = onUpdateClip
+            engine.onToastCallback = onToast
+            engine.bind(segments: nextClip.segments, vault: vault)
         }
         .onDisappear {
+            recorderRegistry?.unregister(id: registryToken)
+            if !readOnly && engine.isRecording {
+                _ = engine.finalizeActiveRecordingToVault()
+            }
             engine.cleanupAll()
         }
         .fileImporter(
@@ -1243,7 +1419,7 @@ struct VoiceClipCardView: View {
             onToast("保存录音失败")
             return
         }
-        var updated = clip
+        var updated = engine.latestClip
         updated.segments.append(
             VoiceSegment(
                 assetId: saved.assetId,
@@ -1253,6 +1429,7 @@ struct VoiceClipCardView: View {
             )
         )
         updated.durationMs = updated.segments.reduce(Int64(0)) { $0 + $1.durationMs }
+        engine.latestClip = updated
         onUpdateClip(updated, true)
     }
 
@@ -1264,7 +1441,7 @@ struct VoiceClipCardView: View {
             return
         }
         guard bytes.count <= VoiceClient.maxAudioUploadBytes else {
-            onToast("音频过大（上限 50MB）")
+            onToast("音频过大")
             return
         }
         let ext = url.pathExtension.lowercased().isEmpty ? "m4a" : url.pathExtension.lowercased()
