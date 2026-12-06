@@ -32,6 +32,7 @@ public final class AppViewModel: ObservableObject {
 
     @Published public var inboxCount: Int = 0
     @Published public var pendingTodoCount: Int = 0
+    @Published public var localSnapshots: [LocalSnapshotInfo] = []
     @Published public var toastMessage: String?
 
     // Modal Presentation States
@@ -65,7 +66,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "4.0.0")
+        let v = VaultManager(appVersion: "4.1.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -240,6 +241,7 @@ public final class AppViewModel: ObservableObject {
         activeNote = nil
         selectedNoteId = nil
         notes = []
+        localSnapshots = []
         pendingTodoCount = 0
         showQuickCaptureSheet = false
         showTodoBoardSheet = false
@@ -306,6 +308,7 @@ public final class AppViewModel: ObservableObject {
         restartForegroundIdleTimer()
         purgeExpiredTrashIfNeeded(force: true)
         refreshNotes()
+        localSnapshots = vault.listLocalSnapshots()
         _ = await syncBridge.pruneInactiveDevices(force: false)
         await refreshInboxSilently()
         if let pendingMode = pendingQuickCaptureMode {
@@ -1049,6 +1052,7 @@ public final class AppViewModel: ObservableObject {
             Self.cleanupTemporaryExports()
             if res.needsUnlock || !res.status.unlocked {
                 notes = []
+                localSnapshots = []
                 showToast("已导入备份，请解锁")
             } else {
                 await enterUnlockedWorkspace()
@@ -1057,6 +1061,66 @@ public final class AppViewModel: ObservableObject {
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    // MARK: - Rolling Local Snapshots
+
+    public func refreshLocalSnapshots() {
+        guard vaultStatus.unlocked else {
+            localSnapshots = []
+            return
+        }
+        localSnapshots = vault.listLocalSnapshots()
+    }
+
+    @discardableResult
+    public func createLocalSnapshotAsync() async throws -> LocalSnapshotInfo {
+        recordUserActivity()
+        await flushActiveEditorIfNeeded()
+        let v = vault
+        let info = try await Task.detached(priority: .userInitiated) {
+            try v.createLocalSnapshot()
+        }.value
+        localSnapshots = vault.listLocalSnapshots()
+        return info
+    }
+
+    public func restoreLocalSnapshotAsync(id: String) async {
+        if let task = bootstrapTask {
+            await task.value
+        }
+        await flushActiveEditorIfNeeded()
+        clearEditorFlushHandler()
+        let v = vault
+        do {
+            let res = try await Task.detached(priority: .userInitiated) {
+                try v.restoreLocalSnapshot(id: id)
+            }.value
+            foregroundIdleTask?.cancel()
+            foregroundIdleTask = nil
+            backgroundedUptime = nil
+            isPrivacyCurtainVisible = false
+            vaultStatus = res.status
+            activeNote = nil
+            selectedNoteId = nil
+            Self.cleanupTemporaryExports()
+            if res.needsUnlock || !res.status.unlocked {
+                notes = []
+                localSnapshots = []
+                showToast("已恢复快照，请解锁")
+            } else {
+                await enterUnlockedWorkspace()
+                showToast("已恢复快照")
+            }
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func deleteLocalSnapshot(id: String) throws {
+        recordUserActivity()
+        try vault.deleteLocalSnapshot(id: id)
+        localSnapshots = vault.listLocalSnapshots()
     }
 }
 
