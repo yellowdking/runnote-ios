@@ -891,6 +891,17 @@ public struct TextNoteEditorView: View {
 
             Button {
                 flushSaveImmediately()
+                viewModel.presentQuickCapture(mode: .text)
+            } label: {
+                Image(systemName: "bolt.horizontal.circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel("速记")
+
+            Button {
+                flushSaveImmediately()
                 showPresenter = true
             } label: {
                 Image(systemName: "play.rectangle")

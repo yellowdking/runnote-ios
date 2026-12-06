@@ -135,6 +135,16 @@ public struct MainShellView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
+        .sheet(isPresented: $viewModel.showQuickCaptureSheet) {
+            QuickCaptureSheetView(
+                initialMode: viewModel.quickCaptureLaunchMode,
+                launchToken: viewModel.quickCaptureLaunchToken
+            )
+            .environmentObject(viewModel)
+            .environment(\.runPalette, palette)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $viewModel.showSearchSheet) {
             SearchSheet()
                 .environmentObject(viewModel)
@@ -169,6 +179,7 @@ public struct MainShellView: View {
         }
         .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
             if !unlocked {
+                viewModel.showQuickCaptureSheet = false
                 viewModel.historyTargetNoteId = nil
                 viewModel.showSyncSheet = false
                 viewModel.showSearchSheet = false
@@ -192,13 +203,28 @@ public struct MainShellView: View {
                     )
                     .id(note.id)
                 } else {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         Image(systemName: "square.and.pencil")
                             .font(.system(size: 32))
                             .foregroundStyle(palette.textMuted)
                         Text("选择或新建笔记")
                             .font(.system(size: 15))
                             .foregroundStyle(palette.textMuted)
+                        Button {
+                            viewModel.presentQuickCapture(mode: .text)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bolt.horizontal.circle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("速记")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(palette.bgApp)

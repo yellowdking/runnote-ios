@@ -286,6 +286,14 @@ public struct NoteListView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    viewModel.presentQuickCapture(mode: .text)
+                } label: {
+                    Image(systemName: "bolt.horizontal.circle")
+                        .font(.system(size: 16, weight: .medium))
+                }
+                .accessibilityLabel("速记")
+
+                Button {
                     Task { await viewModel.openSyncSheet(forNote: nil) }
                 } label: {
                     ZStack(alignment: .topTrailing) {
