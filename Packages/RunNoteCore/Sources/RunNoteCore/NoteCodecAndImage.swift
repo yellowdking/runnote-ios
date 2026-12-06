@@ -272,13 +272,16 @@ public enum NoteCodec {
         let sortedTags = dedupTags.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
         let cleanTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
         let nfcContent = normalizeNFC(.object(note.content))
-        let payload: JSONValue = .object([
+        var payloadDict: [String: JSONValue] = [
             "content": nfcContent,
             "tags": .array(sortedTags.map { JSONValue.string($0) }),
             "title": .string(cleanTitle),
             "type": .string(note.type.isEmpty ? "text" : note.type),
-        ])
-        return CanonicalJSON.encode(payload, sortKeys: true)
+        ]
+        if let nl = note.noteLock, nl.enabled {
+            payloadDict["noteLock"] = nl.toJSONValue()
+        }
+        return CanonicalJSON.encode(.object(payloadDict), sortKeys: true)
     }
 
     public static func computeNoteContentHash(_ note: Note) -> String {
@@ -848,11 +851,15 @@ public enum NoteCodec {
     }
 
     public static func makeNoteSummary(note: Note, prevOcrText: String = "", fallbackSortOrder: Double = 0.0) -> NoteSummary {
-        let (searchText, excerpt) = extractSearchAndExcerpt(note)
+        let isLocked = note.noteLock?.enabled == true
+        let (rawSearchText, rawExcerpt) = extractSearchAndExcerpt(note)
         let sm = normalizeSyncMeta(note.syncMeta, note: note)
         let (badge, peers, autoPush) = summarizeSyncMeta(sm)
         let effSort = note.sortOrder.isFinite ? note.sortOrder : fallbackSortOrder
         let effOcr = prevOcrText.isEmpty ? sm.ocrText : prevOcrText
+        let maskedSearchText = ([note.title] + note.tags)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return NoteSummary(
             id: note.id,
             type: note.type,
@@ -870,9 +877,11 @@ public enum NoteCodec {
             syncBadge: badge,
             syncedPeers: peers,
             autoPush: autoPush,
-            excerpt: excerpt,
-            searchText: searchText,
-            ocrText: String(effOcr.prefix(4000))
+            excerpt: isLocked ? "已加锁" : rawExcerpt,
+            searchText: isLocked ? maskedSearchText : rawSearchText,
+            ocrText: isLocked ? "" : String(effOcr.prefix(4000)),
+            noteLocked: isLocked,
+            noteLockBiometric: isLocked ? (note.noteLock?.biometricAllowed ?? false) : false
         )
     }
 
