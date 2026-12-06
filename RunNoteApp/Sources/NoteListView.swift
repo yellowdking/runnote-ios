@@ -477,20 +477,47 @@ public struct NoteListView: View {
     @ViewBuilder
     private func noteContextMenu(for summary: NoteSummary) -> some View {
         if !summary.trashed {
+            let lockedEffective = viewModel.isNoteLockedEffective(summary.id)
+            if lockedEffective {
+                Button {
+                    Task { await viewModel.openNote(id: summary.id) }
+                } label: {
+                    Label("解锁", systemImage: "lock.open")
+                }
+            } else if summary.noteLocked {
+                Button {
+                    Task { await viewModel.relockNoteNow(noteId: summary.id) }
+                } label: {
+                    Label("立即锁定", systemImage: "lock.fill")
+                }
+                Button {
+                    Task { await viewModel.openNoteLockSetup(forNoteId: summary.id) }
+                } label: {
+                    Label("修改口令", systemImage: "lock")
+                }
+            } else {
+                Button {
+                    Task { await viewModel.openNoteLockSetup(forNoteId: summary.id) }
+                } label: {
+                    Label("加锁", systemImage: "lock")
+                }
+            }
             Button {
                 Task { await viewModel.openSyncSheet(forNote: summary) }
             } label: {
                 Label("分享与同步", systemImage: "arrow.triangle.2.circlepath")
             }
-            Button {
-                Task { await viewModel.presentPdfShare(forSummary: summary) }
-            } label: {
-                Label("导出 PDF", systemImage: "doc.richtext")
-            }
-            Button {
-                Task { await viewModel.presentLongImageShare(forSummary: summary) }
-            } label: {
-                Label("导出长图", systemImage: "photo")
+            if !lockedEffective {
+                Button {
+                    Task { await viewModel.presentPdfShare(forSummary: summary) }
+                } label: {
+                    Label("导出 PDF", systemImage: "doc.richtext")
+                }
+                Button {
+                    Task { await viewModel.presentLongImageShare(forSummary: summary) }
+                } label: {
+                    Label("导出长图", systemImage: "photo")
+                }
             }
             Button {
                 viewModel.togglePin(summary)
@@ -502,10 +529,12 @@ public struct NoteListView: View {
             } label: {
                 Label(summary.favorite ? "取消星标" : "加星标", systemImage: summary.favorite ? "star.slash" : "star")
             }
-            Button {
-                viewModel.duplicateNote(summary)
-            } label: {
-                Label("创建副本", systemImage: "doc.on.doc")
+            if !lockedEffective {
+                Button {
+                    viewModel.duplicateNote(summary)
+                } label: {
+                    Label("创建副本", systemImage: "doc.on.doc")
+                }
             }
             Button {
                 viewModel.moveNoteOrder(summary, direction: -1)
@@ -568,10 +597,17 @@ private struct NoteSummaryRow: View {
                     .foregroundStyle(palette.textMuted)
             }
 
-            Text(summary.title.isEmpty ? "无标题" : summary.title)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                if summary.noteLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                Text(summary.title.isEmpty ? "无标题" : summary.title)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+            }
 
             if !summary.excerpt.isEmpty {
                 Text(summary.excerpt)
