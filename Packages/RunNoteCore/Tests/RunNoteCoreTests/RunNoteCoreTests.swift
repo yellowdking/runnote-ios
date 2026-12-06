@@ -359,10 +359,16 @@ final class RunNoteCoreTests: XCTestCase {
         XCTAssertTrue(scrubbed.contains("[已隐藏]"))
 
         XCTAssertTrue(SyncBridge.hasBuiltinRelay)
-        let relayUri = SyncBridge.unsealBuiltinRelayUri()
-        let parsedRelay = try SyncUri.parseRelayUri(relayUri)
-        XCTAssertFalse(parsedRelay.endpoint.isEmpty)
-        XCTAssertFalse(parsedRelay.spkiPins.isEmpty)
+        XCTAssertEqual(SyncBridge.unsealBuiltinRelayUri(), "")
+        let cnRelayUri = SyncBridge.unsealCnBuiltinRelayUri()
+        let parsedCnRelay = try SyncUri.parseRelayUri(cnRelayUri)
+        XCTAssertFalse(parsedCnRelay.endpoint.isEmpty)
+        XCTAssertFalse(parsedCnRelay.spkiPins.isEmpty)
+        if let cnHost = URL(string: parsedCnRelay.endpoint)?.host, !cnHost.isEmpty {
+            let scrubbedRelay = SyncBridge.redactSecrets("Relay error on \(parsedCnRelay.endpoint) (\(cnHost))")
+            XCTAssertFalse(scrubbedRelay.contains(cnHost))
+            XCTAssertTrue(scrubbedRelay.contains("[已隐藏]"))
+        }
     }
 
     // MARK: - 5. QR Encoder, Image Transcoder, LAN Fake-IP Filter & 3-Way Causal Merge

@@ -20,13 +20,13 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`3.4.2` / `30402`)
+        // 10a. Version & XcodeGen project metadata alignment (`3.4.3` / `30403`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "3.4.2")
+        XCTAssertEqual(verStr, "3.4.3")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.4.2""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30402""#))
+        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "3.4.3""#))
+        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "30403""#))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
@@ -352,13 +352,16 @@ extension RunNoteCoreTests {
         XCTAssertGreaterThan(restoredVault.stateEpoch, epoch0)
         XCTAssertEqual(try restoredVault.getNote(noteId: "synced-v300-note").title, "跨端安全清理测试")
 
-        // v3.1.0 CN official relay unsealing & passcode check + image resize/wrap round-trip
+        // v3.1.0 / v3.4.3 CN official relay unsealing & passcode check + default `.builtin` disabled
         let cnHost = ["62", "234", "66", "51"].joined(separator: ".")
         let cnCode = String([Character("1"), "0", "0", "1", "x", "x", "b", "o", "x"])
         let cnUri = SyncBridge.unsealCnBuiltinRelayUri()
         let defUri = SyncBridge.unsealBuiltinRelayUri()
+        XCTAssertEqual(defUri, "")
+        XCTAssertTrue(SyncBridge.hasBuiltinRelay)
         XCTAssertTrue(cnUri.hasPrefix("synctool://relay?v=1&u=https%3A%2F%2F\(cnHost)%3A36125"))
         XCTAssertNotEqual(cnUri, defUri)
+        XCTAssertFalse(SyncBridge.redactSecrets("connect \(cnHost):36125").contains(cnHost))
         XCTAssertTrue(SyncBridge.verifyCnRelayPasscode(cnCode))
         XCTAssertFalse(SyncBridge.verifyCnRelayPasscode("invalid"))
 
@@ -491,5 +494,91 @@ extension RunNoteCoreTests {
         let docHtml = NoteCodec.markdownToHtml(docBlockMd)
         XCTAssertTrue(docHtml.contains("data-doc-id=\"doc-test01\""))
         XCTAssertEqual(NoteCodec.htmlToMarkdown(docHtml), "前文\n\n![文档](doc://doc-test01)\n\n后文")
+
+        // v3.4.3 Default `builtin` OCR & Sync relay disabled (`默认不通，测试也不通`) + `builtin_cn` mode persistence
+        let defaultOcrCfg = OcrConfig()
+        XCTAssertEqual(defaultOcrCfg.mode, "builtin")
+        XCTAssertFalse(defaultOcrCfg.configured)
+        XCTAssertEqual(defaultOcrCfg.statusText, "官方中继")
+
+        let cnOcrCfg = OcrConfig(mode: "builtin_cn")
+        XCTAssertEqual(cnOcrCfg.mode, "builtin_cn")
+        XCTAssertEqual(cnOcrCfg.configured, OcrClient.hasBuiltinOcr)
+        XCTAssertEqual(cnOcrCfg.statusText, "真·官方中继")
+
+        let emptyCustomOcrCfg = OcrConfig(mode: "custom", host: "")
+        XCTAssertFalse(emptyCustomOcrCfg.configured)
+        XCTAssertEqual(emptyCustomOcrCfg.statusText, "未配置自定义中继")
+
+        let validCustomOcrCfg = OcrConfig(mode: "custom", host: "127.0.0.1", port: 18620)
+        XCTAssertTrue(validCustomOcrCfg.configured)
+        XCTAssertEqual(validCustomOcrCfg.statusText, "自定义中继")
+
+        let savedCnOcr = try restoredVault.saveOcrConfig(host: "", port: 18620, autoIndex: false, mode: "builtin_cn")
+        XCTAssertEqual(savedCnOcr.mode, "builtin_cn")
+        XCTAssertFalse(savedCnOcr.autoIndex)
+        XCTAssertTrue(savedCnOcr.configured)
+        XCTAssertEqual(try restoredVault.getConfig().ocr.mode, "builtin_cn")
+        let resetDefOcr = try restoredVault.saveOcrConfig(host: "", port: 18620, autoIndex: true, mode: "builtin")
+        XCTAssertEqual(resetDefOcr.mode, "builtin")
+        XCTAssertFalse(resetDefOcr.configured)
+
+        let ocrPingDefault = await OcrClient.ping(mode: "builtin")
+        XCTAssertFalse(ocrPingDefault.ok)
+        XCTAssertEqual(ocrPingDefault.error, "连接失败")
+        let ocrPingDefaultCfg = await OcrClient.ping(config: OcrConfig(mode: "builtin", host: "127.0.0.1", port: 18620))
+        XCTAssertFalse(ocrPingDefaultCfg.ok)
+        XCTAssertEqual(ocrPingDefaultCfg.error, "连接失败")
+        let ocrRecDefault = await OcrClient.recognize(imageBytes: Data([0x89, 0x50]), mime: "image/png", config: defaultOcrCfg)
+        XCTAssertFalse(ocrRecDefault.ok)
+        XCTAssertEqual(ocrRecDefault.error, "连接失败")
+        let ocrAutoDefault = await OcrClient.enqueueAutoIndex(imageBytes: Data([0x89, 0x50]), mime: "image/png", config: defaultOcrCfg)
+        XCTAssertFalse(ocrAutoDefault.ok)
+        XCTAssertEqual(ocrAutoDefault.error, "连接失败")
+        let ocrZonesDefault = await OcrClient.recognizeZonesBatch(
+            payloadBytes: Data("%PDF-1.7\n".utf8),
+            mime: "application/pdf",
+            config: defaultOcrCfg,
+            main: .defaultMain,
+            header: nil,
+            footer: nil
+        )
+        XCTAssertFalse(ocrZonesDefault.ok)
+        XCTAssertEqual(ocrZonesDefault.error, "连接失败")
+        let ocrCapsDefault = await OcrClient.fetchCapabilities(config: defaultOcrCfg)
+        XCTAssertTrue(ocrCapsDefault.isEmpty)
+
+        let defRelaySt = await bridge.getRelayStatus()
+        XCTAssertEqual(defRelaySt.mode, .builtin)
+        XCTAssertFalse(defRelaySt.configured)
+        XCTAssertTrue(defRelaySt.hasBuiltin)
+        XCTAssertEqual(defRelaySt.statusText, "官方中继")
+
+        let syncPingDefault = await bridge.ping()
+        XCTAssertFalse(syncPingDefault.ok)
+        XCTAssertEqual(syncPingDefault.error, "连接失败")
+
+        let useDefaultRes = await bridge.useDefaultRelay(deviceLabel: "测试设备")
+        XCTAssertTrue(useDefaultRes.ok)
+        XCTAssertEqual(useDefaultRes.latencyMs, 0)
+        XCTAssertEqual(useDefaultRes.statusText, "官方中继")
+
+        var pullBlockedErr = ""
+        do {
+            _ = try await bridge.pullAllInbox()
+        } catch {
+            pullBlockedErr = error.localizedDescription
+        }
+        XCTAssertEqual(pullBlockedErr, "连接失败")
+
+        var smartBlockedErr = ""
+        do {
+            _ = try await bridge.acceptSmartInput(
+                rawInput: "synctool://pair?r=ABCD2345&m=1&p=pair&v=1&u=https%3A%2F%2F127.0.0.1%3A54843&exp=1990000000#s=0123456789abcdef012345"
+            )
+        } catch {
+            smartBlockedErr = error.localizedDescription
+        }
+        XCTAssertEqual(smartBlockedErr, "连接失败")
     }
 }
