@@ -147,6 +147,8 @@ private struct QrCameraPreviewRepresentable: UIViewControllerRepresentable {
         var onCodeDetected: ((String) -> Void)?
         private let session = AVCaptureSession()
         private var previewLayer: AVCaptureVideoPreviewLayer?
+        private var videoDevice: AVCaptureDevice?
+        private var rotationCoordinator: AnyObject?
         private let sessionQueue = DispatchQueue(label: "com.yellowdking.runnote.qrscan")
         private var delivered = false
 
@@ -167,6 +169,45 @@ private struct QrCameraPreviewRepresentable: UIViewControllerRepresentable {
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
             previewLayer?.frame = view.bounds
+            updatePreviewOrientation()
+        }
+
+        override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+            super.viewWillTransition(to: size, with: coordinator)
+            coordinator.animate(alongsideTransition: { [weak self] _ in
+                guard let self else { return }
+                self.previewLayer?.frame = self.view.bounds
+                self.updatePreviewOrientation()
+            })
+        }
+
+        private func updatePreviewOrientation() {
+            guard let connection = previewLayer?.connection else { return }
+            if #available(iOS 17.0, *),
+               let device = videoDevice {
+                let coord: AVCaptureDevice.RotationCoordinator
+                if let existing = rotationCoordinator as? AVCaptureDevice.RotationCoordinator {
+                    coord = existing
+                } else {
+                    let created = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+                    rotationCoordinator = created
+                    coord = created
+                }
+                let angle = coord.videoRotationAngleForHorizonLevelPreview
+                if connection.isVideoRotationAngleSupported(angle) {
+                    connection.videoRotationAngle = angle
+                }
+            } else if connection.isVideoOrientationSupported {
+                let io = view.window?.windowScene?.interfaceOrientation ?? .portrait
+                let target: AVCaptureVideoOrientation
+                switch io {
+                case .landscapeLeft: target = .landscapeLeft
+                case .landscapeRight: target = .landscapeRight
+                case .portraitUpsideDown: target = .portraitUpsideDown
+                default: target = .portrait
+                }
+                connection.videoOrientation = target
+            }
         }
 
         override func viewWillAppear(_ animated: Bool) {
@@ -194,6 +235,10 @@ private struct QrCameraPreviewRepresentable: UIViewControllerRepresentable {
                 return
             }
             session.addInput(input)
+            DispatchQueue.main.async { [weak self] in
+                self?.videoDevice = device
+                self?.updatePreviewOrientation()
+            }
 
             let output = AVCaptureMetadataOutput()
             guard session.canAddOutput(output) else { return }

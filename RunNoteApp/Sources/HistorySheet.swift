@@ -264,8 +264,11 @@ private struct HistoryVersionPreviewSheet: View {
     private var textPreviewContent: some View {
         let mdRaw = record.note.content["markdown"]?.stringValue
         let htmlRaw = record.note.content["html"]?.stringValue ?? ""
-        let resolvedMd = (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+        let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
+            (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+        )
         let embeds = NoteCodec.extractTextEmbeds(content: record.note.content, markdown: resolvedMd)
+        let diagrams = NoteCodec.extractLinkedDiagrams(content: record.note.content)
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -300,6 +303,16 @@ private struct HistoryVersionPreviewSheet: View {
                     onPreviewAsset: { previewAssetId = $0 },
                     onToggleTodoLine: { _ in }
                 )
+
+                if !diagrams.isEmpty {
+                    TextLinkedDiagramsSection(
+                        diagrams: diagrams,
+                        vault: viewModel.vault,
+                        editable: false,
+                        onOpenDiagram: { _ in },
+                        onRemoveDiagram: { _ in }
+                    )
+                }
             }
             .padding(18)
         }

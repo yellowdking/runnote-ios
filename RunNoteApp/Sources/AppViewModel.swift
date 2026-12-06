@@ -13,7 +13,13 @@ public final class AppViewModel: ObservableObject {
     @Published public var isInitializing: Bool = true
     @Published public var initErrorMessage: String?
     @Published public var vaultStatus: VaultStatus
-    @Published public var config: AppConfig = AppConfig()
+    @Published public var config: AppConfig = AppConfig() {
+        didSet {
+            if config.theme != oldValue.theme {
+                PrivacyCurtainWindowManager.shared.update(visible: isPrivacyCurtainVisible, theme: config.theme)
+            }
+        }
+    }
 
     @Published public var notes: [NoteSummary] = []
     @Published public var activeNote: Note?
@@ -34,7 +40,11 @@ public final class AppViewModel: ObservableObject {
     @Published public var syncShareNote: NoteSummary?
     @Published public var historyTargetNoteId: String?
     @Published public var shareSheetPayload: ActivityShareItem?
-    @Published public var isPrivacyCurtainVisible: Bool = false
+    @Published public var isPrivacyCurtainVisible: Bool = false {
+        didSet {
+            PrivacyCurtainWindowManager.shared.update(visible: isPrivacyCurtainVisible, theme: config.theme)
+        }
+    }
 
     private var activeEditorFlushToken: UUID?
     private var activeEditorFlushHandler: (() async -> Void)?
@@ -84,8 +94,24 @@ public final class AppViewModel: ObservableObject {
     }
 
     public static func cleanupTemporaryExports() {
-        let dir = exportsTempDir
-        try? FileManager.default.removeItem(at: dir)
+        let fm = FileManager.default
+        let baseTmp = fm.temporaryDirectory
+        try? fm.removeItem(at: exportsTempDir)
+        try? fm.removeItem(at: baseTmp.appendingPathComponent("runnote_doc_share", isDirectory: true))
+        guard let entries = try? fm.contentsOfDirectory(at: baseTmp, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in entries {
+            let name = url.lastPathComponent
+            let shouldSweep = name == "runnote_doc_share"
+                || (name.hasPrefix("runnote_") && name.hasSuffix(".gif"))
+                || name.hasPrefix("rn_vid_")
+                || name.hasPrefix("probe_")
+                || name.hasPrefix("rec_")
+            if shouldSweep {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     public func showToast(_ message: String) {
@@ -354,9 +380,10 @@ public final class AppViewModel: ObservableObject {
                 let pulled = await syncBridge.handleSceneDidBecomeActive()
                 if !pulled.isEmpty {
                     refreshNotes()
-                    if let currentId = activeNote?.id, let refreshed = try? vault.getNote(noteId: currentId) {
-                        activeNote = refreshed
-                    }
+                    let affected = Set(pulled.flatMap { res in
+                        [res.note.id, res.conflictCopy?.id].compactMap { $0 }
+                    })
+                    reloadActiveNoteIfAffected(updatedIds: affected)
                     showToast("已同步 \(pulled.count) 篇笔记")
                 }
                 await refreshInboxSilently()
@@ -391,6 +418,28 @@ public final class AppViewModel: ObservableObject {
             favoriteOnly: trashedOnly ? false : favoriteOnly
         )) ?? []
         notes = fetched
+    }
+
+    public func reloadActiveNoteIfAffected(updatedIds: Set<String>) {
+        guard vaultStatus.unlocked,
+              !updatedIds.isEmpty,
+              let currentId = activeNote?.id,
+              updatedIds.contains(currentId) else {
+            return
+        }
+        guard let refreshed = try? vault.getNote(noteId: currentId) else {
+            clearEditorFlushHandler()
+            activeNote = nil
+            selectedNoteId = nil
+            return
+        }
+        if refreshed.trashed && !trashedOnly {
+            clearEditorFlushHandler()
+            activeNote = nil
+            selectedNoteId = nil
+        } else {
+            activeNote = refreshed
+        }
     }
 
     public func openNote(id: String) async {
@@ -529,6 +578,10 @@ public final class AppViewModel: ObservableObject {
         if (try? vault.deleteNotebook(notebookId: id)) != nil {
             if selectedNotebookId == id {
                 selectedNotebookId = nil
+            }
+            if let curId = activeNote?.id, activeNote?.notebookId == id,
+               let refreshed = try? vault.getNote(noteId: curId) {
+                activeNote = refreshed
             }
             refreshNotes()
         }

@@ -45,6 +45,7 @@ public struct NotePresenterSheet: View {
         self._canvasController = StateObject(
             wrappedValue: WebCanvasBridgeController(note: note, readOnly: true)
         )
+        self._activeTool = State(initialValue: note.type == "voice" ? "browse" : "pen")
     }
 
     public var body: some View {
@@ -190,7 +191,9 @@ public struct NotePresenterSheet: View {
     private var lockedTextBody: some View {
         let mdRaw = note.content["markdown"]?.stringValue
         let htmlRaw = note.content["html"]?.stringValue ?? ""
-        let resolvedMd = (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+        let resolvedMd = NoteCodec.stripLegacyDiagramFooterMarkdown(
+            (mdRaw?.isEmpty == false) ? mdRaw! : NoteCodec.htmlToMarkdown(htmlRaw)
+        )
         let embeds = NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd)
         let diagrams = NoteCodec.extractLinkedDiagrams(content: note.content)
 

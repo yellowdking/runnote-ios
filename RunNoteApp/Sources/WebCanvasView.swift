@@ -280,10 +280,15 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     }
 
     public func saveMetadataUpdate(_ updated: Note) {
-        currentNote = updated
+        var toSave = updated
+        if titleDirty && titleDraft != toSave.title {
+            toSave.title = titleDraft
+            titleDirty = false
+        }
+        currentNote = toSave
         guard !readOnly, !isDeleted, let vm = viewModel, vm.vaultStatus.unlocked else { return }
-        if vm.saveNote(updated, skipAutoHistory: true) != nil {
-            if let latest = try? vm.vault.getNote(noteId: updated.id) {
+        if vm.saveNote(toSave, skipAutoHistory: true) != nil {
+            if let latest = try? vm.vault.getNote(noteId: toSave.id) {
                 currentNote = latest
             }
             saveStatus = "已保存"
@@ -635,7 +640,21 @@ public struct WebCanvasEditorScreen: View {
                 controller.currentNote = nextNote
                 title = nextNote.title
                 controller.titleDraft = nextNote.title
+                controller.titleDirty = false
                 controller.mountNoteIfReady()
+            } else {
+                // Sync in-place metadata without remounting WKWebView
+                controller.currentNote.pinned = nextNote.pinned
+                controller.currentNote.favorite = nextNote.favorite
+                controller.currentNote.notebookId = nextNote.notebookId
+                controller.currentNote.tags = nextNote.tags
+                controller.currentNote.trashed = nextNote.trashed
+                controller.currentNote.trashedAt = nextNote.trashedAt
+                controller.currentNote.syncMeta = nextNote.syncMeta
+                if !controller.titleDirty && title != nextNote.title {
+                    title = nextNote.title
+                    controller.titleDraft = nextNote.title
+                }
             }
         }
         .sheet(isPresented: $showMetaSheet) {

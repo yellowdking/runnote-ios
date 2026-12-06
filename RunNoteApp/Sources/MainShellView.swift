@@ -1,5 +1,64 @@
 import RunNoteCore
 import SwiftUI
+import UIKit
+
+@MainActor
+final class PrivacyCurtainWindowManager {
+    static let shared = PrivacyCurtainWindowManager()
+    private var overlayWindow: UIWindow?
+    private var hostingController: UIHostingController<PrivacyCurtainView>?
+
+    func update(visible: Bool, theme: String) {
+        let palette = theme == "dark" ? RunNotePalette.inkJadeDark : RunNotePalette.celadonLight
+        if visible {
+            if overlayWindow == nil,
+               let scene = UIApplication.shared.connectedScenes
+                   .compactMap({ $0 as? UIWindowScene })
+                   .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
+                   ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                let win = UIWindow(windowScene: scene)
+                win.windowLevel = .alert + 1
+                win.backgroundColor = .clear
+                let host = UIHostingController(rootView: PrivacyCurtainView(palette: palette))
+                host.view.backgroundColor = .clear
+                win.rootViewController = host
+                self.hostingController = host
+                self.overlayWindow = win
+            } else {
+                hostingController?.rootView = PrivacyCurtainView(palette: palette)
+            }
+            overlayWindow?.isUserInteractionEnabled = true
+            overlayWindow?.isHidden = false
+        } else {
+            overlayWindow?.isUserInteractionEnabled = false
+            overlayWindow?.isHidden = true
+        }
+    }
+}
+
+struct PrivacyCurtainView: View {
+    let palette: RunNotePalette
+
+    var body: some View {
+        ZStack {
+            palette.bgApp.ignoresSafeArea()
+            VStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                        .fill(palette.accentSoft)
+                        .frame(width: 54, height: 54)
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                Text("润记")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
 
 private struct IdentifiableNoteId: Identifiable {
     let id: String
@@ -43,24 +102,9 @@ public struct MainShellView: View {
             }
 
             if viewModel.isPrivacyCurtainVisible {
-                ZStack {
-                    palette.bgApp.ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                                .fill(palette.accentSoft)
-                                .frame(width: 54, height: 54)
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                        }
-                        Text("润记")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                    }
-                }
-                .zIndex(200)
-                .allowsHitTesting(true)
+                PrivacyCurtainView(palette: palette)
+                    .zIndex(200)
+                    .allowsHitTesting(true)
             }
 
             if let toast = viewModel.toastMessage {
@@ -103,6 +147,15 @@ public struct MainShellView: View {
         }
         .sheet(item: $viewModel.shareSheetPayload) { item in
             ActivityShareSheet(items: item.items)
+        }
+        .onAppear {
+            PrivacyCurtainWindowManager.shared.update(
+                visible: viewModel.isPrivacyCurtainVisible,
+                theme: viewModel.config.theme
+            )
+        }
+        .onChange(of: viewModel.isPrivacyCurtainVisible) { visible in
+            PrivacyCurtainWindowManager.shared.update(visible: visible, theme: viewModel.config.theme)
         }
         .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
             if !unlocked {
