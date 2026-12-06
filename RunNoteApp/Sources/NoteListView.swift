@@ -101,11 +101,28 @@ public struct NoteListView: View {
                                         .background(palette.accent, in: Capsule())
                                 }
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(palette.bgInset, in: Capsule())
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(palette.bgInset, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await viewModel.openKnowledgeGraph() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "circle.hexagongrid")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                            Text("图谱")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(palette.bgInset, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
                         ForEach(viewModel.config.notebooks) { nb in
                             let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == nb.id
@@ -310,6 +327,14 @@ public struct NoteListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await viewModel.openKnowledgeGraph() }
+                } label: {
+                    Image(systemName: "circle.hexagongrid")
+                        .font(.system(size: 15, weight: .medium))
+                }
+                .accessibilityLabel("图谱")
+
                 Button {
                     Task { await viewModel.openTodoBoard() }
                 } label: {

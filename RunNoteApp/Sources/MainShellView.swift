@@ -152,6 +152,11 @@ public struct MainShellView: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $viewModel.showKnowledgeGraphSheet) {
+            KnowledgeGraphSheetView()
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
         .sheet(isPresented: $viewModel.showSearchSheet) {
             SearchSheet()
                 .environmentObject(viewModel)
@@ -188,6 +193,7 @@ public struct MainShellView: View {
             if !unlocked {
                 viewModel.showQuickCaptureSheet = false
                 viewModel.showTodoBoardSheet = false
+                viewModel.showKnowledgeGraphSheet = false
                 viewModel.historyTargetNoteId = nil
                 viewModel.showSyncSheet = false
                 viewModel.showSearchSheet = false
@@ -251,6 +257,22 @@ public struct MainShellView: View {
                                             .frame(minWidth: 16, minHeight: 16)
                                             .background(palette.accent, in: Capsule())
                                     }
+                                }
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(palette.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task { await viewModel.openKnowledgeGraph() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "circle.hexagongrid")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text("图谱")
+                                        .font(.system(size: 13, weight: .semibold))
                                 }
                                 .foregroundStyle(palette.accent)
                                 .padding(.horizontal, 14)
