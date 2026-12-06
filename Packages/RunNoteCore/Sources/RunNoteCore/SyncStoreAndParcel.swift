@@ -33,6 +33,7 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
     var deviceLastTransferAt: [String: Int64] = [:]
     var deviceLabelUpdatedAt: [String: Int64] = [:]
     var transferActivityMigrated: Bool = false
+    var peerKnownAssets: [String: [String]] = [:]
 
     init() {}
 
@@ -41,6 +42,7 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
         case replayWatermarkTs, pendingTokenDeletes, relays, devices, seenMsgs
         case sealedManifestCache, sealedCheckpoints
         case deviceLastTransferAt, deviceLabelUpdatedAt, transferActivityMigrated
+        case peerKnownAssets
     }
 
     init(from decoder: Decoder) throws {
@@ -60,6 +62,7 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
         self.deviceLastTransferAt = (try? c.decodeIfPresent([String: Int64].self, forKey: .deviceLastTransferAt)) ?? [:]
         self.deviceLabelUpdatedAt = (try? c.decodeIfPresent([String: Int64].self, forKey: .deviceLabelUpdatedAt)) ?? [:]
         self.transferActivityMigrated = (try? c.decodeIfPresent(Bool.self, forKey: .transferActivityMigrated)) ?? false
+        self.peerKnownAssets = (try? c.decodeIfPresent([String: [String]].self, forKey: .peerKnownAssets)) ?? [:]
     }
 }
 
@@ -244,6 +247,7 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
         try ensureLoaded()
         let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         state.devices.removeValue(forKey: key)
+        state.peerKnownAssets.removeValue(forKey: key)
         try persist()
     }
 
@@ -529,12 +533,41 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
         return expired.sorted()
     }
 
+    static let maxKnownAssetsPerPeer: Int = 2000
+
+    func getPeerKnownAssets(deviceId: String) throws -> Set<String> {
+        try ensureLoaded()
+        let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return [] }
+        return Set(SyncPeerInfo.sanitizeAssetIds(state.peerKnownAssets[key] ?? []))
+    }
+
+    func recordPeerKnownAssets(deviceId: String, assetIds: [String]) throws {
+        try ensureLoaded()
+        let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let incoming = SyncPeerInfo.sanitizeAssetIds(assetIds)
+        guard !key.isEmpty, !incoming.isEmpty else { return }
+
+        let incomingSet = Set(incoming)
+        let prev = SyncPeerInfo.sanitizeAssetIds(state.peerKnownAssets[key] ?? [])
+        let retainedPrev = prev.filter { !incomingSet.contains($0) }
+        var combined = retainedPrev + incoming
+        if combined.count > Self.maxKnownAssetsPerPeer {
+            combined = Array(combined.suffix(Self.maxKnownAssetsPerPeer))
+        }
+        if combined != state.peerKnownAssets[key] {
+            state.peerKnownAssets[key] = combined
+            try persist()
+        }
+    }
+
     func clearDeviceActivityMeta(_ deviceId: String) throws {
         try ensureLoaded()
         let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let r1 = state.deviceLastTransferAt.removeValue(forKey: key) != nil
         let r2 = state.deviceLabelUpdatedAt.removeValue(forKey: key) != nil
-        if r1 || r2 {
+        let r3 = state.peerKnownAssets.removeValue(forKey: key) != nil
+        if r1 || r2 || r3 {
             try persist()
         }
     }
@@ -542,7 +575,144 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
 
 // MARK: - `runnote.note.v2` & `runnote.profile.v1` Parcel Codec
 
+public struct ParcelAssetMeta: Codable, Sendable, Equatable {
+    public var assetId: String
+    public var sha256: String
+    public var mime: String
+    public var fileName: String
+
+    public init(
+        assetId: String,
+        sha256: String,
+        mime: String = "application/octet-stream",
+        fileName: String = ""
+    ) {
+        self.assetId = assetId
+        self.sha256 = sha256
+        self.mime = mime
+        self.fileName = fileName
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case assetId, sha256, mime, fileName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.assetId = (try? c.decodeIfPresent(String.self, forKey: .assetId)) ?? ""
+        self.sha256 = (try? c.decodeIfPresent(String.self, forKey: .sha256)) ?? self.assetId
+        self.mime = (try? c.decodeIfPresent(String.self, forKey: .mime)) ?? "application/octet-stream"
+        self.fileName = (try? c.decodeIfPresent(String.self, forKey: .fileName)) ?? ""
+    }
+}
+
+public struct NoteParcelInlineMeta: Codable, Sendable, Equatable {
+    public var schemaVersion: Int
+    public var format: Int
+    public var noteId: String
+    public var title: String
+    public var noteType: String
+    public var rev: Int
+    public var contentHash: String
+    public var localContentHash: String
+    public var baseHash: String
+    public var sortOrder: Double
+    public var originDeviceId: String
+    public var originPlatform: String
+    public var updatedAt: String
+    public var assetCount: Int
+    public var assets: [ParcelAssetMeta]
+    public var ocrText: String
+    public var ocrAssetIds: [String]
+    public var allAssetIds: [String]
+    public var reusedAssetIds: [String]
+    public var incremental: Bool
+
+    public init(
+        schemaVersion: Int = 2,
+        format: Int = 2,
+        noteId: String = "",
+        title: String = "未命名笔记",
+        noteType: String = "text",
+        rev: Int = 1,
+        contentHash: String = "",
+        localContentHash: String = "",
+        baseHash: String = "",
+        sortOrder: Double = 0.0,
+        originDeviceId: String = "",
+        originPlatform: String = "ios",
+        updatedAt: String = "",
+        assetCount: Int = 0,
+        assets: [ParcelAssetMeta] = [],
+        ocrText: String = "",
+        ocrAssetIds: [String] = [],
+        allAssetIds: [String] = [],
+        reusedAssetIds: [String] = [],
+        incremental: Bool = false
+    ) {
+        self.schemaVersion = schemaVersion
+        self.format = format
+        self.noteId = noteId
+        self.title = title
+        self.noteType = noteType
+        self.rev = rev
+        self.contentHash = contentHash
+        self.localContentHash = localContentHash
+        self.baseHash = baseHash
+        self.sortOrder = sortOrder
+        self.originDeviceId = originDeviceId
+        self.originPlatform = originPlatform
+        self.updatedAt = updatedAt
+        self.assetCount = assetCount
+        self.assets = assets
+        self.ocrText = ocrText
+        self.ocrAssetIds = ocrAssetIds
+        self.allAssetIds = SyncPeerInfo.sanitizeAssetIds(allAssetIds)
+        self.reusedAssetIds = SyncPeerInfo.sanitizeAssetIds(reusedAssetIds)
+        self.incremental = incremental
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, format, noteId, title, noteType, rev
+        case contentHash, localContentHash, baseHash, sortOrder
+        case originDeviceId, originPlatform, updatedAt
+        case assetCount, assets, ocrText, ocrAssetIds
+        case allAssetIds, reusedAssetIds, incremental
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 2
+        self.format = (try? c.decodeIfPresent(Int.self, forKey: .format)) ?? 2
+        self.noteId = (try? c.decodeIfPresent(String.self, forKey: .noteId)) ?? ""
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "未命名笔记"
+        self.noteType = (try? c.decodeIfPresent(String.self, forKey: .noteType)) ?? "text"
+        self.rev = max(1, (try? c.decodeIfPresent(Int.self, forKey: .rev)) ?? 1)
+        self.contentHash = (try? c.decodeIfPresent(String.self, forKey: .contentHash)) ?? ""
+        self.localContentHash = (try? c.decodeIfPresent(String.self, forKey: .localContentHash)) ?? ""
+        self.baseHash = (try? c.decodeIfPresent(String.self, forKey: .baseHash)) ?? ""
+        self.sortOrder = (try? c.decodeIfPresent(Double.self, forKey: .sortOrder)) ?? 0.0
+        self.originDeviceId = (try? c.decodeIfPresent(String.self, forKey: .originDeviceId)) ?? ""
+        self.originPlatform = (try? c.decodeIfPresent(String.self, forKey: .originPlatform)) ?? "ios"
+        self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+        let decodedAssets = (try? c.decodeIfPresent([ParcelAssetMeta].self, forKey: .assets)) ?? []
+        self.assets = decodedAssets
+        self.assetCount = (try? c.decodeIfPresent(Int.self, forKey: .assetCount)) ?? decodedAssets.count
+        self.ocrText = (try? c.decodeIfPresent(String.self, forKey: .ocrText)) ?? ""
+        self.ocrAssetIds = (try? c.decodeIfPresent([String].self, forKey: .ocrAssetIds)) ?? []
+        self.allAssetIds = SyncPeerInfo.sanitizeAssetIds(
+            (try? c.decodeIfPresent([String].self, forKey: .allAssetIds)) ?? []
+        )
+        self.reusedAssetIds = SyncPeerInfo.sanitizeAssetIds(
+            (try? c.decodeIfPresent([String].self, forKey: .reusedAssetIds)) ?? []
+        )
+        self.incremental = (try? c.decodeIfPresent(Bool.self, forKey: .incremental)) ?? false
+    }
+}
+
 internal enum NoteParcelCodec {
+    typealias ParcelAssetMeta = RunNoteCore.ParcelAssetMeta
+    typealias NoteParcelInlineMeta = RunNoteCore.NoteParcelInlineMeta
     static let appId = "com.yellowdking.runnote"
     static let schema = "runnote.note.v2"
     static let profileSchema = "runnote.profile.v1"
@@ -570,33 +740,6 @@ internal enum NoteParcelCodec {
     private static let assetIdRegex = try! NSRegularExpression(pattern: #"^[a-f0-9]{64}$"#, options: [.caseInsensitive])
     private static let htmlAssetRegex = try! NSRegularExpression(pattern: #"data-asset-id=["']([a-f0-9]{64})["']"#, options: [.caseInsensitive])
     private static let mdAssetRegex = try! NSRegularExpression(pattern: #"asset://([a-f0-9]{64})"#, options: [.caseInsensitive])
-
-    struct ParcelAssetMeta: Codable, Sendable, Equatable {
-        var assetId: String
-        var sha256: String
-        var mime: String = "application/octet-stream"
-        var fileName: String = ""
-    }
-
-    struct NoteParcelInlineMeta: Codable, Sendable, Equatable {
-        var schemaVersion: Int = 2
-        var format: Int = 2
-        var noteId: String = ""
-        var title: String = "未命名笔记"
-        var noteType: String = "text"
-        var rev: Int = 1
-        var contentHash: String = ""
-        var localContentHash: String = ""
-        var baseHash: String = ""
-        var sortOrder: Double = 0.0
-        var originDeviceId: String = ""
-        var originPlatform: String = "ios"
-        var updatedAt: String = ""
-        var assetCount: Int = 0
-        var assets: [ParcelAssetMeta] = []
-        var ocrText: String = ""
-        var ocrAssetIds: [String] = []
-    }
 
     static func mimeToExt(_ mime: String) -> String {
         switch mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -717,17 +860,49 @@ internal enum NoteParcelCodec {
         return copy
     }
 
-    static func encodeParcel(note: Note, ocrText: String, originDeviceId: String, vault: VaultManager) throws -> (ParcelInput, NoteParcelInlineMeta) {
+    static func knownAssetIdsForPeer(
+        note: Note,
+        peerId: String,
+        extraKnown: Set<String> = []
+    ) -> Set<String> {
+        var out = Set(SyncPeerInfo.sanitizeAssetIds(Array(extraKnown)))
+        let cleanPeer = peerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanPeer.isEmpty else { return out }
+        for (pid, rec) in note.syncMeta.peers where pid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanPeer {
+            for aid in SyncPeerInfo.sanitizeAssetIds(rec.syncedAssetIds) {
+                out.insert(aid)
+            }
+        }
+        return out
+    }
+
+    static func encodeParcel(
+        note: Note,
+        ocrText: String,
+        originDeviceId: String,
+        vault: VaultManager,
+        targetPeerId: String = "",
+        knownAssetIds: Set<String> = []
+    ) throws -> (ParcelInput, NoteParcelInlineMeta) {
         let exportNote = normalizeNoteForExport(note)
         let noteJsonBytes = Data(try exportNote.toJSONValue().toJSONString().utf8)
+        let effectiveKnown = knownAssetIdsForPeer(note: note, peerId: targetPeerId, extraKnown: knownAssetIds)
 
         var blobs: [BlobInput] = [
             BlobInput.fromData(noteJsonBytes, name: "note.json", role: "note", mime: "application/json")
         ]
         var assetMetas: [ParcelAssetMeta] = []
+        var allAssetIds: [String] = []
+        var reusedAssetIds: [String] = []
         let assetIds = collectNoteAssetIds(exportNote)
         for (idx, aid) in assetIds.enumerated() {
+            if effectiveKnown.contains(aid) && vault.hasAsset(aid) {
+                allAssetIds.append(aid)
+                reusedAssetIds.append(aid)
+                continue
+            }
             guard let (rawBytes, mime) = try? vault.getAssetBytes(assetId: aid) else { continue }
+            allAssetIds.append(aid)
             let cleanMime = mime.isEmpty ? "application/octet-stream" : mime
             let fname = "asset_\(idx)_\(aid.prefix(12))\(mimeToExt(cleanMime))"
             blobs.append(BlobInput.fromData(rawBytes, name: fname, role: "asset", mime: cleanMime))
@@ -754,7 +929,10 @@ internal enum NoteParcelCodec {
             assetCount: assetMetas.count,
             assets: assetMetas,
             ocrText: String(ocrText.prefix(4000)),
-            ocrAssetIds: note.syncMeta.ocrAssetIds
+            ocrAssetIds: note.syncMeta.ocrAssetIds,
+            allAssetIds: allAssetIds,
+            reusedAssetIds: reusedAssetIds,
+            incremental: !reusedAssetIds.isEmpty
         )
 
         let metaData = try JSONEncoder().encode(inlineMeta)
@@ -854,6 +1032,14 @@ internal enum NoteParcelCodec {
             ? inlineMeta.originPlatform
             : (sender.platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let candidateAssets = SyncPeerInfo.sanitizeAssetIds(
+            inlineMeta.allAssetIds
+                + inlineMeta.reusedAssetIds
+                + collectNoteAssetIds(finalNote)
+                + Array(savedAssets.keys)
+        )
+        let locallyPresentAssets = candidateAssets.filter { vault.hasAsset($0) }
+
         return try vault.applyIncomingSyncNote(
             incomingNote: finalNote,
             senderId: senderId,
@@ -863,7 +1049,8 @@ internal enum NoteParcelCodec {
             incomingContentHash: inlineMeta.contentHash,
             incomingBaseHash: inlineMeta.baseHash,
             incomingOcrText: inlineMeta.ocrText,
-            incomingOcrAssetIds: inlineMeta.ocrAssetIds
+            incomingOcrAssetIds: inlineMeta.ocrAssetIds,
+            incomingSyncedAssetIds: locallyPresentAssets
         )
     }
 }
