@@ -315,8 +315,13 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             ) as? String,
                let parsed = try? JSONValue.parseJSONString(raw),
                let contentObj = parsed["content"]?.objectValue {
-                if contentObj != noteToSave.content {
-                    noteToSave.content = contentObj
+                let mergedContent = NoteLinkGraphEngine.mergePreservingNodeLinks(
+                    existingContent: noteToSave.content,
+                    incomingCanvasContent: contentObj,
+                    noteType: noteToSave.type
+                )
+                if mergedContent != noteToSave.content {
+                    noteToSave.content = mergedContent
                     shouldSave = true
                 }
             }
@@ -375,7 +380,11 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
             }
             vm.recordUserActivity()
             currentNote.title = titleDraft
-            currentNote.content = contentObj
+            currentNote.content = NoteLinkGraphEngine.mergePreservingNodeLinks(
+                existingContent: currentNote.content,
+                incomingCanvasContent: contentObj,
+                noteType: currentNote.type
+            )
             titleDirty = false
             if vm.saveNote(currentNote) != nil {
                 if let latest = try? vm.vault.getNote(noteId: currentNote.id) {
@@ -583,11 +592,14 @@ public struct WebCanvasEditorScreen: View {
     public let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @StateObject private var controller: WebCanvasBridgeController
     @State private var title: String
     @State private var showMetaSheet: Bool = false
+    @State private var showNodeMountSheet: Bool = false
     @State private var showPresenter: Bool = false
+    @State private var backlinks: [NoteRelationItem] = []
     @State private var canvasOcrBusy: Bool = false
     @State private var canvasOcrDraft: OcrDraftPayload?
     @State private var titleDebounceTask: Task<Void, Never>?
@@ -611,6 +623,13 @@ public struct WebCanvasEditorScreen: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.bgSurface)
+
+            BacklinksFooterBar(backlinks: backlinks) { targetNoteId in
+                Task {
+                    await controller.flushNow()
+                    await viewModel.openNote(id: targetNoteId)
+                }
+            }
         }
         .background(palette.bgApp)
         .background(InteractivePopDisabler())
@@ -620,6 +639,7 @@ public struct WebCanvasEditorScreen: View {
             viewModel.registerEditorFlushHandler(token: controller.flushToken) { [weak controller] in
                 await controller?.flushNow()
             }
+            refreshBacklinks()
         }
         .onDisappear {
             titleDebounceTask?.cancel()
@@ -634,16 +654,17 @@ public struct WebCanvasEditorScreen: View {
         }
         .onChange(of: viewModel.activeNote) { nextNote in
             guard let nextNote, nextNote.id == controller.currentNote.id else { return }
-            // When restored from HistorySheet or pulled by remote sync, remount updated content in WebCanvas
-            if nextNote.syncMeta.rev != controller.currentNote.syncMeta.rev ||
-                nextNote.content != controller.currentNote.content {
+            let curCanvasOnly = NoteLinkGraphEngine.strippingNodeLinks(controller.currentNote.content)
+            let nextCanvasOnly = NoteLinkGraphEngine.strippingNodeLinks(nextNote.content)
+            // When restored from HistorySheet or pulled by remote sync, remount updated canvas geometry in WebCanvas
+            if nextCanvasOnly != curCanvasOnly {
                 controller.currentNote = nextNote
                 title = nextNote.title
                 controller.titleDraft = nextNote.title
                 controller.titleDirty = false
                 controller.mountNoteIfReady()
             } else {
-                // Sync in-place metadata without remounting WKWebView
+                // Sync in-place metadata & nodeLinks without remounting WKWebView
                 controller.currentNote.pinned = nextNote.pinned
                 controller.currentNote.favorite = nextNote.favorite
                 controller.currentNote.notebookId = nextNote.notebookId
@@ -651,11 +672,38 @@ public struct WebCanvasEditorScreen: View {
                 controller.currentNote.trashed = nextNote.trashed
                 controller.currentNote.trashedAt = nextNote.trashedAt
                 controller.currentNote.syncMeta = nextNote.syncMeta
+                controller.currentNote.content = nextNote.content
                 if !controller.titleDirty && title != nextNote.title {
                     title = nextNote.title
                     controller.titleDraft = nextNote.title
                 }
             }
+            refreshBacklinks()
+        }
+        .onChange(of: viewModel.notes) { _ in
+            refreshBacklinks()
+        }
+        .sheet(isPresented: $showNodeMountSheet) {
+            DiagramNodeMountSheet(
+                diagramNote: $controller.currentNote,
+                vault: viewModel.vault,
+                onDiagramUpdated: { updated in
+                    controller.currentNote = updated
+                    if viewModel.activeNote?.id == updated.id {
+                        viewModel.activeNote = updated
+                    }
+                    viewModel.refreshNotes()
+                    viewModel.autoPushNoteIfConfigured(noteId: updated.id)
+                    refreshBacklinks()
+                },
+                onJumpToNote: { targetId in
+                    Task {
+                        await controller.flushNow()
+                        await viewModel.openNote(id: targetId)
+                    }
+                }
+            )
+            .environment(\.runPalette, palette)
         }
         .sheet(isPresented: $showMetaSheet) {
             EditorMetaSheetView(
@@ -748,6 +796,29 @@ public struct WebCanvasEditorScreen: View {
 
             Spacer(minLength: 4)
 
+            if controller.currentNote.type == "topology" || controller.currentNote.type == "mindmap" {
+                Button {
+                    Task {
+                        await controller.flushNow()
+                        showNodeMountSheet = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link.badge.plus")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("挂载笔记")
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(palette.accentSoft, in: Capsule())
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+            }
+
             if controller.currentNote.type == "sketch" {
                 Button {
                     runCanvasOcr()
@@ -784,16 +855,18 @@ public struct WebCanvasEditorScreen: View {
                     .frame(width: 28, height: 28)
             }
 
-            Button {
-                Task {
-                    await controller.flushNow()
-                    showPresenter = true
+            if horizontalSizeClass == .regular || controller.currentNote.type == "sketch" {
+                Button {
+                    Task {
+                        await controller.flushNow()
+                        showPresenter = true
+                    }
+                } label: {
+                    Image(systemName: "play.rectangle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 28, height: 28)
                 }
-            } label: {
-                Image(systemName: "play.rectangle")
-                    .font(.system(size: 14))
-                    .foregroundStyle(palette.textPrimary)
-                    .frame(width: 28, height: 28)
             }
 
             Button {
@@ -811,6 +884,26 @@ public struct WebCanvasEditorScreen: View {
             }
 
             Menu {
+                if controller.currentNote.type == "topology" || controller.currentNote.type == "mindmap" {
+                    Button {
+                        Task {
+                            await controller.flushNow()
+                            showNodeMountSheet = true
+                        }
+                    } label: {
+                        Label("挂载笔记", systemImage: "link.badge.plus")
+                    }
+                }
+
+                Button {
+                    Task {
+                        await controller.flushNow()
+                        showPresenter = true
+                    }
+                } label: {
+                    Label("演示模式", systemImage: "play.rectangle")
+                }
+
                 Button {
                     runCanvasOcr()
                 } label: {
@@ -923,6 +1016,17 @@ public struct WebCanvasEditorScreen: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(palette.bgApp)
+    }
+
+    private func refreshBacklinks() {
+        guard viewModel.vaultStatus.unlocked else {
+            backlinks = []
+            return
+        }
+        backlinks = (try? NoteLinkGraphEngine.relations(
+            for: controller.currentNote.id,
+            in: viewModel.vault
+        ).backlinks) ?? []
     }
 
     private func runCanvasOcr() {

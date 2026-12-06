@@ -39,6 +39,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var quickCaptureLaunchMode: QuickCaptureLaunchMode = .text
     @Published public var quickCaptureLaunchToken: UUID = UUID()
     @Published public var showTodoBoardSheet: Bool = false
+    @Published public var showKnowledgeGraphSheet: Bool = false
     @Published public var showSearchSheet: Bool = false
     @Published public var showSettingsSheet: Bool = false
     @Published public var showSyncSheet: Bool = false
@@ -64,7 +65,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "3.9.0")
+        let v = VaultManager(appVersion: "4.0.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -242,6 +243,7 @@ public final class AppViewModel: ObservableObject {
         pendingTodoCount = 0
         showQuickCaptureSheet = false
         showTodoBoardSheet = false
+        showKnowledgeGraphSheet = false
         shareSheetPayload = nil
         Self.cleanupTemporaryExports()
     }
@@ -767,6 +769,7 @@ public final class AppViewModel: ObservableObject {
             return
         }
         showTodoBoardSheet = false
+        showKnowledgeGraphSheet = false
         showSearchSheet = false
         showSettingsSheet = false
         showSyncSheet = false
@@ -783,12 +786,51 @@ public final class AppViewModel: ObservableObject {
         await flushActiveEditorIfNeeded()
         refreshNotes()
         showQuickCaptureSheet = false
+        showKnowledgeGraphSheet = false
         showSearchSheet = false
         showSettingsSheet = false
         showSyncSheet = false
         historyTargetNoteId = nil
         shareSheetPayload = nil
         showTodoBoardSheet = true
+    }
+
+    public func openKnowledgeGraph() async {
+        recordUserActivity()
+        guard vaultStatus.unlocked else { return }
+        await flushActiveEditorIfNeeded()
+        refreshNotes()
+        showQuickCaptureSheet = false
+        showTodoBoardSheet = false
+        showSearchSheet = false
+        showSettingsSheet = false
+        showSyncSheet = false
+        historyTargetNoteId = nil
+        shareSheetPayload = nil
+        showKnowledgeGraphSheet = true
+    }
+
+    public func openOrCreateWikiLink(_ idOrTitle: String) async {
+        recordUserActivity()
+        guard vaultStatus.unlocked else { return }
+        await flushActiveEditorIfNeeded()
+        guard let result = try? NoteLinkGraphEngine.resolveOrCreateWikiLink(
+            vault: vault,
+            idOrTitle: idOrTitle
+        ) else {
+            showToast("打开失败")
+            return
+        }
+        if trashedOnly {
+            trashedOnly = false
+        }
+        refreshNotes()
+        activeNote = result.note
+        selectedNoteId = result.note.id
+        _ = try? vault.saveConfig { $0.lastNoteId = result.note.id }
+        if result.created {
+            showToast("已新建笔记")
+        }
     }
 
     public func openNoteFromTodo(id: String) async {
@@ -906,7 +948,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    private func autoPushNoteIfConfigured(noteId: String) {
+    public func autoPushNoteIfConfigured(noteId: String) {
         guard notes.first(where: { $0.id == noteId })?.autoPush == true else { return }
         let bgToken = BackgroundTaskToken(name: "RunNoteTodoAutoPush")
         Task.detached(priority: .utility) { [syncBridge] in
@@ -929,6 +971,15 @@ public final class AppViewModel: ObservableObject {
         if url.scheme?.lowercased() == "runnote",
            url.host?.lowercased() == "todo" {
             await openTodoBoard()
+            return
+        }
+        if url.scheme?.lowercased() == "runnote",
+           url.host?.lowercased() == "graph" {
+            await openKnowledgeGraph()
+            return
+        }
+        if let wikiTarget = extractWikiLinkTargetFromURL(url) {
+            await openOrCreateWikiLink(wikiTarget)
             return
         }
         if url.scheme?.lowercased() == "runnote",
