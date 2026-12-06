@@ -672,6 +672,7 @@ public struct WebCanvasEditorScreen: View {
                 controller.currentNote.trashed = nextNote.trashed
                 controller.currentNote.trashedAt = nextNote.trashedAt
                 controller.currentNote.syncMeta = nextNote.syncMeta
+                controller.currentNote.noteLock = nextNote.noteLock
                 controller.currentNote.content = nextNote.content
                 if !controller.titleDirty && title != nextNote.title {
                     title = nextNote.title
@@ -712,6 +713,7 @@ public struct WebCanvasEditorScreen: View {
             ) { updated in
                 controller.saveMetadataUpdate(updated)
             }
+            .environmentObject(viewModel)
             .environment(\.runPalette, palette)
         }
         .sheet(item: $canvasOcrDraft) { draft in
@@ -872,6 +874,20 @@ public struct WebCanvasEditorScreen: View {
             Button {
                 Task {
                     await controller.flushNow()
+                    await viewModel.openNoteLockSetup(forNoteId: controller.currentNote.id)
+                }
+            } label: {
+                let lockedConfigured = controller.currentNote.noteLock?.enabled == true
+                Image(systemName: lockedConfigured ? "lock.open" : "lock")
+                    .font(.system(size: 14))
+                    .foregroundStyle(lockedConfigured ? palette.accent : palette.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+            .accessibilityLabel(controller.currentNote.noteLock?.enabled == true ? "已加锁" : "加锁")
+
+            Button {
+                Task {
+                    await controller.flushNow()
                     if let summary = viewModel.saveNote(controller.currentNote, skipAutoHistory: true) {
                         await viewModel.openSyncSheet(forNote: summary)
                     }
@@ -925,6 +941,34 @@ public struct WebCanvasEditorScreen: View {
                     controller.saveMetadataUpdate(updated)
                 } label: {
                     Label(controller.currentNote.favorite ? "取消星标" : "加星标", systemImage: "star")
+                }
+
+                if controller.currentNote.noteLock?.enabled == true {
+                    Button {
+                        Task {
+                            await controller.flushNow()
+                            await viewModel.relockNoteNow(noteId: controller.currentNote.id)
+                        }
+                    } label: {
+                        Label("立即锁定", systemImage: "lock.fill")
+                    }
+                    Button {
+                        Task {
+                            await controller.flushNow()
+                            await viewModel.openNoteLockSetup(forNoteId: controller.currentNote.id)
+                        }
+                    } label: {
+                        Label("修改口令", systemImage: "lock")
+                    }
+                } else {
+                    Button {
+                        Task {
+                            await controller.flushNow()
+                            await viewModel.openNoteLockSetup(forNoteId: controller.currentNote.id)
+                        }
+                    } label: {
+                        Label("加锁", systemImage: "lock")
+                    }
                 }
 
                 Button {
