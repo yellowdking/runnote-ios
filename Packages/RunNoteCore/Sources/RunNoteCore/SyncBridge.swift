@@ -1076,11 +1076,18 @@ public final class SyncBridge: @unchecked Sendable {
                 defer { parcel.cleanupTempFiles() }
                 _ = await self.applyAuthenticatedManifestMeta(manifest: parcel.manifest, client: nil, silentBurnItemId: nil)
                 let senderId = parcel.manifest.sender.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isTrustedPeer: Bool
                 if !senderId.isEmpty, let existing = try? await self.keyStore.getDevice(senderId), !existing.revoked {
                     try? await self.keyStore.recordDeviceTransfer(deviceId: senderId, at: Int64(Date().timeIntervalSince1970))
+                    isTrustedPeer = true
+                } else {
+                    isTrustedPeer = false
                 }
                 guard let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: self.vault) else {
                     throw SyncUserError(code: "ERR_MANIFEST_INVALID", message: "同步数据格式异常")
+                }
+                if isTrustedPeer {
+                    await self.recordKnownAssetsAfterImport(merged: merged, senderId: senderId)
                 }
                 return .received(merged: merged)
             }
@@ -1100,7 +1107,15 @@ public final class SyncBridge: @unchecked Sendable {
 
             let note = try vault.getNote(noteId: noteId)
             let ocrText = (try? vault.getNoteOcrText(noteId: noteId)) ?? note.syncMeta.ocrText
-            let (parcelInput, inlineMeta) = try NoteParcelCodec.encodeParcel(note: note, ocrText: ocrText, originDeviceId: identity.deviceId, vault: vault)
+            let ksKnownAssets = (try? await keyStore.getPeerKnownAssets(deviceId: cleanPeerId)) ?? []
+            let (parcelInput, inlineMeta) = try NoteParcelCodec.encodeParcel(
+                note: note,
+                ocrText: ocrText,
+                originDeviceId: identity.deviceId,
+                vault: vault,
+                targetPeerId: cleanPeerId,
+                knownAssetIds: ksKnownAssets
+            )
 
             let res = try await client.sendToPeer(
                 targetDeviceId: cleanPeerId,
@@ -1108,6 +1123,9 @@ public final class SyncBridge: @unchecked Sendable {
                 options: SendOptions(deliveryMode: DeliveryMode.spool)
             )
             try? await keyStore.recordDeviceTransfer(deviceId: cleanPeerId, at: Int64(Date().timeIntervalSince1970))
+            if !inlineMeta.allAssetIds.isEmpty {
+                try? await keyStore.recordPeerKnownAssets(deviceId: cleanPeerId, assetIds: inlineMeta.allAssetIds)
+            }
             let updatedSummary = try? vault.recordNoteSynced(
                 noteId: noteId,
                 peerId: cleanPeerId,
@@ -1116,7 +1134,8 @@ public final class SyncBridge: @unchecked Sendable {
                 syncedHash: inlineMeta.localContentHash,
                 peerLastHash: inlineMeta.contentHash,
                 syncedRev: inlineMeta.rev,
-                localDeviceId: identity.deviceId
+                localDeviceId: identity.deviceId,
+                syncedAssetIds: inlineMeta.allAssetIds
             )
             return SendNoteResult(
                 msgId: res.msgId,
@@ -1234,6 +1253,9 @@ public final class SyncBridge: @unchecked Sendable {
                         try? await keyStore.recordDeviceTransfer(deviceId: senderId, at: nowSec)
                     }
                     if let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault) {
+                        if !senderId.isEmpty {
+                            await recordKnownAssetsAfterImport(merged: merged, senderId: senderId)
+                        }
                         mergedResults.append(merged)
                     }
                 }
@@ -1279,6 +1301,9 @@ public final class SyncBridge: @unchecked Sendable {
                 try? await keyStore.recordDeviceTransfer(deviceId: senderId, at: Int64(Date().timeIntervalSince1970))
             }
             let merged = try NoteParcelCodec.importReceivedParcel(parcel, into: vault)
+            if let merged, !senderId.isEmpty {
+                await recordKnownAssetsAfterImport(merged: merged, senderId: senderId)
+            }
             try? await client.ackItem(itemId: itemId)
             return merged
         } catch let se as SyncError where se.code == .errMsgReplayDetected || se.code == .errReplayDetected {
@@ -1288,6 +1313,19 @@ public final class SyncBridge: @unchecked Sendable {
             return nil
         } catch {
             throw Self.mapError(error, fallback: "接收笔记失败")
+        }
+    }
+
+    private func recordKnownAssetsAfterImport(merged: IncomingMergeResult, senderId: String) async {
+        let cleanPeer = senderId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanPeer.isEmpty else { return }
+        let fromPeerMeta = merged.note.syncMeta.peers.first {
+            $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanPeer
+        }?.value.syncedAssetIds ?? []
+        let fromContent = NoteParcelCodec.collectNoteAssetIds(merged.note).filter { vault.hasAsset($0) }
+        let combined = SyncPeerInfo.sanitizeAssetIds(fromPeerMeta + fromContent)
+        if !combined.isEmpty {
+            try? await keyStore.recordPeerKnownAssets(deviceId: cleanPeer, assetIds: combined)
         }
     }
 
