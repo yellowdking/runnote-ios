@@ -30,6 +30,20 @@ public enum NoteCodec {
         options: [.caseInsensitive, .dotMatchesLineSeparators]
     )
     public static let validDiagramEmbedTypes: Set<String> = ["sketch", "mindmap", "topology"]
+    internal static let mdWikiLinkRegex = try! NSRegularExpression(pattern: #"\[\[([^\[\]\r\n]+?)\]\]"#)
+    internal static let mdInlineCodeSpanRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
+    internal static let htmlWikiLinkTagRegex = try! NSRegularExpression(
+        pattern: #"<a\b([^>]*\bclass=["'][^"']*\brn-wikilink\b[^"']*["'][^>]*)>(.*?)</a>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+    private static let htmlDataNoteIdAttrRegex = try! NSRegularExpression(
+        pattern: #"\bdata-note-id=["']([^"']*)["']"#,
+        options: [.caseInsensitive]
+    )
+    private static let htmlDataNoteTitleAttrRegex = try! NSRegularExpression(
+        pattern: #"\bdata-note-title=["']([^"']*)["']"#,
+        options: [.caseInsensitive]
+    )
     private static let mdHeadingRegex = try! NSRegularExpression(pattern: "^(#{1,3})\\s+(.*)$")
     private static let mdChecklistRegex = try! NSRegularExpression(pattern: "^[-*]\\s+\\[([ xX])\\]\\s*(.*)$")
     private static let mdUlRegex = try! NSRegularExpression(pattern: "^[-*+]\\s+(.*)$")
@@ -446,11 +460,45 @@ public enum NoteCodec {
         }
 
         func formatInline(_ text: String) -> String {
-            var esc = escapeHtml(text)
-            esc = esc.replacingOccurrences(of: "`([^`]+)`", with: "<code>$1</code>", options: .regularExpression)
+            var working = text
+            var codePlaceholders: [String] = []
+            let codeMatches = mdInlineCodeSpanRegex.matches(
+                in: working,
+                range: NSRange(working.startIndex..<working.endIndex, in: working)
+            )
+            for m in codeMatches.reversed() where m.numberOfRanges >= 2 {
+                guard let fullRange = Range(m.range(at: 0), in: working),
+                      let innerRange = Range(m.range(at: 1), in: working) else { continue }
+                let idx = codePlaceholders.count
+                codePlaceholders.append("<code>\(escapeHtml(String(working[innerRange])))</code>")
+                working.replaceSubrange(fullRange, with: "\u{0000}RNCODE\(idx)\u{0000}")
+            }
+
+            var wikiPlaceholders: [String] = []
+            let wikiMatches = mdWikiLinkRegex.matches(
+                in: working,
+                range: NSRange(working.startIndex..<working.endIndex, in: working)
+            )
+            for m in wikiMatches.reversed() where m.numberOfRanges >= 2 {
+                guard let fullRange = Range(m.range(at: 0), in: working),
+                      let innerRange = Range(m.range(at: 1), in: working),
+                      let parsed = parseWikiLinkInner(String(working[innerRange])) else { continue }
+                let idx = wikiPlaceholders.count
+                wikiPlaceholders.append(formatWikiLinkHtml(noteId: parsed.noteId, noteTitle: parsed.noteTitle))
+                working.replaceSubrange(fullRange, with: "\u{0000}RNWIKI\(idx)\u{0000}")
+            }
+
+            var esc = escapeHtml(working)
             esc = esc.replacingOccurrences(of: "\\*\\*([^*]+)\\*\\*", with: "<strong>$1</strong>", options: .regularExpression)
             esc = esc.replacingOccurrences(of: "(?<!\\*)\\*([^*]+)\\*(?!\\*)", with: "<em>$1</em>", options: .regularExpression)
             esc = esc.replacingOccurrences(of: "==([^=]+)==", with: "<mark>$1</mark>", options: .regularExpression)
+
+            for (idx, html) in wikiPlaceholders.enumerated() {
+                esc = esc.replacingOccurrences(of: "\u{0000}RNWIKI\(idx)\u{0000}", with: html)
+            }
+            for (idx, html) in codePlaceholders.enumerated() {
+                esc = esc.replacingOccurrences(of: "\u{0000}RNCODE\(idx)\u{0000}", with: html)
+            }
             return esc
         }
 
@@ -611,8 +659,75 @@ public enum NoteCodec {
         return joined.isEmpty ? "<p></p>" : joined
     }
 
+    public static func parseWikiLinkInner(_ rawInner: String) -> (noteId: String, noteTitle: String)? {
+        let trimmed = rawInner.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let pipeIdx = trimmed.firstIndex(of: "|") {
+            let rawId = String(trimmed[..<pipeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = String(trimmed[trimmed.index(after: pipeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let effTitle = rawTitle.isEmpty ? rawId : rawTitle
+            guard !effTitle.isEmpty else { return nil }
+            return (rawId, effTitle)
+        }
+        return ("", trimmed)
+    }
+
+    public static func formatWikiLinkMarkdown(noteId: String = "", noteTitle: String) -> String {
+        let cleanId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = noteTitle
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+            .replacingOccurrences(of: "|", with: "·")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effTitle = cleanTitle.isEmpty ? (cleanId.isEmpty ? "未命名笔记" : cleanId) : cleanTitle
+        if cleanId.isEmpty {
+            return "[[\(effTitle)]]"
+        }
+        return "[[\(cleanId)|\(effTitle)]]"
+    }
+
+    public static func formatWikiLinkHtml(noteId: String = "", noteTitle: String) -> String {
+        let cleanId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = noteTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effTitle = cleanTitle.isEmpty ? cleanId : cleanTitle
+        return "<a class=\"rn-wikilink\" data-note-id=\"\(escapeHtml(cleanId))\" data-note-title=\"\(escapeHtml(effTitle))\">[[\(escapeHtml(effTitle))]]</a>"
+    }
+
+    internal static func convertHtmlWikiLinks(_ fragment: String) -> String {
+        guard fragment.range(of: "rn-wikilink", options: .caseInsensitive) != nil else {
+            return fragment
+        }
+        let matches = htmlWikiLinkTagRegex.matches(
+            in: fragment,
+            range: NSRange(fragment.startIndex..<fragment.endIndex, in: fragment)
+        )
+        guard !matches.isEmpty else { return fragment }
+        var result = fragment
+        for m in matches.reversed() where m.numberOfRanges >= 3 {
+            let attrs = Range(m.range(at: 1), in: fragment).map { String(fragment[$0]) } ?? ""
+            let innerHtml = Range(m.range(at: 2), in: fragment).map { String(fragment[$0]) } ?? ""
+            let rawId = regexGroups(htmlDataNoteIdAttrRegex, in: attrs)
+                .map { unescapeHtml($0[1]).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            let attrTitle = regexGroups(htmlDataNoteTitleAttrRegex, in: attrs)
+                .map { unescapeHtml($0[1]).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            var fallbackTitle = stripHtml(innerHtml).trimmingCharacters(in: .whitespacesAndNewlines)
+            if fallbackTitle.hasPrefix("[[") && fallbackTitle.hasSuffix("]]") && fallbackTitle.count >= 4 {
+                fallbackTitle = String(fallbackTitle.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let resolvedTitle = attrTitle.isEmpty ? fallbackTitle : attrTitle
+            guard !resolvedTitle.isEmpty || !rawId.isEmpty else { continue }
+            let mdToken = formatWikiLinkMarkdown(noteId: rawId, noteTitle: resolvedTitle)
+            if let fullRange = Range(m.range(at: 0), in: result) {
+                result.replaceSubrange(fullRange, with: escapeHtml(mdToken))
+            }
+        }
+        return result
+    }
+
     private static func inlineHtmlToMd(_ fragment: String) -> String {
-        var s = fragment
+        var s = convertHtmlWikiLinks(fragment)
         s = replaceDotAll("<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>", in: s) { "**\($0[1])**" }
         s = replaceDotAll("<(?:em|i)[^>]*>(.*?)</(?:em|i)>", in: s) { "*\($0[1])*" }
         s = replaceDotAll("<code[^>]*>(.*?)</code>", in: s) { "`\($0[1])`" }
@@ -624,10 +739,14 @@ public enum NoteCodec {
         guard !htmlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         var s = htmlText.replacingOccurrences(of: "\r\n", with: "\n")
 
+        var preBlocks: [String] = []
         s = replaceDotAll("<pre[^>]*><code[^>]*>(.*?)</code></pre>", in: s) { g in
             let inner = unescapeHtml(regexReplace(htmlTagRegex, in: g[1], with: ""))
-            return "\n```\n\(inner)\n```\n"
+            let idx = preBlocks.count
+            preBlocks.append("\n```\n\(inner)\n```\n")
+            return "\u{0000}RNPRE\(idx)\u{0000}"
         }
+        s = convertHtmlWikiLinks(s)
         s = replaceDotAll("<table[^>]*>(.*?)</table>", in: s) { g in
             convertHtmlTableToMarkdown(g[1])
         }
@@ -700,6 +819,9 @@ public enum NoteCodec {
         }
         s = replaceDotAll("<br\\s*/?>", in: s) { _ in "\n" }
         s = unescapeHtml(regexReplace(htmlTagRegex, in: s, with: ""))
+        for (idx, preMd) in preBlocks.enumerated() {
+            s = s.replacingOccurrences(of: "\u{0000}RNPRE\(idx)\u{0000}", with: preMd)
+        }
 
         var cleaned: [String] = []
         var blanks = 0
@@ -1308,6 +1430,7 @@ public enum NoteCodec {
         var cur = ""
         let chars = Array(s)
         var i = 0
+        var wikiDepth = 0
         while i < chars.count {
             let ch = chars[i]
             if ch == "\\" && i + 1 < chars.count && chars[i + 1] == "|" {
@@ -1315,7 +1438,19 @@ public enum NoteCodec {
                 i += 2
                 continue
             }
-            if ch == "|" {
+            if ch == "[" && i + 1 < chars.count && chars[i + 1] == "[" {
+                wikiDepth += 1
+                cur.append("[[")
+                i += 2
+                continue
+            }
+            if ch == "]" && i + 1 < chars.count && chars[i + 1] == "]" && wikiDepth > 0 {
+                wikiDepth -= 1
+                cur.append("]]")
+                i += 2
+                continue
+            }
+            if ch == "|" && wikiDepth == 0 {
                 let cleaned = regexReplace(wsRegex, in: cur, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                 cells.append(cleaned)
                 cur = ""
@@ -1382,7 +1517,7 @@ public enum NoteCodec {
                 let brNormalized = replaceDotAll("<br\\s*/?>", in: rawBody) { _ in " " }
                 let inlineMd = inlineHtmlToMd(brNormalized)
                 let collapsed = regexReplace(wsRegex, in: inlineMd, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                let pipeEscaped = collapsed.replacingOccurrences(of: "|", with: "\\|")
+                let pipeEscaped = escapePipesOutsideWikiLinks(collapsed)
 
                 var cellAlign: String?
                 if let am = htmlAlignAttrRegex.firstMatch(in: attrs, range: NSRange(attrs.startIndex..<attrs.endIndex, in: attrs)),
@@ -1415,5 +1550,36 @@ public enum NoteCodec {
             outLines.append("| " + cells.joined(separator: " | ") + " |")
         }
         return "\n" + outLines.joined(separator: "\n") + "\n"
+    }
+
+    private static func escapePipesOutsideWikiLinks(_ text: String) -> String {
+        guard text.contains("|") else { return text }
+        let chars = Array(text)
+        var out = ""
+        out.reserveCapacity(chars.count + 4)
+        var i = 0
+        var wikiDepth = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "[" && i + 1 < chars.count && chars[i + 1] == "[" {
+                wikiDepth += 1
+                out.append("[[")
+                i += 2
+                continue
+            }
+            if ch == "]" && i + 1 < chars.count && chars[i + 1] == "]" && wikiDepth > 0 {
+                wikiDepth -= 1
+                out.append("]]")
+                i += 2
+                continue
+            }
+            if ch == "|" && wikiDepth == 0 {
+                out.append("\\|")
+            } else {
+                out.append(ch)
+            }
+            i += 1
+        }
+        return out
     }
 }
