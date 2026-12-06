@@ -89,7 +89,7 @@ extension OfficeCodec {
             ("word/styles.xml", Data("\(xmlProlog)\(b64s("PHc6c3R5bGVzIHhtbG5zOnc9Ig=="))\(wNs)\(b64s("Ij48dzpzdHlsZSB3OnR5cGU9InBhcmFncmFwaCIgdzpzdHlsZUlkPSJIZWFkaW5nMSI+PHc6bmFtZSB3OnZhbD0iaGVhZGluZyAxIi8+PHc6clByPjx3OmIvPjx3OnN6IHc6dmFsPSIzNiIvPjwvdzpyUHI+PC93OnN0eWxlPjx3OnN0eWxlIHc6dHlwZT0icGFyYWdyYXBoIiB3OnN0eWxlSWQ9IkhlYWRpbmcyIj48dzpuYW1lIHc6dmFsPSJoZWFkaW5nIDIiLz48dzpyUHI+PHc6Yi8+PHc6c3ogdzp2YWw9IjI4Ii8+PC93OnJQcj48L3c6c3R5bGU+PHc6c3R5bGUgdzp0eXBlPSJwYXJhZ3JhcGgiIHc6c3R5bGVJZD0iSGVhZGluZzMiPjx3Om5hbWUgdzp2YWw9ImhlYWRpbmcgMyIvPjx3OnJQcj48dzpiLz48dzpzeiB3OnZhbD0iMjQiLz48L3c6clByPjwvdzpzdHlsZT48L3c6c3R5bGVzPg=="))".utf8)),
             ("word/document.xml", Data("\(xmlProlog)\(b64s("PHc6ZG9jdW1lbnQgeG1sbnM6dz0i"))\(wNs)\(b64s("Ij48dzpib2R5Pg=="))\(bodyParts.joined())\(b64s("PHc6c2VjdFByPjx3OnBnU3ogdzp3PSIxMTkwNiIgdzpoPSIxNjgzOCIvPjx3OnBnTWFyIHc6dG9wPSIxNDQwIiB3OnJpZ2h0PSIxNDQwIiB3OmJvdHRvbT0iMTQ0MCIgdzpsZWZ0PSIxNDQwIi8+PC93OnNlY3RQcj48L3c6Ym9keT48L3c6ZG9jdW1lbnQ+"))".utf8)),
         ]
-        return try MinimalZipArchive.createStoredZip(entries: entries)
+        return try MinimalZipArchive.createDeflatedZip(entries: entries)
     }
 
     public static func buildXlsxBytes(_ sheets: [OfficeSheetData]) throws -> Data {
@@ -148,7 +148,7 @@ extension OfficeCodec {
             ("xl/styles.xml", Data("\(xmlProlog)\(b64s("PHN0eWxlU2hlZXQgeG1sbnM9Ig=="))\(xlNs)\(b64s("Ij48Zm9udHMgY291bnQ9IjEiPjxmb250PjxzeiB2YWw9IjExIi8+PG5hbWUgdmFsPSJDYWxpYnJpIi8+PC9mb250PjwvZm9udHM+PGZpbGxzIGNvdW50PSIyIj48ZmlsbD48cGF0dGVybkZpbGwgcGF0dGVyblR5cGU9Im5vbmUiLz48L2ZpbGw+PGZpbGw+PHBhdHRlcm5GaWxsIHBhdHRlcm5UeXBlPSJncmF5MTI1Ii8+PC9maWxsPjwvZmlsbHM+PGJvcmRlcnMgY291bnQ9IjEiPjxib3JkZXI+PGxlZnQvPjxyaWdodC8+PHRvcC8+PGJvdHRvbS8+PGRpYWdvbmFsLz48L2JvcmRlcj48L2JvcmRlcnM+PGNlbGxTdHlsZVhmcyBjb3VudD0iMSI+PHhmIG51bUZtdElkPSIwIiBmb250SWQ9IjAiIGZpbGxJZD0iMCIgYm9yZGVySWQ9IjAiLz48L2NlbGxTdHlsZVhmcz48Y2VsbFhmcyBjb3VudD0iMSI+PHhmIG51bUZtdElkPSIwIiBmb250SWQ9IjAiIGZpbGxJZD0iMCIgYm9yZGVySWQ9IjAiIHhmSWQ9IjAiLz48L2NlbGxYZnM+PC9zdHlsZVNoZWV0Pg=="))".utf8)),
         ]
         entries.append(contentsOf: wsEntries)
-        return try MinimalZipArchive.createStoredZip(entries: entries)
+        return try MinimalZipArchive.createDeflatedZip(entries: entries)
     }
 
     public static func buildPptxBytes(_ slides: [OfficeSlideData]) throws -> Data {
@@ -197,6 +197,6 @@ extension OfficeCodec {
             ("ppt/theme/theme1.xml", Data("\(xmlProlog)\(b64s("PGE6dGhlbWUgeG1sbnM6YT0i"))\(aNs)\(b64s("IiBuYW1lPSJSdW5Ob3RlIj48YTp0aGVtZUVsZW1lbnRzPjxhOmNsclNjaGVtZSBuYW1lPSJSdW5Ob3RlIj48YTpkazE+PGE6c3JnYkNsciB2YWw9IjIzMkIyNyIvPjwvYTpkazE+PGE6bHQxPjxhOnNyZ2JDbHIgdmFsPSJGRkZGRkYiLz48L2E6bHQxPjxhOmRrMj48YTpzcmdiQ2xyIHZhbD0iM0Q0QjQ0Ii8+PC9hOmRrMj48YTpsdDI+PGE6c3JnYkNsciB2YWw9IkY0RjJFQyIvPjwvYTpsdDI+PGE6YWNjZW50MT48YTpzcmdiQ2xyIHZhbD0iNEI4Qjc4Ii8+PC9hOmFjY2VudDE+PGE6YWNjZW50Mj48YTpzcmdiQ2xyIHZhbD0iM0I3REQ4Ii8+PC9hOmFjY2VudDI+PGE6YWNjZW50Mz48YTpzcmdiQ2xyIHZhbD0iRTA4QTJFIi8+PC9hOmFjY2VudDM+PGE6YWNjZW50ND48YTpzcmdiQ2xyIHZhbD0iRDk0QjRCIi8+PC9hOmFjY2VudDQ+PGE6YWNjZW50NT48YTpzcmdiQ2xyIHZhbD0iN0I2MUZGIi8+PC9hOmFjY2VudDU+PGE6YWNjZW50Nj48YTpzcmdiQ2xyIHZhbD0iMkE5RDhGIi8+PC9hOmFjY2VudDY+PGE6aGxpbms+PGE6c3JnYkNsciB2YWw9IjNCN0REOCIvPjwvYTpobGluaz48YTpmb2xIbGluaz48YTpzcmdiQ2xyIHZhbD0iNkM3NTdEIi8+PC9hOmZvbEhsaW5rPjwvYTpjbHJTY2hlbWU+PGE6Zm9udFNjaGVtZSBuYW1lPSJSdW5Ob3RlIj48YTptYWpvckZvbnQ+PGE6bGF0aW4gdHlwZWZhY2U9IkNhbGlicmkiLz48YTplYSB0eXBlZmFjZT0iUGluZ0ZhbmcgU0MiLz48YTpjcyB0eXBlZmFjZT0iIi8+PC9hOm1ham9yRm9udD48YTptaW5vckZvbnQ+PGE6bGF0aW4gdHlwZWZhY2U9IkNhbGlicmkiLz48YTplYSB0eXBlZmFjZT0iUGluZ0ZhbmcgU0MiLz48YTpjcyB0eXBlZmFjZT0iIi8+PC9hOm1pbm9yRm9udD48L2E6Zm9udFNjaGVtZT48YTpmbXRTY2hlbWUgbmFtZT0iUnVuTm90ZSI+PGE6ZmlsbFN0eWxlTHN0PjxhOnNvbGlkRmlsbD48YTpzY2hlbWVDbHIgdmFsPSJwaENsciIvPjwvYTpzb2xpZEZpbGw+PGE6c29saWRGaWxsPjxhOnNjaGVtZUNsciB2YWw9InBoQ2xyIi8+PC9hOnNvbGlkRmlsbD48YTpzb2xpZEZpbGw+PGE6c2NoZW1lQ2xyIHZhbD0icGhDbHIiLz48L2E6c29saWRGaWxsPjwvYTpmaWxsU3R5bGVMc3Q+PGE6bG5TdHlsZUxzdD48YTpsbiB3PSI5NTI1Ij48YTpzb2xpZEZpbGw+PGE6c2NoZW1lQ2xyIHZhbD0icGhDbHIiLz48L2E6c29saWRGaWxsPjwvYTpsbj48YTpsbiB3PSI5NTI1Ij48YTpzb2xpZEZpbGw+PGE6c2NoZW1lQ2xyIHZhbD0icGhDbHIiLz48L2E6c29saWRGaWxsPjwvYTpsbj48YTpsbiB3PSI5NTI1Ij48YTpzb2xpZEZpbGw+PGE6c2NoZW1lQ2xyIHZhbD0icGhDbHIiLz48L2E6c29saWRGaWxsPjwvYTpsbj48L2E6bG5TdHlsZUxzdD48YTplZmZlY3RTdHlsZUxzdD48YTplZmZlY3RTdHlsZT48YTplZmZlY3RMc3QvPjwvYTplZmZlY3RTdHlsZT48YTplZmZlY3RTdHlsZT48YTplZmZlY3RMc3QvPjwvYTplZmZlY3RTdHlsZT48YTplZmZlY3RTdHlsZT48YTplZmZlY3RMc3QvPjwvYTplZmZlY3RTdHlsZT48L2E6ZWZmZWN0U3R5bGVMc3Q+PGE6YmdGaWxsU3R5bGVMc3Q+PGE6c29saWRGaWxsPjxhOnNjaGVtZUNsciB2YWw9InBoQ2xyIi8+PC9hOnNvbGlkRmlsbD48YTpzb2xpZEZpbGw+PGE6c2NoZW1lQ2xyIHZhbD0icGhDbHIiLz48L2E6c29saWRGaWxsPjxhOnNvbGlkRmlsbD48YTpzY2hlbWVDbHIgdmFsPSJwaENsciIvPjwvYTpzb2xpZEZpbGw+PC9hOmJnRmlsbFN0eWxlTHN0PjwvYTpmbXRTY2hlbWU+PC9hOnRoZW1lRWxlbWVudHM+PC9hOnRoZW1lPg=="))".utf8)),
         ]
         entries.append(contentsOf: slideEntries)
-        return try MinimalZipArchive.createStoredZip(entries: entries)
+        return try MinimalZipArchive.createDeflatedZip(entries: entries)
     }
 }

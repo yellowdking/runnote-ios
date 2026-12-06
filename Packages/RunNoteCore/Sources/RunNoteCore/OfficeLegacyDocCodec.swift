@@ -9,6 +9,8 @@ enum OfficeLegacyDocCodec {
     private static let cellChar = Character(Unicode.Scalar(7 as UInt8))
     private static let cellStr = String(Unicode.Scalar(7 as UInt8))
     private static let nulSet = CharacterSet(charactersIn: String(Unicode.Scalar(0 as UInt8)))
+    private static let maxExtractedUtf16Units: Int = 8 * 1024 * 1024
+    private static let maxMiniFatBytes: Int = 8 * 1024 * 1024
 
     private static let rtfSkipDests: Set<String> = [
         "fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
@@ -235,8 +237,20 @@ enum OfficeLegacyDocCodec {
         var outU16: [UInt16] = []
         var hexBuf: [UInt8] = []
 
+        func appendU16(_ unit: UInt16) {
+            guard outU16.count < maxExtractedUtf16Units else { return }
+            outU16.append(unit)
+        }
+
         func appendString(_ s: String) {
-            outU16.append(contentsOf: s.utf16)
+            let rem = maxExtractedUtf16Units - outU16.count
+            guard rem > 0 else { return }
+            let u16 = s.utf16
+            if u16.count <= rem {
+                outU16.append(contentsOf: u16)
+            } else {
+                outU16.append(contentsOf: u16.prefix(rem))
+            }
         }
 
         func flushHex() {
@@ -263,7 +277,7 @@ enum OfficeLegacyDocCodec {
         var i = 0
         var skipChars = 0
 
-        while i < n {
+        while i < n && outU16.count < maxExtractedUtf16Units {
             let b = bytes[i]
             if b == 0x7B { // '{'
                 flushHex()
@@ -300,7 +314,7 @@ enum OfficeLegacyDocCodec {
                     if skipChars > 0 {
                         skipChars -= 1
                     } else if !ignoring {
-                        outU16.append(UInt16(nxt))
+                        appendU16(UInt16(nxt))
                     }
                     i += 2
                     continue
@@ -320,13 +334,13 @@ enum OfficeLegacyDocCodec {
                 }
                 if nxt == 0x7E { // '~'
                     flushHex()
-                    if !ignoring { outU16.append(0x20) }
+                    if !ignoring { appendU16(0x20) }
                     i += 2
                     continue
                 }
                 if nxt == 0x2D || nxt == 0x5F {
                     flushHex()
-                    if !ignoring && nxt == 0x5F { outU16.append(0x2D) }
+                    if !ignoring && nxt == 0x5F { appendU16(0x2D) }
                     i += 2
                     continue
                 }
@@ -342,6 +356,18 @@ enum OfficeLegacyDocCodec {
                 let numStr = String(bytes: bytes[j..<k], encoding: .ascii) ?? ""
                 if k < n && bytes[k] == 0x20 { k += 1 }
 
+                if word == "bin" {
+                    flushHex()
+                    if skipChars > 0 { skipChars -= 1 }
+                    if let binLen = Int(numStr), binLen > 0 {
+                        let clampedSkip = min(binLen, n - k)
+                        i = k + clampedSkip
+                    } else {
+                        i = k
+                    }
+                    continue
+                }
+
                 if word != "u" { flushHex() }
                 if rtfSkipDests.contains(word) {
                     igStack[igStack.count - 1] = true
@@ -352,15 +378,15 @@ enum OfficeLegacyDocCodec {
                     if !ignoring {
                         let u16 = rawVal < 0 ? (rawVal + 65536) : rawVal
                         if u16 >= 0 && u16 <= 0xFFFF {
-                            outU16.append(UInt16(u16))
+                            appendU16(UInt16(u16))
                         }
                     }
                     skipChars = ucStack.last ?? 1
                 } else if !ignoring {
                     switch word {
-                    case "par", "line", "sect", "page": outU16.append(0x0D)
-                    case "tab": outU16.append(0x09)
-                    case "cell", "nestcell", "row", "nestrow": outU16.append(0x07)
+                    case "par", "line", "sect", "page": appendU16(0x0D)
+                    case "tab": appendU16(0x09)
+                    case "cell", "nestcell", "row", "nestrow": appendU16(0x07)
                     case "emdash": appendString("—")
                     case "endash": appendString("–")
                     case "lquote": appendString("‘")
@@ -378,7 +404,7 @@ enum OfficeLegacyDocCodec {
             if skipChars > 0 {
                 skipChars -= 1
             } else if !ignoring {
-                outU16.append(UInt16(b))
+                appendU16(UInt16(b))
             }
             i += 1
         }
@@ -403,14 +429,16 @@ enum OfficeLegacyDocCodec {
         let rawCutoff = Int(u32le(rawBytes, 0x38))
         let miniCutoff = rawCutoff > 0 ? rawCutoff : 4096
         let firstMiniFatSec = Int(i32le(rawBytes, 0x3C))
-        let numMiniFatSecs = max(0, Int(u32le(rawBytes, 0x40)))
+        let numMiniFatSecs = Int(min(UInt64(u32le(rawBytes, 0x40)), UInt64(maxMiniFatBytes)))
         let firstDifatSec = Int(i32le(rawBytes, 0x44))
-        let numDifatSecs = max(0, Int(u32le(rawBytes, 0x48)))
+        let numDifatSecs = Int(min(UInt64(u32le(rawBytes, 0x48)), 4096))
 
         func secSlice(_ secId: Int) -> ArraySlice<UInt8>? {
             guard secId >= 0 else { return nil }
-            let off = (secId + 1) * sectorSize
-            guard off >= 0, off < rawBytes.count else { return nil }
+            let (inc, ov1) = secId.addingReportingOverflow(1)
+            guard !ov1 else { return nil }
+            let (off, ov2) = inc.multipliedReportingOverflow(by: sectorSize)
+            guard !ov2, off >= 0, off < rawBytes.count else { return nil }
             return rawBytes[off..<min(rawBytes.count, off + sectorSize)]
         }
 
@@ -496,7 +524,9 @@ enum OfficeLegacyDocCodec {
 
         var miniFat: [Int] = []
         if firstMiniFatSec >= 0 && numMiniFatSecs > 0 {
-            let mfBytes = readChain(firstMiniFatSec, maxLen: max(sectorSize, numMiniFatSecs * sectorSize))
+            let (mulBytes, mulOverflow) = numMiniFatSecs.multipliedReportingOverflow(by: sectorSize)
+            let cappedMiniFatLen = mulOverflow ? maxMiniFatBytes : min(max(sectorSize, mulBytes), maxMiniFatBytes)
+            let mfBytes = readChain(firstMiniFatSec, maxLen: cappedMiniFatLen)
             for idx in 0..<(mfBytes.count / 4) {
                 miniFat.append(Int(i32le(mfBytes, idx * 4)))
             }
@@ -577,12 +607,22 @@ enum OfficeLegacyDocCodec {
                                         let nPieces = (lcbPcd - 4) / 12
                                         let pcdBase = (nPieces + 1) * 4
                                         var piecesOut = ""
+                                        var prevCp = 0
+                                        var totalUtf16Units = 0
                                         for idx in 0..<nPieces {
-                                            let cp0 = Int(u32le(plc, idx * 4))
-                                            var cp1 = Int(u32le(plc, (idx + 1) * 4))
+                                            let rawCp0 = u32le(plc, idx * 4)
+                                            let rawCp1 = u32le(plc, (idx + 1) * 4)
+                                            guard rawCp0 <= UInt32(Int.max), rawCp1 <= UInt32(Int.max) else { break }
+                                            let cp0 = Int(rawCp0)
+                                            var cp1 = Int(rawCp1)
+                                            guard cp0 >= prevCp else { break }
                                             if cp0 >= ccpText { break }
                                             if cp1 > ccpText { cp1 = ccpText }
-                                            let charCnt = cp1 - cp0
+                                            guard cp1 >= cp0 else { break }
+                                            prevCp = cp1
+                                            let remUnits = maxExtractedUtf16Units - totalUtf16Units
+                                            if remUnits <= 0 { break }
+                                            let charCnt = min(cp1 - cp0, remUnits)
                                             if charCnt <= 0 { continue }
                                             let fcRaw = u32le(plc, pcdBase + idx * 8 + 2)
                                             let isComp = (fcRaw & 0x4000_0000) != 0
@@ -590,18 +630,31 @@ enum OfficeLegacyDocCodec {
                                             if isComp {
                                                 let bOff = fcVal / 2
                                                 if bOff >= 0 && bOff < wordDoc.count {
-                                                    let end = min(wordDoc.count, bOff + charCnt)
-                                                    let d = Data(wordDoc[bOff..<end])
-                                                    piecesOut += String(data: d, encoding: .windowsCP1252)
-                                                        ?? String(data: d, encoding: .isoLatin1)
-                                                        ?? ""
+                                                    let (sumEnd, ov) = bOff.addingReportingOverflow(charCnt)
+                                                    let end = ov ? wordDoc.count : min(wordDoc.count, sumEnd)
+                                                    if end > bOff {
+                                                        let d = Data(wordDoc[bOff..<end])
+                                                        if let s = String(data: d, encoding: .windowsCP1252)
+                                                            ?? String(data: d, encoding: .isoLatin1) {
+                                                            piecesOut += s
+                                                            totalUtf16Units += s.utf16.count
+                                                        }
+                                                    }
                                                 }
                                             } else {
                                                 let bOff = fcVal
                                                 if bOff >= 0 && bOff < wordDoc.count {
-                                                    let end = min(wordDoc.count, bOff + charCnt * 2)
-                                                    let d = Data(wordDoc[bOff..<end])
-                                                    piecesOut += String(data: d, encoding: .utf16LittleEndian) ?? ""
+                                                    let (byteCnt, ov1) = charCnt.multipliedReportingOverflow(by: 2)
+                                                    let (sumEnd, ov2) = bOff.addingReportingOverflow(ov1 ? wordDoc.count : byteCnt)
+                                                    let end = (ov1 || ov2) ? wordDoc.count : min(wordDoc.count, sumEnd)
+                                                    let evenLen = (end - bOff) & ~1
+                                                    if evenLen > 0 {
+                                                        let d = Data(wordDoc[bOff..<(bOff + evenLen)])
+                                                        if let s = String(data: d, encoding: .utf16LittleEndian) {
+                                                            piecesOut += s
+                                                            totalUtf16Units += s.utf16.count
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -625,12 +678,14 @@ enum OfficeLegacyDocCodec {
                 let start = min(512, wordDoc.count)
                 return Data(wordDoc[start..<wordDoc.count])
             }()
-            if nFib >= 0x00C1 && sliceData.count >= 2 && sliceData[sliceData.startIndex + 1] == 0 {
-                extractedText = String(data: sliceData, encoding: .utf16LittleEndian)
+            let cappedSlice = sliceData.prefix(maxExtractedUtf16Units * 2)
+            if nFib >= 0x00C1 && cappedSlice.count >= 2 && cappedSlice[cappedSlice.startIndex + 1] == 0 {
+                let evenBytes = cappedSlice.count & ~1
+                extractedText = evenBytes > 0 ? String(data: Data(cappedSlice.prefix(evenBytes)), encoding: .utf16LittleEndian) : ""
             } else {
-                extractedText = String(data: sliceData, encoding: gbEncoding())
-                    ?? String(data: sliceData, encoding: .windowsCP1252)
-                    ?? String(decoding: sliceData, as: UTF8.self)
+                extractedText = String(data: Data(cappedSlice), encoding: gbEncoding())
+                    ?? String(data: Data(cappedSlice), encoding: .windowsCP1252)
+                    ?? String(decoding: cappedSlice, as: UTF8.self)
             }
         }
         return wordRawTextToDocResult(extractedText ?? "", format: "doc")

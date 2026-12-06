@@ -229,6 +229,8 @@ public enum OfficeCodec {
     public static let xlsLegacyMime = "application/vnd.ms-excel"
     public static let pptLegacyMime = "application/vnd.ms-powerpoint"
     public static let maxOfficeRawBytes = 40 * 1024 * 1024
+    public static let maxSheetRows = 1000
+    public static let maxSheetCols = 64
 
     static let xmlProlog = b64s("PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiIHN0YW5kYWxvbmU9InllcyI/Pg==")
     static func b64s(_ s: String) -> String {
@@ -369,16 +371,69 @@ public enum OfficeCodec {
         return root
     }
 
+    private static func shouldExtractOfficeEntry(_ rawName: String) -> Bool {
+        let norm = rawName.replacingOccurrences(of: "\\", with: "/").lowercased()
+        let trimmed = norm.hasPrefix("/") ? String(norm.dropFirst()) : norm
+        if trimmed.hasPrefix("media/") || trimmed.contains("/media/") {
+            return false
+        }
+        return true
+    }
+
+    private static func normalizeOpcPath(baseDir: String, rawTarget: String) -> String {
+        let swapped = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !swapped.isEmpty else { return "" }
+        let combined: String
+        if swapped.hasPrefix("/") {
+            combined = String(swapped.dropFirst())
+        } else if baseDir.isEmpty || swapped.hasPrefix("\(baseDir)/") {
+            combined = swapped
+        } else {
+            combined = "\(baseDir)/\(swapped)"
+        }
+        var stack: [String] = []
+        for seg in combined.split(separator: "/", omittingEmptySubsequences: true) {
+            if seg == "." {
+                continue
+            } else if seg == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+            } else {
+                stack.append(String(seg))
+            }
+        }
+        return stack.joined(separator: "/")
+    }
+
+    private static func extractSpreadsheetRichText(_ node: SimpleXmlNode) -> String {
+        var out = ""
+        func walk(_ n: SimpleXmlNode) {
+            for c in n.children {
+                if c.localName == "rPh" || c.localName == "phoneticPr" {
+                    continue
+                }
+                if c.localName == "t" {
+                    out += c.allText
+                } else {
+                    walk(c)
+                }
+            }
+        }
+        walk(node)
+        return out
+    }
+
     private static func unzipMap(_ archive: Data) throws -> [String: Data] {
-        let list = try MinimalZipArchive.extractAll(
+        var dict: [String: Data] = [:]
+        try MinimalZipArchive.extractToHandler(
             from: archive,
             maxTotalUncompressedBytes: 96 * 1024 * 1024,
-            maxSingleEntryBytes: 24 * 1024 * 1024
-        )
-        var dict: [String: Data] = [:]
-        for item in list {
-            let cleanName = item.name.hasPrefix("/") ? String(item.name.dropFirst()) : item.name
-            dict[cleanName] = item.data
+            maxSingleEntryBytes: 24 * 1024 * 1024,
+            shouldExtract: shouldExtractOfficeEntry
+        ) { name, data in
+            var cleanName = name.replacingOccurrences(of: "\\", with: "/")
+            while cleanName.hasPrefix("/") { cleanName.removeFirst() }
+            dict[cleanName] = data
         }
         return dict
     }
@@ -473,7 +528,19 @@ public enum OfficeCodec {
 
     private static func parseDocx(_ raw: Data) throws -> ParsedOfficeDocument {
         let zip = try unzipMap(raw)
-        guard let docXml = zip["word/document.xml"] else {
+        var docXml = zip["word/document.xml"]
+        if docXml == nil,
+           let rootRelRaw = zip["_rels/.rels"],
+           let rootRel = try? parseXmlSafe(rootRelRaw) {
+            for rel in rootRel.children where rel.attr("Type").lowercased().hasSuffix("officedocument") {
+                let norm = normalizeOpcPath(baseDir: "", rawTarget: rel.attr("Target"))
+                if let candidate = zip[norm] {
+                    docXml = candidate
+                    break
+                }
+            }
+        }
+        guard let docXml else {
             throw VaultError.invalidArgument("无效的 Word 文档")
         }
         let root = try parseXmlSafe(docXml)
@@ -488,7 +555,7 @@ public enum OfficeCodec {
         var sharedStrings: [String] = []
         if let ssRaw = zip["xl/sharedStrings.xml"], let ssRoot = try? parseXmlSafe(ssRaw) {
             for si in ssRoot.descendants(named: "si") {
-                sharedStrings.append(si.descendants(named: "t").map(\.allText).joined())
+                sharedStrings.append(extractSpreadsheetRichText(si))
             }
         }
 
@@ -496,14 +563,9 @@ public enum OfficeCodec {
         if let relRaw = zip["xl/_rels/workbook.xml.rels"], let relRoot = try? parseXmlSafe(relRaw) {
             for rel in relRoot.children {
                 let id = rel.attr("Id")
-                var tgt = rel.attr("Target")
-                if tgt.hasPrefix("/") { tgt.removeFirst() }
-                if !id.isEmpty && !tgt.isEmpty {
-                    if !tgt.hasPrefix("xl/") {
-                        if tgt.hasPrefix("./") { tgt.removeFirst(2) }
-                        tgt = "xl/\(tgt)"
-                    }
-                    relsMap[id] = tgt
+                let normTgt = normalizeOpcPath(baseDir: "xl", rawTarget: rel.attr("Target"))
+                if !id.isEmpty && !normTgt.isEmpty {
+                    relsMap[id] = normTgt
                 }
             }
         }
@@ -524,6 +586,7 @@ public enum OfficeCodec {
         }
 
         var sheets: [OfficeSheetData] = []
+        var wasTruncated = false
         for (sName, sPath) in specs {
             guard let wsRaw = zip[sPath], let wsRoot = try? parseXmlSafe(wsRaw) else { continue }
             var grid: [String: String] = [:]
@@ -552,7 +615,7 @@ public enum OfficeCodec {
                     let ctype = cEl.attr("t")
                     let val: String
                     if ctype == "inlineStr" {
-                        val = cEl.descendants(named: "t").map(\.allText).joined()
+                        val = extractSpreadsheetRichText(cEl)
                     } else {
                         let rawV = cEl.childElements(named: "v").first?.allText ?? ""
                         if ctype == "s", let si = Int(rawV), si >= 0, si < sharedStrings.count {
@@ -563,6 +626,14 @@ public enum OfficeCodec {
                             val = rawV
                         }
                     }
+
+                    if rIdx >= maxSheetRows || cIdx >= maxSheetCols {
+                        if !val.isEmpty {
+                            wasTruncated = true
+                        }
+                        continue
+                    }
+
                     if !val.isEmpty || (rIdx <= 60 && cIdx <= 20) {
                         grid["\(rIdx):\(cIdx)"] = val
                         if !val.isEmpty {
@@ -572,11 +643,13 @@ public enum OfficeCodec {
                     }
                 }
             }
-            let rowCount = max(1, maxR + 1)
-            let colCount = max(1, maxC + 1)
+            let rowCount = min(maxSheetRows, max(1, maxR + 1))
+            let colCount = min(maxSheetCols, max(1, maxC + 1))
             var rows2d: [[String]] = []
+            rows2d.reserveCapacity(rowCount)
             for r in 0..<rowCount {
                 var rArr: [String] = []
+                rArr.reserveCapacity(colCount)
                 for c in 0..<colCount {
                     rArr.append(grid["\(r):\(c)"] ?? "")
                 }
@@ -585,7 +658,7 @@ public enum OfficeCodec {
             sheets.append(OfficeSheetData(name: sName, rows: rows2d))
         }
         if sheets.isEmpty { sheets.append(OfficeSheetData(name: "Sheet1", rows: [[""]])) }
-        return ParsedOfficeDocument(docKind: "sheet", format: "xlsx", editable: true, sheets: sheets)
+        return ParsedOfficeDocument(docKind: "sheet", format: "xlsx", editable: !wasTruncated, sheets: sheets)
     }
 
     private static func parseDelimited(_ raw: Data, delimiter: Character, sheetName: String) -> ParsedOfficeDocument {
@@ -594,50 +667,74 @@ public enum OfficeCodec {
         var curRow: [String] = []
         var curCell = ""
         var inQuotes = false
+        var wasTruncated = false
         let chars = Array(text)
         var i = 0
         while i < chars.count {
+            if rows.count >= maxSheetRows {
+                wasTruncated = true
+                break
+            }
             let ch = chars[i]
             if inQuotes {
                 if ch == "\"" {
                     if i + 1 < chars.count && chars[i + 1] == "\"" {
-                        curCell.append("\"")
+                        if curRow.count < maxSheetCols { curCell.append("\"") }
                         i += 2
                         continue
                     } else {
                         inQuotes = false
                     }
                 } else {
-                    curCell.append(ch)
+                    if curRow.count < maxSheetCols { curCell.append(ch) }
                 }
             } else {
                 if ch == "\"" {
                     inQuotes = true
                 } else if ch == delimiter {
-                    curRow.append(curCell)
+                    if curRow.count < maxSheetCols {
+                        curRow.append(curCell)
+                    } else {
+                        wasTruncated = true
+                    }
                     curCell = ""
                 } else if ch == "\n" {
-                    curRow.append(curCell)
+                    if curRow.count < maxSheetCols {
+                        curRow.append(curCell)
+                    } else {
+                        wasTruncated = true
+                    }
                     curCell = ""
                     rows.append(curRow)
                     curRow = []
                 } else {
-                    curCell.append(ch)
+                    if curRow.count < maxSheetCols { curCell.append(ch) }
                 }
             }
             i += 1
         }
         if !curCell.isEmpty || !curRow.isEmpty {
-            curRow.append(curCell)
-            rows.append(curRow)
+            if rows.count < maxSheetRows {
+                if curRow.count < maxSheetCols {
+                    curRow.append(curCell)
+                } else {
+                    wasTruncated = true
+                }
+                rows.append(curRow)
+            } else {
+                wasTruncated = true
+            }
         }
         if rows.isEmpty { rows = [[""]] }
-        let colN = max(1, rows.map(\.count).max() ?? 1)
-        let normRows = rows.map { r in r + Array(repeating: "", count: max(0, colN - r.count)) }
+        let colN = min(maxSheetCols, max(1, rows.map(\.count).max() ?? 1))
+        let normRows = rows.prefix(maxSheetRows).map { r in
+            let p = Array(r.prefix(maxSheetCols))
+            return p + Array(repeating: "", count: max(0, colN - p.count))
+        }
         return ParsedOfficeDocument(
             docKind: "sheet",
             format: delimiter == "\t" ? "tsv" : "csv",
-            editable: true,
+            editable: !wasTruncated,
             sheets: [OfficeSheetData(name: sheetName.isEmpty ? "Sheet1" : sheetName, rows: normRows)]
         )
     }
@@ -668,14 +765,9 @@ public enum OfficeCodec {
         if let relRaw = zip["ppt/_rels/presentation.xml.rels"], let relRoot = try? parseXmlSafe(relRaw) {
             for rel in relRoot.children {
                 let id = rel.attr("Id")
-                var tgt = rel.attr("Target")
-                if tgt.hasPrefix("/") { tgt.removeFirst() }
-                if !id.isEmpty && !tgt.isEmpty {
-                    if !tgt.hasPrefix("ppt/") {
-                        if tgt.hasPrefix("./") { tgt.removeFirst(2) }
-                        tgt = "ppt/\(tgt)"
-                    }
-                    relsMap[id] = tgt
+                let normTgt = normalizeOpcPath(baseDir: "ppt", rawTarget: rel.attr("Target"))
+                if !id.isEmpty && !normTgt.isEmpty {
+                    relsMap[id] = normTgt
                 }
             }
         }
