@@ -622,19 +622,7 @@ public enum OcrClient {
 
     internal struct OhpResponseTooLargeError: Error {}
 
-    internal final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        static let shared = NoRedirectSessionDelegate()
-
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            completionHandler(nil)
-        }
-    }
+    internal typealias NoRedirectSessionDelegate = RunNoteCore.NoRedirectSessionDelegate
 
     internal static func normalizeRequestPath(_ rawPathWithQuery: String) -> String {
         let withoutFrag = (rawPathWithQuery.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "")
@@ -1027,6 +1015,20 @@ public enum OcrClient {
         case 0x61...0x66: return b - 0x61 + 10
         default: return nil
         }
+    }
+}
+
+internal final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static let shared = NoRedirectSessionDelegate()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 

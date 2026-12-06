@@ -294,6 +294,7 @@ public func parseTextVoiceClips(_ content: [String: JSONValue]) -> [VoiceClipDat
 public enum VoiceClient {
     public static let defaultPort: Int = defaultVoicePort
     public static let maxAudioUploadBytes: Int = 50 * 1024 * 1024
+    public static let maxResponseBytes: Int = 16 * 1024 * 1024
     public static let deployCommand: String =
         "# 1. 启动语音与翻译服务（放行 TCP 18630）\n" +
         "docker run -d --name voice-hub --restart unless-stopped -p 18630:18630 -v voice-models:/opt/voice-hub/models ghcr.io/yellowdking/voice-hub:latest\n\n" +
@@ -385,7 +386,24 @@ public enum VoiceClient {
         let ticket: String
         let sessionKey: String
         let expiresAtUptime: TimeInterval
+        let expiresAtWall: Date
         let clockOffsetSec: TimeInterval
+    }
+
+    internal static func clampClockOffset(_ rawOffset: TimeInterval) -> TimeInterval {
+        guard rawOffset.isFinite else { return 0.0 }
+        return min(max(rawOffset, -86_400.0), 86_400.0)
+    }
+
+    internal static func safeTimestampInt64(
+        nowWall: TimeInterval = Date().timeIntervalSince1970,
+        offsetSec: TimeInterval
+    ) -> Int64 {
+        let base = nowWall.isFinite ? nowWall : Date().timeIntervalSince1970
+        let sum = base + clampClockOffset(offsetSec)
+        guard sum.isFinite else { return Int64(Date().timeIntervalSince1970) }
+        let clamped = min(max(sum, 0.0), Double(Int64.max - 1024))
+        return Int64(clamped)
     }
 
     private final class SessionStore: @unchecked Sendable {
@@ -394,17 +412,30 @@ public enum VoiceClient {
         private var offsets: [String: TimeInterval] = [:]
 
         func get(baseUrl: String) -> CachedSession? {
-            let now = ProcessInfo.processInfo.systemUptime
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let nowWall = Date()
             lock.lock()
             defer { lock.unlock() }
-            guard let s = sessions[baseUrl], (s.expiresAtUptime - now) > 45.0 else { return nil }
+            guard let s = sessions[baseUrl],
+                  (s.expiresAtUptime - nowUptime) > 45.0,
+                  s.expiresAtWall.timeIntervalSince(nowWall) > 45.0 else {
+                return nil
+            }
             return s
         }
 
         func put(baseUrl: String, session: CachedSession) {
+            let clamped = VoiceClient.clampClockOffset(session.clockOffsetSec)
+            let normalized = CachedSession(
+                ticket: session.ticket,
+                sessionKey: session.sessionKey,
+                expiresAtUptime: session.expiresAtUptime,
+                expiresAtWall: session.expiresAtWall,
+                clockOffsetSec: clamped
+            )
             lock.lock()
-            sessions[baseUrl] = session
-            offsets[baseUrl] = session.clockOffsetSec
+            sessions[baseUrl] = normalized
+            offsets[baseUrl] = clamped
             lock.unlock()
         }
 
@@ -421,8 +452,9 @@ public enum VoiceClient {
         }
 
         func setOffset(baseUrl: String, offset: TimeInterval) {
+            let clamped = VoiceClient.clampClockOffset(offset)
             lock.lock()
-            offsets[baseUrl] = min(max(offset, -86_400.0), 86_400.0)
+            offsets[baseUrl] = clamped
             lock.unlock()
         }
 
@@ -443,8 +475,23 @@ public enum VoiceClient {
         cfg.timeoutIntervalForResource = 240
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldSetCookies = false
-        return URLSession(configuration: cfg)
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: NoRedirectSessionDelegate.shared, delegateQueue: nil)
     }()
+
+    private static func fetchBoundedData(for req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = try await urlSession.data(for: req, delegate: NoRedirectSessionDelegate.shared)
+        guard let http = resp as? HTTPURLResponse else {
+            throw VaultError.ioError("连接失败")
+        }
+        if (300..<400).contains(http.statusCode) {
+            throw VaultError.ioError("服务重定向已拦截")
+        }
+        if http.expectedContentLength > Int64(maxResponseBytes) || data.count > maxResponseBytes {
+            throw VaultError.ioError("响应数据过大")
+        }
+        return (data, http)
+    }
 
     public static func clearSessionCache() {
         store.clear()
@@ -633,8 +680,8 @@ public enum VoiceClient {
     }
 
     private static func performHandshake(baseUrl: String, allowClockRetry: Bool = true) async throws -> CachedSession {
-        let curOffset = store.offset(baseUrl: baseUrl)
-        let ts = Int64(Date().timeIntervalSince1970 + curOffset)
+        let curOffset = clampClockOffset(store.offset(baseUrl: baseUrl))
+        let ts = safeTimestampInt64(offsetSec: curOffset)
         let clientNonce = randomHex(byteCount: 16)
         let proof = computeHandshakeProof(timestamp: ts, clientNonce: clientNonce, clientName: clientId)
         let payload = CanonicalJSON.encode(.object([
@@ -654,16 +701,14 @@ public enum VoiceClient {
         req.setValue(vhpVersion, forHTTPHeaderField: "X-VHP-Version")
         req.setValue(proof, forHTTPHeaderField: "X-VHP-Proof")
 
-        let (data, resp) = try await urlSession.data(for: req)
-        guard let http = resp as? HTTPURLResponse else {
-            throw VaultError.ioError("连接失败")
-        }
+        let (data, http) = try await fetchBoundedData(for: req)
         let bodyStr = String(decoding: data, as: UTF8.self)
         if http.statusCode == 409 && allowClockRetry {
             let hdrTime = http.value(forHTTPHeaderField: "X-VHP-Server-Time").flatMap(Double.init)
             let jsonTime = (try? JSONValue.parseJSONString(bodyStr))?.objectValue?["server_time"]?.doubleValue
-            if let srvTime = hdrTime ?? jsonTime, srvTime > 0 {
-                store.setOffset(baseUrl: baseUrl, offset: srvTime - Date().timeIntervalSince1970)
+            if let srvTime = hdrTime ?? jsonTime, srvTime.isFinite, srvTime > 0 {
+                let delta = clampClockOffset(srvTime - Date().timeIntervalSince1970)
+                store.setOffset(baseUrl: baseUrl, offset: delta)
                 return try await performHandshake(baseUrl: baseUrl, allowClockRetry: false)
             }
         }
@@ -674,15 +719,17 @@ public enum VoiceClient {
               let serverNonce = obj["server_nonce"]?.stringValue, !serverNonce.isEmpty else {
             throw VaultError.ioError("服务握手失败")
         }
-        let expiresIn = max(30.0, obj["expires_in"]?.doubleValue ?? 600.0)
+        let rawExp = obj["expires_in"]?.doubleValue ?? 600.0
+        let expiresIn = rawExp.isFinite ? min(max(30.0, rawExp), 86_400.0) : 600.0
         var newOffset = curOffset
-        if let srvTime = obj["server_time"]?.doubleValue, srvTime > 0 {
-            newOffset = srvTime - Date().timeIntervalSince1970
+        if let srvTime = obj["server_time"]?.doubleValue, srvTime.isFinite, srvTime > 0 {
+            newOffset = clampClockOffset(srvTime - Date().timeIntervalSince1970)
         }
         let session = CachedSession(
             ticket: ticket,
             sessionKey: deriveSessionKey(clientNonce: clientNonce, serverNonce: serverNonce),
             expiresAtUptime: ProcessInfo.processInfo.systemUptime + expiresIn,
+            expiresAtWall: Date().addingTimeInterval(expiresIn),
             clockOffsetSec: newOffset
         )
         store.put(baseUrl: baseUrl, session: session)
@@ -704,7 +751,7 @@ public enum VoiceClient {
             } else {
                 session = try await performHandshake(baseUrl: baseUrl)
             }
-            let ts = Int64(Date().timeIntervalSince1970 + store.offset(baseUrl: baseUrl))
+            let ts = safeTimestampInt64(offsetSec: store.offset(baseUrl: baseUrl))
             let nonce = randomHex(byteCount: 12)
             let sig = signRequest(
                 sessionKey: session.sessionKey,
@@ -730,14 +777,13 @@ public enum VoiceClient {
             req.setValue(nonce, forHTTPHeaderField: "X-VHP-Nonce")
             req.setValue(sig, forHTTPHeaderField: "X-VHP-Signature")
 
-            let (data, resp) = try await urlSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse else {
-                throw VaultError.ioError("连接失败")
-            }
+            let (data, http) = try await fetchBoundedData(for: req)
             let text = String(decoding: data, as: UTF8.self)
             if (http.statusCode == 401 || http.statusCode == 409) && attempt == 0 {
-                if let srvTime = http.value(forHTTPHeaderField: "X-VHP-Server-Time").flatMap(Double.init), srvTime > 0 {
-                    store.setOffset(baseUrl: baseUrl, offset: srvTime - Date().timeIntervalSince1970)
+                if let srvTime = http.value(forHTTPHeaderField: "X-VHP-Server-Time").flatMap(Double.init),
+                   srvTime.isFinite, srvTime > 0 {
+                    let delta = clampClockOffset(srvTime - Date().timeIntervalSince1970)
+                    store.setOffset(baseUrl: baseUrl, offset: delta)
                 }
                 store.remove(baseUrl: baseUrl)
                 continue
