@@ -64,15 +64,15 @@ extension RunNoteCoreTests {
         XCTAssertEqual(RelayGate.statusLabel(mode: "custom", customEndpoint: ""), "未配置自定义中继")
         XCTAssertEqual(RelayGate.statusLabel(mode: "custom", customEndpoint: "127.0.0.1:18620"), "自定义中继")
 
-        // Offline config propagation in OcrConfig / VoiceConfig
+        // Offline config propagation in OcrConfig / VoiceConfig (`v3.6.0` built-in offline engine active)
         let offlineOcr = OcrConfig(mode: "offline")
         XCTAssertEqual(offlineOcr.mode, "offline")
-        XCTAssertFalse(offlineOcr.configured)
+        XCTAssertTrue(offlineOcr.configured)
         XCTAssertEqual(offlineOcr.statusText, "本地离线")
 
         let offlineVoice = VoiceConfig(mode: "offline")
         XCTAssertEqual(offlineVoice.mode, "offline")
-        XCTAssertFalse(offlineVoice.configured)
+        XCTAssertTrue(offlineVoice.configured)
         XCTAssertEqual(offlineVoice.statusText, "本地离线")
 
         // Passcode verification via RelayGate -> OcrClient.verifyCnRelayPasscode (zero plaintext literal)

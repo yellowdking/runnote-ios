@@ -50,6 +50,9 @@ public struct OcrConfig: Codable, Sendable, Equatable {
 
     public var configured: Bool {
         let m = RelayGate.normalizeMode(mode)
+        if m == RelayGate.modeOffline {
+            return true
+        }
         if m == RelayGate.modeCustom {
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
