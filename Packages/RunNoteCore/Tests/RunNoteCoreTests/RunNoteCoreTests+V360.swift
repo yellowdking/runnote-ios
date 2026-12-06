@@ -131,7 +131,7 @@ extension RunNoteCoreTests {
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertTrue(
-            normalizedClient.contains("RUNNOTE") && normalizedDirect.contains("360"),
+            normalizedClient.contains("RUNNOTE") && normalizedClient.contains("360"),
             "Unexpected OcrClient offline output: '\(clientRes.text)'"
         )
 
