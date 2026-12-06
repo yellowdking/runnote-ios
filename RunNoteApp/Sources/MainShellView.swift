@@ -8,19 +8,29 @@ final class PrivacyCurtainWindowManager {
     private var overlayWindow: UIWindow?
     private var hostingController: UIHostingController<PrivacyCurtainView>?
 
+    private func resolveWindowScene() -> UIWindowScene? {
+        var fallback: UIWindowScene?
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene else { continue }
+            if fallback == nil {
+                fallback = ws
+            }
+            if ws.activationState == .foregroundActive || ws.activationState == .foregroundInactive {
+                return ws
+            }
+        }
+        return fallback
+    }
+
     func update(visible: Bool, theme: String) {
         let palette = theme == "dark" ? RunNotePalette.inkJadeDark : RunNotePalette.celadonLight
         if visible {
-            if overlayWindow == nil,
-               let scene = UIApplication.shared.connectedScenes
-                   .compactMap({ $0 as? UIWindowScene })
-                   .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
-                   ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            if overlayWindow == nil, let scene = resolveWindowScene() {
                 let win = UIWindow(windowScene: scene)
-                win.windowLevel = .alert + 1
-                win.backgroundColor = .clear
+                win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1.0)
+                win.backgroundColor = UIColor.clear
                 let host = UIHostingController(rootView: PrivacyCurtainView(palette: palette))
-                host.view.backgroundColor = .clear
+                host.view.backgroundColor = UIColor.clear
                 win.rootViewController = host
                 self.hostingController = host
                 self.overlayWindow = win
