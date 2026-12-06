@@ -43,18 +43,23 @@ public enum NoteCodec {
     }
 
     public static func parseIsoEpoch(_ raw: String?) -> Int64? {
+        guard let ts = parseIsoTimeInterval(raw) else { return nil }
+        return Int64(ts)
+    }
+
+    internal static func parseIsoTimeInterval(_ raw: String?) -> TimeInterval? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
         let fracFmt = ISO8601DateFormatter()
         fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let d = fracFmt.date(from: trimmed) {
-            return Int64(d.timeIntervalSince1970)
+            return d.timeIntervalSince1970
         }
         let stdFmt = ISO8601DateFormatter()
         stdFmt.formatOptions = [.withInternetDateTime]
         if let d = stdFmt.date(from: trimmed) {
-            return Int64(d.timeIntervalSince1970)
+            return d.timeIntervalSince1970
         }
         return nil
     }
@@ -782,6 +787,7 @@ public enum NoteCodec {
                 if !vc.title.isEmpty { parts.append(vc.title) }
                 if !vc.transcript.isEmpty { parts.append(vc.transcript) }
                 if let tr = vc.translation?.text, !tr.isEmpty { parts.append(tr) }
+                if !vc.summaryNote.isEmpty { parts.append(vc.summaryNote) }
                 for ann in vc.annotations where !ann.text.isEmpty { parts.append(ann.text) }
             }
             let combined = "\(htmlStr)\n\(mdStr)"
@@ -1232,9 +1238,125 @@ public enum NoteCodec {
 
         switch note.type {
         case "text":
-            let md = note.content["markdown"]?.stringValue ?? ""
-            let html = note.content["html"]?.stringValue ?? ""
-            lines.append(!md.isEmpty ? md : htmlToMarkdown(html))
+            let sanitized = sanitizeTextNoteContent(note.content)
+            let md = sanitized["markdown"]?.stringValue ?? ""
+            let html = sanitized["html"]?.stringValue ?? ""
+            let baseMd = stripLegacyDiagramFooterMarkdown(!md.isEmpty ? md : htmlToMarkdown(html))
+
+            let docList = parseTextDocAttachments(sanitized)
+            var docMap: [String: DocAttachmentData] = [:]
+            for doc in docList { docMap[doc.id] = doc }
+
+            let voiceList = parseTextVoiceClips(sanitized)
+            var voiceMap: [String: VoiceClipData] = [:]
+            for vc in voiceList { voiceMap[vc.id] = vc }
+
+            let diagrams = extractLinkedDiagrams(content: sanitized)
+
+            func renderDocQuote(_ doc: DocAttachmentData?, fallback: String = "附件") -> String {
+                guard let doc else {
+                    let clean = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return "> **[文档]** \(clean.isEmpty ? "附件" : clean)"
+                }
+                return "> **[文档]** \(doc.fileName)"
+            }
+
+            func renderVoiceQuote(_ vc: VoiceClipData?, fallback: String = "语音片段") -> String {
+                guard let vc else {
+                    let clean = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return "> **[语音]** \(clean.isEmpty ? "语音片段" : clean)"
+                }
+                let rawTitle = vc.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = rawTitle.isEmpty ? "语音片段" : rawTitle
+                var vLines: [String] = ["> **[语音]** \(title)（\(formatAudioDurationMs(vc.durationMs))）"]
+                let memo = vc.summaryNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !memo.isEmpty {
+                    for ln in memo.components(separatedBy: "\n") {
+                        vLines.append("> 备注：\(ln)")
+                    }
+                }
+                for ann in vc.annotations {
+                    let txt = ann.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !txt.isEmpty {
+                        vLines.append("> - [\(formatAudioDurationMs(ann.timestampMs))] \(txt)")
+                    }
+                }
+                let tx = vc.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tx.isEmpty {
+                    for ln in tx.components(separatedBy: "\n") {
+                        vLines.append("> \(ln)")
+                    }
+                }
+                if let tr = vc.translation {
+                    let trText = tr.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trText.isEmpty {
+                        vLines.append("> 译文 (\(tr.targetLang))：\(trText)")
+                    }
+                }
+                return vLines.joined(separator: "\n")
+            }
+
+            var referencedDocIds = Set<String>()
+            var referencedVoiceIds = Set<String>()
+            var expandedMd = baseMd
+            let matches = mdInlineMediaBlockRegex.matches(
+                in: baseMd,
+                range: NSRange(baseMd.startIndex..<baseMd.endIndex, in: baseMd)
+            )
+            for m in matches.reversed() where m.numberOfRanges >= 4 {
+                guard let fullRange = Range(m.range(at: 0), in: expandedMd),
+                      let altRange = Range(m.range(at: 1), in: baseMd),
+                      let schemeRange = Range(m.range(at: 2), in: baseMd),
+                      let idRange = Range(m.range(at: 3), in: baseMd) else {
+                    continue
+                }
+                let scheme = baseMd[schemeRange].lowercased()
+                let refId = String(baseMd[idRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawAlt = String(baseMd[altRange])
+                let replacement: String?
+                if scheme == "doc" {
+                    referencedDocIds.insert(refId)
+                    replacement = renderDocQuote(docMap[refId], fallback: rawAlt)
+                } else if scheme == "voice" {
+                    referencedVoiceIds.insert(refId)
+                    replacement = renderVoiceQuote(voiceMap[refId], fallback: rawAlt)
+                } else {
+                    replacement = nil
+                }
+                if let rep = replacement {
+                    let needsLeadNl = fullRange.lowerBound > expandedMd.startIndex
+                        && expandedMd[expandedMd.index(before: fullRange.lowerBound)] != "\n"
+                    let needsTrailNl = fullRange.upperBound < expandedMd.endIndex
+                        && expandedMd[fullRange.upperBound] != "\n"
+                    let padded = "\(needsLeadNl ? "\n" : "")\(rep)\(needsTrailNl ? "\n" : "")"
+                    expandedMd.replaceSubrange(fullRange, with: padded)
+                }
+            }
+
+            var bodyBlocks: [String] = []
+            if !expandedMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                bodyBlocks.append(expandedMd.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            for doc in docList where !referencedDocIds.contains(doc.id) {
+                bodyBlocks.append(renderDocQuote(doc))
+            }
+            for vc in voiceList where !referencedVoiceIds.contains(vc.id) {
+                bodyBlocks.append(renderVoiceQuote(vc))
+            }
+            if !diagrams.isEmpty {
+                var diagLines: [String] = ["## 关联图示", ""]
+                for diag in diagrams {
+                    let typeLabel: String
+                    switch diag.type {
+                    case "mindmap": typeLabel = "思维导图"
+                    case "topology": typeLabel = "网络拓扑"
+                    default: typeLabel = "涂鸦画板"
+                    }
+                    diagLines.append("- \(diag.title)（\(typeLabel)）")
+                }
+                bodyBlocks.append(diagLines.joined(separator: "\n"))
+            }
+            lines.append(bodyBlocks.joined(separator: "\n\n"))
         case "mindmap":
             let rootId = note.content["rootId"]?.stringValue ?? "root"
             let nodesObj = note.content["nodes"]?.objectValue ?? [:]
