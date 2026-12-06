@@ -281,8 +281,7 @@ public enum PdfZoneProcessor {
         if Task.isCancelled {
             return MultiZoneRecognizeResult(ok: false, error: "已取消", code: "CANCELLED")
         }
-        let cleanOcrMode = ocrConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleanOcrMode != "builtin_cn" && cleanOcrMode != "custom" {
+        guard RelayGate.isRelayActive(ocrConfig.mode) else {
             return MultiZoneRecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
 

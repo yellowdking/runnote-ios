@@ -42,6 +42,20 @@ public enum OcrClient {
     private static let builtinAppId = Data("com.yellowdking.runnote".utf8)
     private static let builtinDomain = Data("runnote:builtin-ocr:v1".utf8)
     private static let builtinSealedHex = "3ad98c232d070dc6f1166478614fb609d2ddd4"
+    private static let cnRelayPassSha256 = "3653351a69ff17d6cc59561cc83999e5e727b8d65a900def8baf079d3a64328a"
+
+    public static func verifyCnRelayPasscode(_ raw: String) -> Bool {
+        let cand = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cand.isEmpty else { return false }
+        let digest = SHA256.hash(data: Data("runnote:cn-relay:\(cand)".utf8))
+        let hex = hexEncode(Data(digest))
+        guard hex.count == cnRelayPassSha256.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(hex.utf8, cnRelayPassSha256.utf8) {
+            diff |= (a ^ b)
+        }
+        return diff == 0
+    }
 
     public struct PingResult: Sendable, Equatable {
         public let ok: Bool
@@ -447,23 +461,25 @@ public enum OcrClient {
     // MARK: - Public Ping & Recognize Entrypoints
 
     public static func ping(config: OcrConfig) async -> PingResult {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleanMode != "builtin_cn" && cleanMode != "custom" {
+        let cleanMode = RelayGate.normalizeMode(config.mode)
+        guard RelayGate.isRelayActive(cleanMode) else {
+            DiagLogger.shared.record(domain: "ocr", code: "RELAY_DISABLED", stage: "ping", ok: false)
             return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
-        return await ping(host: cleanMode == "custom" ? config.host : "", port: config.port, mode: cleanMode)
+        return await ping(host: cleanMode == RelayGate.modeCustom ? config.host : "", port: config.port, mode: cleanMode)
     }
 
     public static func ping(host: String = "", port: Int = 18620, mode: String = "builtin") async -> PingResult {
-        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(mode)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (cleanHost, port)
         } else {
             if cleanHost.isEmpty {
+                DiagLogger.shared.record(domain: "ocr", code: "RELAY_DISABLED", stage: "ping", ok: false)
                 return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
             }
             (effHost, effPort) = (cleanHost, port)
@@ -473,9 +489,11 @@ public enum OcrClient {
         do {
             ep = try parseEndpoint(hostOrUrl: effHost, port: effPort)
         } catch {
+            DiagLogger.shared.record(domain: "ocr", code: "INVALID_ENDPOINT", stage: "ping", ok: false, detail: effHost)
             return PingResult(ok: false, error: "服务地址无效", code: "INVALID_ENDPOINT")
         }
         guard !ep.baseUrl.isEmpty else {
+            DiagLogger.shared.record(domain: "ocr", code: "NOT_CONFIGURED", stage: "ping", ok: false)
             return PingResult(ok: false, error: "未配置识别服务", code: "NOT_CONFIGURED")
         }
 
@@ -493,19 +511,25 @@ public enum OcrClient {
             let caps = extractCapabilitiesFromModelsJSON(String(decoding: respBytes, as: UTF8.self))
             capabilitiesStore.put(baseUrl: ep.baseUrl, caps: caps)
             let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(domain: "ocr", code: "OK", stage: "ping", ok: true, durationMs: ms)
             return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
         } catch let httpErr as OhpHttpError {
             if httpErr.statusCode == 404 {
                 if await probeLegacyHealth(endpoint: ep, timeout: 6.0) {
                     capabilitiesStore.put(baseUrl: ep.baseUrl, caps: [])
                     let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+                    DiagLogger.shared.record(domain: "ocr", code: "OK_LEGACY", stage: "ping", ok: true, durationMs: ms)
                     return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
                 }
             }
             let mapped = mapHttpError(httpErr.statusCode, body: httpErr.body)
+            let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(domain: "ocr", code: mapped.code, stage: "ping", ok: false, durationMs: ms, detail: mapped.error)
             return PingResult(ok: false, error: mapped.error, code: mapped.code)
         } catch {
             let mapped = mapNetworkError(error)
+            let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(domain: "ocr", code: mapped.code, stage: "ping", ok: false, durationMs: ms, detail: mapped.error)
             return PingResult(ok: false, error: mapped.error, code: mapped.code)
         }
     }
@@ -520,8 +544,8 @@ public enum OcrClient {
         mime: String,
         config: OcrConfig
     ) async -> RecognizeResult {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleanMode != "builtin_cn" && cleanMode != "custom" {
+        let cleanMode = RelayGate.normalizeMode(config.mode)
+        guard RelayGate.isRelayActive(cleanMode) else {
             return RecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
         return await autoIndexQueue.enqueue {
@@ -542,11 +566,11 @@ public enum OcrClient {
         format: String = "text",
         timeout: TimeInterval = 90.0
     ) async -> RecognizeResult {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(config.mode)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (config.host, config.port)
         } else {
             return RecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")

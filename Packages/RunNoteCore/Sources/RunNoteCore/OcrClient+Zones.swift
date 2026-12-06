@@ -66,11 +66,11 @@ extension OcrClient {
 
     /// Queries `/v1/models` and caches advertised server `capabilities` (e.g. `"zones_v1"`, `"pages_v1"`, `"dual_markdown"`).
     public static func fetchCapabilities(config: OcrConfig, timeout: TimeInterval = 8.0) async -> Set<String> {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(config.mode)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (config.host, config.port)
         } else {
             return []
@@ -252,11 +252,11 @@ extension OcrClient {
         includeMarkdown: Bool = true,
         timeout: TimeInterval = 110.0
     ) async -> RawZoneBatchResponse {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(config.mode)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (config.host, config.port)
         } else {
             return RawZoneBatchResponse(ok: false, error: "连接失败", code: "RELAY_DISABLED")
