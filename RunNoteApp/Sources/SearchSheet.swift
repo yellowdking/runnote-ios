@@ -84,10 +84,17 @@ public struct SearchSheet: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(palette.textMuted)
                             }
-                            Text(item.summary.title.isEmpty ? "无标题" : item.summary.title)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if item.summary.noteLocked {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                }
+                                Text(item.summary.title.isEmpty ? "无标题" : item.summary.title)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .lineLimit(1)
+                            }
                             if !item.snippet.isEmpty {
                                 Text(item.snippet)
                                     .font(.system(size: 13))
