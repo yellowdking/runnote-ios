@@ -1249,6 +1249,7 @@ struct TextMarkdownPreviewPane: View {
     var docAttachments: [DocAttachmentData] = []
     var readOnly: Bool = false
     var onUpdateDoc: ((DocAttachmentData) -> Void)? = nil
+    var onOpenWikiLink: ((String) -> Void)? = nil
     let vault: VaultManager
     let onPreviewAsset: (String) -> Void
     let onToggleTodoLine: (Int) -> Void
@@ -1299,12 +1300,12 @@ struct TextMarkdownPreviewPane: View {
                                     onPreviewAsset(aid)
                                 }
                                 .frame(width: fullW * frac)
-                                Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                                Text(renderMarkdownWithWikiLinks(text, accent: palette.accent))
                                     .font(.system(size: 16))
                                     .foregroundStyle(palette.textPrimary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             } else {
-                                Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                                Text(renderMarkdownWithWikiLinks(text, accent: palette.accent))
                                     .font(.system(size: 16))
                                     .foregroundStyle(palette.textPrimary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1337,6 +1338,13 @@ struct TextMarkdownPreviewPane: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .measureContainerWidth(into: $previewWidth)
+        .environment(\.openURL, OpenURLAction { url in
+            if let target = extractWikiLinkTargetFromURL(url), let onOpenWikiLink {
+                onOpenWikiLink(target)
+                return .handled
+            }
+            return .systemAction
+        })
     }
 
     private func parsePreviewBlocks(_ source: String) -> [PreviewBlock] {
@@ -1441,28 +1449,43 @@ struct TextMarkdownPreviewPane: View {
 
         var cells: [String] = []
         var current = ""
-        var escaped = false
+        let chars = Array(working)
+        var i = 0
+        var wikiDepth = 0
 
-        for ch in working {
-            if escaped {
-                if ch == "|" {
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" && i + 1 < chars.count {
+                let next = chars[i + 1]
+                if next == "|" {
                     current.append("|")
                 } else {
                     current.append("\\")
-                    current.append(ch)
+                    current.append(next)
                 }
-                escaped = false
-            } else if ch == "\\" {
-                escaped = true
-            } else if ch == "|" {
+                i += 2
+                continue
+            }
+            if ch == "[" && i + 1 < chars.count && chars[i + 1] == "[" {
+                wikiDepth += 1
+                current.append("[[")
+                i += 2
+                continue
+            }
+            if ch == "]" && i + 1 < chars.count && chars[i + 1] == "]" && wikiDepth > 0 {
+                wikiDepth -= 1
+                current.append("]]")
+                i += 2
+                continue
+            }
+            if ch == "|" && wikiDepth == 0 {
                 cells.append(current.trimmingCharacters(in: .whitespaces))
                 current = ""
-            } else {
-                current.append(ch)
+                i += 1
+                continue
             }
-        }
-        if escaped {
-            current.append("\\")
+            current.append(ch)
+            i += 1
         }
         cells.append(current.trimmingCharacters(in: .whitespaces))
         return cells
@@ -1534,15 +1557,15 @@ struct TextMarkdownPreviewPane: View {
                     }
                     .buttonStyle(.plain)
                 } else if stripped.hasPrefix("# ") {
-                    Text(String(stripped.dropFirst(2)))
+                    Text(renderMarkdownWithWikiLinks(String(stripped.dropFirst(2)), accent: palette.accent))
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                 } else if stripped.hasPrefix("## ") {
-                    Text(String(stripped.dropFirst(3)))
+                    Text(renderMarkdownWithWikiLinks(String(stripped.dropFirst(3)), accent: palette.accent))
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                 } else if stripped.hasPrefix("### ") {
-                    Text(String(stripped.dropFirst(4)))
+                    Text(renderMarkdownWithWikiLinks(String(stripped.dropFirst(4)), accent: palette.accent))
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                 } else if stripped.hasPrefix("> ") {
@@ -1550,7 +1573,7 @@ struct TextMarkdownPreviewPane: View {
                         Capsule()
                             .fill(palette.accent)
                             .frame(width: 3)
-                        Text(String(stripped.dropFirst(2)))
+                        Text(renderMarkdownWithWikiLinks(String(stripped.dropFirst(2)), accent: palette.accent))
                             .font(.system(size: 15))
                             .foregroundStyle(palette.textSecondary)
                     }
@@ -1561,12 +1584,12 @@ struct TextMarkdownPreviewPane: View {
                     HStack(alignment: .top, spacing: 8) {
                         Text("•")
                             .foregroundStyle(palette.accent)
-                        Text(String(stripped.dropFirst(2)))
+                        Text(renderMarkdownWithWikiLinks(String(stripped.dropFirst(2)), accent: palette.accent))
                             .font(.system(size: 16))
                             .foregroundStyle(palette.textPrimary)
                     }
                 } else {
-                    Text((try? AttributedString(markdown: stripped)) ?? AttributedString(stripped))
+                    Text(renderMarkdownWithWikiLinks(stripped, accent: palette.accent))
                         .font(.system(size: 16))
                         .foregroundStyle(palette.textPrimary)
                 }
@@ -1710,7 +1733,7 @@ private struct PreviewPipeTableView: View {
                 let rawText = cIdx < cells.count ? cells[cIdx] : ""
                 let txtAlign = cIdx < alignments.count ? alignments[cIdx] : .leading
 
-                Text((try? AttributedString(markdown: rawText)) ?? AttributedString(rawText))
+                Text(renderMarkdownWithWikiLinks(rawText, accent: palette.accent))
                     .font(.system(size: 14, weight: isHeader ? .semibold : .regular))
                     .foregroundStyle(palette.textPrimary)
                     .multilineTextAlignment(txtAlign)
