@@ -583,6 +583,7 @@ public struct TextNoteEditorView: View {
                     isDirty = true
                     flushSaveImmediately()
                 }
+                .environmentObject(viewModel)
                 .environment(\.runPalette, palette)
             }
             .sheet(isPresented: $showTableSheet) {
@@ -827,6 +828,7 @@ public struct TextNoteEditorView: View {
             currentNote.trashed = nextNote.trashed
             currentNote.trashedAt = nextNote.trashedAt
             currentNote.syncMeta = nextNote.syncMeta
+            currentNote.noteLock = nextNote.noteLock
         }
     }
 
@@ -987,6 +989,18 @@ public struct TextNoteEditorView: View {
 
             Button {
                 flushSaveImmediately()
+                Task { await viewModel.openNoteLockSetup(forNoteId: currentNote.id) }
+            } label: {
+                let lockedConfigured = currentNote.noteLock?.enabled == true
+                Image(systemName: lockedConfigured ? "lock.open" : "lock")
+                    .font(.system(size: 15))
+                    .foregroundStyle(lockedConfigured ? palette.accent : palette.textMuted)
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel(currentNote.noteLock?.enabled == true ? "已加锁" : "加锁")
+
+            Button {
+                flushSaveImmediately()
                 if let summary = viewModel.saveNote(buildNoteSnapshot(), skipAutoHistory: true) {
                     Task { await viewModel.openSyncSheet(forNote: summary) }
                 }
@@ -998,6 +1012,27 @@ public struct TextNoteEditorView: View {
             }
 
             Menu {
+                if currentNote.noteLock?.enabled == true {
+                    Button {
+                        flushSaveImmediately()
+                        Task { await viewModel.relockNoteNow(noteId: currentNote.id) }
+                    } label: {
+                        Label("立即锁定", systemImage: "lock.fill")
+                    }
+                    Button {
+                        flushSaveImmediately()
+                        Task { await viewModel.openNoteLockSetup(forNoteId: currentNote.id) }
+                    } label: {
+                        Label("修改口令", systemImage: "lock")
+                    }
+                } else {
+                    Button {
+                        flushSaveImmediately()
+                        Task { await viewModel.openNoteLockSetup(forNoteId: currentNote.id) }
+                    } label: {
+                        Label("加锁", systemImage: "lock")
+                    }
+                }
                 Button {
                     showMetaSheet = true
                 } label: {
@@ -2433,4 +2468,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
