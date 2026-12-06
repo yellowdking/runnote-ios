@@ -836,7 +836,7 @@ public struct SyncCenterSheet: View {
     private func activeOfferCard(_ offer: SyncBridge.PairOfferInfo) -> some View {
         VStack(spacing: 12) {
             HStack {
-                Text(offerIsOneshot ? "等待对方接收…" : "等待对方加入…" )
+                Text(offerIsOneshot ? "等待对方接收…" : "等待对方加入…")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()

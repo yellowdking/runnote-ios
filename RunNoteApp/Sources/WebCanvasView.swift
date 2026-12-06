@@ -852,6 +852,24 @@ public struct WebCanvasEditorScreen: View {
                 Divider()
 
                 Button {
+                    Task {
+                        await controller.flushNow()
+                        await viewModel.presentPdfShare(for: controller.currentNote)
+                    }
+                } label: {
+                    Label("导出 PDF", systemImage: "doc.richtext")
+                }
+
+                Button {
+                    Task {
+                        await controller.flushNow()
+                        await viewModel.presentLongImageShare(for: controller.currentNote)
+                    }
+                } label: {
+                    Label("导出长图", systemImage: "photo.on.rectangle")
+                }
+
+                Button {
                     controller.exportCanvas(format: "png")
                 } label: {
                     Label("导出 PNG 图片", systemImage: "photo")
