@@ -145,7 +145,7 @@ public struct TextNoteEditorView: View {
             switch self {
             case .ocrFile: return [.pdf, .image]
             case .inlineAudio: return [.audio]
-            case .inlineDoc: return [.item]
+            case .inlineDoc: return [.pdf, .item]
             }
         }
     }
@@ -961,6 +961,18 @@ public struct TextNoteEditorView: View {
                     Task { await viewModel.openHistorySheet(forNoteId: currentNote.id) }
                 } label: {
                     Label("历史版本", systemImage: "clock.arrow.circlepath")
+                }
+                Button {
+                    flushSaveImmediately()
+                    Task { await viewModel.presentPdfShare(for: buildNoteSnapshot()) }
+                } label: {
+                    Label("导出 PDF", systemImage: "doc.richtext")
+                }
+                Button {
+                    flushSaveImmediately()
+                    Task { await viewModel.presentLongImageShare(for: buildNoteSnapshot()) }
+                } label: {
+                    Label("导出长图", systemImage: "photo")
                 }
                 Button {
                     flushSaveImmediately()
@@ -1842,8 +1854,27 @@ public struct TextNoteEditorView: View {
             return
         }
         let rawName = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (normMime, ext) = OfficeCodec.normalizeMimeAndExt(fileName: rawName, mime: "")
-        let finalName = rawName.isEmpty ? "文档\(ext)" : rawName
+        let isPdfHeader = bytes.starts(with: [0x25, 0x50, 0x44, 0x46, 0x2D])
+        let (detectedMime, detectedExt) = OfficeCodec.normalizeMimeAndExt(
+            fileName: rawName,
+            mime: isPdfHeader ? "application/pdf" : ""
+        )
+        let normMime = isPdfHeader ? "application/pdf" : detectedMime
+        let ext = isPdfHeader && detectedExt != ".pdf" ? ".pdf" : detectedExt
+        let finalName: String = {
+            if rawName.isEmpty {
+                return "文档\(ext)"
+            }
+            if isPdfHeader && !rawName.lowercased().hasSuffix(".pdf") {
+                return "\(rawName).pdf"
+            }
+            return rawName
+        }()
+        let docKind = isPdfHeader ? "pdf" : OfficeCodec.classifyDocKind(fileName: finalName, mime: normMime)
+        let pdfMeta: (pageCount: Int, extractedText: String) = (docKind == "pdf")
+            ? PdfAndImageExporter.inspectPdfMetadata(bytes)
+            : (0, "")
+
         guard let saved = try? viewModel.vault.saveAsset(rawBytes: bytes, mime: normMime, transcodeIfNeeded: false) else {
             viewModel.showToast("保存文档失败")
             return
@@ -1854,11 +1885,24 @@ public struct TextNoteEditorView: View {
             assetId: saved.assetId,
             fileName: finalName,
             mime: saved.mime,
-            docKind: OfficeCodec.classifyDocKind(fileName: finalName, mime: saved.mime),
+            docKind: docKind,
             sizeBytes: Int64(bytes.count),
-            updatedAt: NoteCodec.utcNowIso()
+            updatedAt: NoteCodec.utcNowIso(),
+            pageCount: pdfMeta.pageCount
         )
         insertDocAttachmentInline(newDoc, openEditorNow: false)
+
+        if docKind == "pdf", !pdfMeta.extractedText.isEmpty {
+            _ = try? viewModel.vault.indexPdfAttachment(
+                noteId: currentNote.id,
+                assetId: saved.assetId,
+                pdfData: bytes
+            )
+            if let latest = try? viewModel.vault.getNote(noteId: currentNote.id) {
+                currentNote.syncMeta = latest.syncMeta
+            }
+            viewModel.refreshNotes()
+        }
         viewModel.showToast("已插入文档")
     }
 
@@ -2275,4 +2319,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
