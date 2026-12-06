@@ -69,19 +69,22 @@ extension VaultManager {
         mime: String,
         markOcrIndexed: Bool = true
     ) throws -> (newAssetId: String, note: Note) {
-        try synchronized {
-            _ = try requireUnlocked()
-            let cleanNoteId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
-            let oldAid = oldAssetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard NoteCodec.isValidSafeId(cleanNoteId) else {
-                throw VaultError.invalidArgument("无效的笔记 ID")
-            }
-            guard NoteCodec.isValidAssetId(oldAid) else {
-                throw VaultError.invalidArgument("无效的资源 ID")
-            }
+        guard isUnlocked else { throw VaultError.locked }
+        let cleanNoteId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldAid = oldAssetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard NoteCodec.isValidSafeId(cleanNoteId) else {
+            throw VaultError.invalidArgument("无效的笔记 ID")
+        }
+        guard NoteCodec.isValidAssetId(oldAid) else {
+            throw VaultError.invalidArgument("无效的资源 ID")
+        }
 
-            let saved = try saveAsset(rawBytes: newRawBytes, mime: mime, transcodeIfNeeded: true)
-            let newAid = saved.assetId
+        // Perform heavy HEIC/48MP transcode before acquiring `lockObj`
+        let saved = try saveAsset(rawBytes: newRawBytes, mime: mime, transcodeIfNeeded: true)
+        let newAid = saved.assetId
+
+        return try synchronized {
+            _ = try requireUnlocked()
             var curNote = try getNote(noteId: cleanNoteId)
 
             if newAid == oldAid {
@@ -175,14 +178,19 @@ extension VaultManager {
     }
 
     @discardableResult
-    public func pruneOrphanAssets() throws -> Int {
+    public func pruneOrphanAssets(minAgeSec: TimeInterval = 0, now: Date = Date()) throws -> Int {
         try synchronized {
             let key = try requireUnlocked()
             let fm = FileManager.default
-            let files = (try? fm.contentsOfDirectory(at: assetsDir, includingPropertiesForKeys: nil)) ?? []
+            let files = (try? fm.contentsOfDirectory(
+                at: assetsDir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey]
+            )) ?? []
             var assetMap: [String: URL] = [:]
             for f in files where f.pathExtension == "rna" {
-                let stem = f.deletingPathExtension().lastPathComponent.lowercased()
+                let stem = f.deletingPathExtension().lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
                 if NoteCodec.isValidAssetId(stem) { assetMap[stem] = f }
             }
             guard !assetMap.isEmpty else { return 0 }
@@ -193,8 +201,8 @@ extension VaultManager {
             func collect(_ val: JSONValue) {
                 switch val {
                 case .string(let s):
-                    let low = s.lowercased()
-                    if low.count == 64 && known.contains(low) {
+                    let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if low.count == 64 && NoteCodec.isValidAssetId(low) && known.contains(low) {
                         referenced.insert(low)
                     } else if low.count >= 64 {
                         let nsRange = NSRange(low.startIndex..<low.endIndex, in: low)
@@ -219,8 +227,11 @@ extension VaultManager {
                 let nid = nf.deletingPathExtension().lastPathComponent
                 guard let note = try? readEncryptedNote(nf, noteId: nid, key: key) else { return 0 }
                 collect(.object(note.content))
-                for aid in note.syncMeta.ocrAssetIds where known.contains(aid.lowercased()) {
-                    referenced.insert(aid.lowercased())
+                for rawAid in note.syncMeta.ocrAssetIds {
+                    let aid = rawAid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if known.contains(aid) {
+                        referenced.insert(aid)
+                    }
                 }
             }
 
@@ -233,14 +244,25 @@ extension VaultManager {
                           let jv = try? VaultCrypto.decryptJSONValue(blob: blob, dek: key, expectedKind: VaultCrypto.kindHistory, fileId: "hist:\(hd.lastPathComponent):\(vid)"),
                           let ver = try? NoteVersion.fromJSONValue(jv) else { return 0 }
                     collect(.object(ver.note.content))
-                    for aid in ver.note.syncMeta.ocrAssetIds where known.contains(aid.lowercased()) {
-                        referenced.insert(aid.lowercased())
+                    for rawAid in ver.note.syncMeta.ocrAssetIds {
+                        let aid = rawAid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if known.contains(aid) {
+                            referenced.insert(aid)
+                        }
                     }
                 }
             }
 
+            let safeMinAge = max(0.0, minAgeSec)
             var removed = 0
             for (aid, url) in assetMap where !referenced.contains(aid) {
+                if safeMinAge > 0 {
+                    let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                    if let mtime = vals?.contentModificationDate ?? vals?.creationDate,
+                       now.timeIntervalSince(mtime) < safeMinAge {
+                        continue
+                    }
+                }
                 if (try? fm.removeItem(at: url)) != nil { removed += 1 }
             }
             return removed

@@ -490,14 +490,36 @@ extension VaultManager {
             let prevPeer = localSync.peers[peerKey]
             let lastSyncedHash = (prevPeer?.lastSyncedHash.isEmpty == false) ? prevPeer!.lastSyncedHash : localSync.baseHash
             let peerLastHash = prevPeer?.peerLastHash ?? ""
+            let resolvedIncTrashedAt: String? = inc.trashed
+                ? ((inc.trashedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? inc.trashedAt
+                    : (inc.updatedAt.isEmpty ? NoteCodec.utcNowIso() : inc.updatedAt))
+                : nil
 
-            // Case 2: Identical content -> idempotent refresh
+            // Case 2: Identical content -> idempotent refresh (plus trash state propagation)
             if incHash == localHash || incNormHash == localHash || (!peerLastHash.isEmpty && incHash == peerLastHash && localHash == lastSyncedHash) {
                 var updated = localNote
+                var metadataChanged = false
+                if updated.trashed != inc.trashed || (inc.trashed && updated.trashedAt != resolvedIncTrashedAt) {
+                    updated.trashed = inc.trashed
+                    updated.trashedAt = resolvedIncTrashedAt
+                    if inc.trashed {
+                        updated.pinned = false
+                    }
+                    if !inc.updatedAt.isEmpty {
+                        updated.updatedAt = inc.updatedAt
+                    }
+                    metadataChanged = true
+                }
                 var sm = localSync
                 sm.ocrAssetIds = Array(Set(localSync.ocrAssetIds + incOcrAids)).sorted()
                 updated.syncMeta = sm
                 try writeEncryptedNote(updated, key: key)
+                if metadataChanged {
+                    let prevOcr = String((index[cleanId]?.ocrText ?? sm.ocrText).prefix(4000))
+                    index[cleanId] = NoteCodec.makeNoteSummary(note: updated, prevOcrText: prevOcr)
+                    try persistIndex()
+                }
                 if !incOcr.isEmpty { _ = try updateNoteOcrText(noteId: cleanId, ocrText: incOcr, append: true) }
                 let summary = try recordNoteSynced(
                     noteId: cleanId,
@@ -508,7 +530,11 @@ extension VaultManager {
                     peerLastHash: incHash,
                     syncedRev: max(localSync.rev, incRev)
                 )
-                return IncomingMergeResult(action: "unchanged", note: try getNote(noteId: cleanId), summary: summary)
+                return IncomingMergeResult(
+                    action: metadataChanged ? "updated" : "unchanged",
+                    note: try getNote(noteId: cleanId),
+                    summary: summary
+                )
             }
 
             let localCleanSinceSync = !lastSyncedHash.isEmpty && localHash == lastSyncedHash
@@ -524,6 +550,11 @@ extension VaultManager {
                 merged.title = cleanIncTitle.isEmpty ? localNote.title : cleanIncTitle
                 merged.tags = inc.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 merged.content = inc.content
+                merged.trashed = inc.trashed
+                merged.trashedAt = resolvedIncTrashedAt
+                if inc.trashed {
+                    merged.pinned = false
+                }
                 merged.updatedAt = inc.updatedAt.isEmpty ? NoteCodec.utcNowIso() : inc.updatedAt
                 let savedHash = NoteCodec.computeNoteContentHash(merged)
                 let mergedRev = max(localSync.rev, incRev)
@@ -555,7 +586,13 @@ extension VaultManager {
 
             // Case 4: Concurrent conflict -> preserve both versions!
             _ = try? writeHistorySnapshot(localNote, label: "冲突前", auto: true)
-            let incomingWinsMain = inc.updatedAt >= localNote.updatedAt
+            let incomingWinsMain: Bool = {
+                if let incTs = NoteCodec.parseIsoTimeInterval(inc.updatedAt),
+                   let locTs = NoteCodec.parseIsoTimeInterval(localNote.updatedAt) {
+                    return incTs >= locTs
+                }
+                return inc.updatedAt >= localNote.updatedAt
+            }()
             let existingOcr = String((index[cleanId]?.ocrText ?? localSync.ocrText).prefix(4000))
 
             if incomingWinsMain {
@@ -581,6 +618,11 @@ extension VaultManager {
                 mainNote.title = cleanIncTitle.isEmpty ? localNote.title : cleanIncTitle
                 mainNote.tags = inc.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 mainNote.content = inc.content
+                mainNote.trashed = inc.trashed
+                mainNote.trashedAt = resolvedIncTrashedAt
+                if inc.trashed {
+                    mainNote.pinned = false
+                }
                 mainNote.updatedAt = inc.updatedAt.isEmpty ? NoteCodec.utcNowIso() : inc.updatedAt
                 let savedHash = NoteCodec.computeNoteContentHash(mainNote)
                 let nextRev = max(localSync.rev, incRev) + 1
