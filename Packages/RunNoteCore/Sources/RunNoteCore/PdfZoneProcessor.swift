@@ -281,6 +281,10 @@ public enum PdfZoneProcessor {
         if Task.isCancelled {
             return MultiZoneRecognizeResult(ok: false, error: "已取消", code: "CANCELLED")
         }
+        let cleanOcrMode = ocrConfig.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanOcrMode != "builtin_cn" && cleanOcrMode != "custom" {
+            return MultiZoneRecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+        }
 
         guard let doc = openPdfDocumentSafely(url: url) else {
             return MultiZoneRecognizeResult(ok: false, error: "读取文件失败", code: "INVALID_PDF")
@@ -349,7 +353,7 @@ public enum PdfZoneProcessor {
                     if !batchRes.ok {
                         lastError = batchRes.error
                         lastCode = batchRes.code
-                        if batchRes.code == "AUTH_FAILED" || batchRes.code == "NOT_CONFIGURED" || batchRes.code == "INVALID_ENDPOINT" {
+                        if batchRes.code == "AUTH_FAILED" || batchRes.code == "NOT_CONFIGURED" || batchRes.code == "INVALID_ENDPOINT" || batchRes.code == "RELAY_DISABLED" {
                             return MultiZoneRecognizeResult(
                                 ok: false,
                                 processedPages: completed,

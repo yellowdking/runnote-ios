@@ -447,15 +447,26 @@ public enum OcrClient {
     // MARK: - Public Ping & Recognize Entrypoints
 
     public static func ping(config: OcrConfig) async -> PingResult {
-        await ping(host: config.host, port: config.port, mode: config.mode)
+        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanMode != "builtin_cn" && cleanMode != "custom" {
+            return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+        }
+        return await ping(host: cleanMode == "custom" ? config.host : "", port: config.port, mode: cleanMode)
     }
 
     public static func ping(host: String = "", port: Int = 18620, mode: String = "builtin") async -> PingResult {
+        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let (effHost, effPort): (String, Int)
-        if mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "builtin" {
+        if cleanMode == "builtin_cn" {
             (effHost, effPort) = unsealBuiltinEndpoint()
+        } else if cleanMode == "custom" {
+            (effHost, effPort) = (cleanHost, port)
         } else {
-            (effHost, effPort) = (host, port)
+            if cleanHost.isEmpty {
+                return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+            }
+            (effHost, effPort) = (cleanHost, port)
         }
 
         let ep: ParsedEndpoint
@@ -509,7 +520,11 @@ public enum OcrClient {
         mime: String,
         config: OcrConfig
     ) async -> RecognizeResult {
-        await autoIndexQueue.enqueue {
+        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanMode != "builtin_cn" && cleanMode != "custom" {
+            return RecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
+        }
+        return await autoIndexQueue.enqueue {
             await recognize(
                 imageBytes: imageBytes,
                 mime: mime,
@@ -527,11 +542,14 @@ public enum OcrClient {
         format: String = "text",
         timeout: TimeInterval = 90.0
     ) async -> RecognizeResult {
+        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let (effHost, effPort): (String, Int)
-        if config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "builtin" {
+        if cleanMode == "builtin_cn" {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else {
+        } else if cleanMode == "custom" {
             (effHost, effPort) = (config.host, config.port)
+        } else {
+            return RecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
 
         let ep: ParsedEndpoint
