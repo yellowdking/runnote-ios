@@ -421,7 +421,8 @@ extension VaultManager {
     ) throws -> IncomingMergeResult {
         try synchronized {
             let key = try requireUnlocked()
-            let ntype = validNoteTypes.contains(incomingNote.type) ? incomingNote.type : "text"
+            let rawIncType = incomingNote.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ntype = NoteBlockRegistry.shared.isRegisteredNoteType(rawIncType) ? rawIncType : "text"
 
             var normContent = incomingNote.content
             if ntype == "text" {

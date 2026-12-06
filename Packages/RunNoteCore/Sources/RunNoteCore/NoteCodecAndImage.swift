@@ -83,74 +83,11 @@ public enum NoteCodec {
     }
 
     public static func defaultTitle(forType type: String) -> String {
-        switch type {
-        case "sketch": return "未命名涂鸦画板"
-        case "mindmap": return "未命名思维导图"
-        case "topology": return "未命名网络拓扑"
-        case "voice": return "未命名语音笔记"
-        default: return "未命名图文笔记"
-        }
+        NoteBlockRegistry.shared.defaultTitle(forType: type)
     }
 
     public static func defaultContent(forType type: String) -> [String: JSONValue] {
-        switch type {
-        case "voice":
-            return encodeVoiceNoteContent(VoiceClipData(id: "voice", title: "未命名语音笔记"))
-        case "sketch":
-            return [
-                "background": .string("dot"),
-                "viewport": .object(["x": .int(0), "y": .int(0), "zoom": .int(1)]),
-                "strokes": .array([]),
-                "shapes": .array([]),
-            ]
-        case "mindmap":
-            return [
-                "layout": .string("balanced"),
-                "viewport": .object(["x": .int(0), "y": .int(0), "zoom": .int(1)]),
-                "rootId": .string("root"),
-                "nodes": .object([
-                    "root": .object([
-                        "id": .string("root"),
-                        "parentId": .null,
-                        "text": .string("中心主题"),
-                        "color": .string("#4B8B78"),
-                        "collapsed": .bool(false),
-                        "order": .int(0),
-                    ]),
-                    "n1": .object([
-                        "id": .string("n1"),
-                        "parentId": .string("root"),
-                        "text": .string("分支想法一"),
-                        "color": .string("#4E7FA8"),
-                        "collapsed": .bool(false),
-                        "order": .int(0),
-                    ]),
-                    "n2": .object([
-                        "id": .string("n2"),
-                        "parentId": .string("root"),
-                        "text": .string("分支想法二"),
-                        "color": .string("#C88A52"),
-                        "collapsed": .bool(false),
-                        "order": .int(1),
-                    ]),
-                ]),
-            ]
-        case "topology":
-            return [
-                "gridSnap": .bool(true),
-                "showGrid": .bool(true),
-                "viewport": .object(["x": .int(0), "y": .int(0), "zoom": .int(1)]),
-                "groups": .array([]),
-                "nodes": .array([]),
-                "links": .array([]),
-            ]
-        default:
-            return [
-                "html": .string("<p></p>"),
-                "markdown": .string(""),
-                "embeds": .array([]),
-            ]
-        }
+        NoteBlockRegistry.shared.defaultContent(forType: type)
     }
 
     internal static func buildSeedNotes() -> [Note] {
@@ -756,150 +693,7 @@ public enum NoteCodec {
     // MARK: - Search & Excerpt & Markdown Export
 
     public static func extractSearchAndExcerpt(_ note: Note) -> (searchText: String, excerpt: String) {
-        let content = note.content
-        var parts: [String] = []
-        var excerpt = ""
-
-        switch note.type {
-        case "text":
-            let sanitized = sanitizeTextNoteContent(content)
-            let htmlStr = sanitized["html"]?.stringValue ?? ""
-            let mdStr = sanitized["markdown"]?.stringValue ?? ""
-            let rawPlain = stripHtml(htmlStr).isEmpty ? stripHtml(markdownToHtml(mdStr)) : stripHtml(htmlStr)
-            let strippedMedia = regexReplace(
-                mdInlineDocRegex,
-                in: regexReplace(mdInlineVoiceRegex, in: regexReplace(mdInlineAssetImgRegex, in: rawPlain, with: " "), with: " "),
-                with: " "
-            )
-            let plain = regexReplace(wsRegex, in: strippedMedia, with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !plain.isEmpty { parts.append(plain) }
-            let diagrams = extractLinkedDiagrams(content: sanitized)
-            for emb in diagrams where !emb.title.isEmpty {
-                parts.append(emb.title)
-            }
-            let docAtts = parseTextDocAttachments(sanitized)
-            for doc in docAtts where !doc.fileName.isEmpty {
-                parts.append(doc.fileName)
-            }
-            let voiceClips = parseTextVoiceClips(sanitized)
-            for vc in voiceClips {
-                if !vc.title.isEmpty { parts.append(vc.title) }
-                if !vc.transcript.isEmpty { parts.append(vc.transcript) }
-                if let tr = vc.translation?.text, !tr.isEmpty { parts.append(tr) }
-                if !vc.summaryNote.isEmpty { parts.append(vc.summaryNote) }
-                for ann in vc.annotations where !ann.text.isEmpty { parts.append(ann.text) }
-            }
-            let combined = "\(htmlStr)\n\(mdStr)"
-            let matches = textAssetRefRegex.matches(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined))
-            var uniqueAssets = Set<String>()
-            for m in matches {
-                if let r = Range(m.range(at: 1), in: combined) {
-                    uniqueAssets.insert(combined[r].lowercased())
-                }
-            }
-            let imgCount = uniqueAssets.count
-            if !plain.isEmpty {
-                excerpt = String(plain.prefix(96))
-            } else if !docAtts.isEmpty {
-                excerpt = "[文档 · \(docAtts.count)]"
-            } else if !voiceClips.isEmpty {
-                if let firstTx = voiceClips.first(where: { !$0.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.transcript {
-                    excerpt = String(firstTx.prefix(96))
-                } else {
-                    excerpt = "[语音 · \(voiceClips.count)段]"
-                }
-            } else if imgCount > 0 {
-                excerpt = "[图片 · \(imgCount)张]"
-            } else if !diagrams.isEmpty {
-                excerpt = "[关联图示 · \(diagrams.count)]"
-            }
-        case "voice":
-            let vData = parseVoiceNoteContent(content)
-            if !vData.transcript.isEmpty { parts.append(vData.transcript) }
-            if let tr = vData.translation?.text, !tr.isEmpty { parts.append(tr) }
-            if !vData.summaryNote.isEmpty { parts.append(vData.summaryNote) }
-            for ann in vData.annotations where !ann.text.isEmpty {
-                parts.append(ann.text)
-            }
-            let cleanTx = regexReplace(wsRegex, in: vData.transcript, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanMemo = regexReplace(wsRegex, in: vData.summaryNote, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanTx.isEmpty {
-                excerpt = String(cleanTx.prefix(96))
-            } else if !vData.annotations.isEmpty {
-                let joinedAnns = vData.annotations.prefix(3).map { "[\(formatAudioDurationMs($0.timestampMs))] \($0.text)" }.joined(separator: " · ")
-                excerpt = String(joinedAnns.prefix(96))
-            } else if !cleanMemo.isEmpty {
-                excerpt = String(cleanMemo.prefix(96))
-            } else if !vData.segments.isEmpty || vData.durationMs > 0 {
-                excerpt = "[语音 · \(formatAudioDurationMs(vData.durationMs))]"
-            } else {
-                excerpt = "空白语音笔记"
-            }
-        case "mindmap":
-            var labels: [String] = []
-            if let nodesObj = content["nodes"]?.objectValue {
-                for (_, val) in nodesObj {
-                    if let t = val["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                        labels.append(t)
-                    }
-                    if let memo = val["notes"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !memo.isEmpty {
-                        parts.append(memo)
-                    }
-                }
-            }
-            parts.insert(contentsOf: labels, at: 0)
-            excerpt = String(labels.prefix(5).joined(separator: " · ").prefix(96))
-        case "topology":
-            if let groups = content["groups"]?.arrayValue {
-                for g in groups {
-                    for k in ["title", "subnet"] {
-                        if let v = g[k]?.stringValue, !v.isEmpty { parts.append(v) }
-                    }
-                }
-            }
-            var devNames: [String] = []
-            let nodes = content["nodes"]?.arrayValue ?? []
-            for n in nodes {
-                if let name = n["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                    devNames.append(name)
-                }
-                for k in ["name", "ip", "mac", "role", "notes", "deviceType"] {
-                    if let v = n[k]?.stringValue, !v.isEmpty { parts.append(v) }
-                }
-            }
-            if let links = content["links"]?.arrayValue {
-                for lnk in links {
-                    for k in ["label", "vlan", "bandwidth"] {
-                        if let v = lnk[k]?.stringValue, !v.isEmpty { parts.append(v) }
-                    }
-                }
-            }
-            excerpt = nodes.isEmpty ? "空白网络拓扑" : String("\(nodes.count) 台设备 · \(devNames.prefix(4).joined(separator: " / "))".prefix(96))
-        case "sketch":
-            let shapes = content["shapes"]?.arrayValue ?? []
-            let strokes = content["strokes"]?.arrayValue ?? []
-            var texts: [String] = []
-            for sh in shapes {
-                let kind = (sh["type"]?.stringValue ?? sh["kind"]?.stringValue ?? "").lowercased()
-                if kind == "text", let txt = sh["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty {
-                    texts.append(txt)
-                }
-            }
-            parts.append(contentsOf: texts)
-            if !texts.isEmpty {
-                excerpt = String(texts.prefix(4).joined(separator: " · ").prefix(96))
-            } else if !strokes.isEmpty || !shapes.isEmpty {
-                excerpt = "\(strokes.count) 笔手绘 · \(shapes.count) 个图形"
-            } else {
-                excerpt = "空白涂鸦画板"
-            }
-        default:
-            break
-        }
-
-        let joined = regexReplace(wsRegex, in: parts.joined(separator: " "), with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (String(joined.prefix(4000)), excerpt)
+        NoteBlockRegistry.shared.extractSearchAndExcerpt(for: note)
     }
 
     public static func makeNoteSummary(note: Note, prevOcrText: String = "", fallbackSortOrder: Double = 0.0) -> NoteSummary {
@@ -1405,7 +1199,9 @@ public enum NoteCodec {
                 lines.append("\n## 译文 (\(tr.targetLang))\n\n\(tr.text.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
         default:
-            break
+            if let customBody = NoteBlockRegistry.shared.exportMarkdownBody(for: note), !customBody.isEmpty {
+                lines.append(customBody)
+            }
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
     }

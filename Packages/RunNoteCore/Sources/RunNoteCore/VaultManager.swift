@@ -379,7 +379,14 @@ public final class VaultManager: @unchecked Sendable {
             try rebuildIndexFromNotes()
         }
         _ = try? purgeExpiredTrashUnlocked(retentionDays: Self.trashRetentionDays, now: Date())
+        DiagLogger.shared.record(domain: "vault", code: "OK", stage: "unlock", ok: true, detail: dataDir.path)
         return status()
+    }
+
+    public func rebuildSearchIndex() throws {
+        try synchronized {
+            try rebuildIndexFromNotes()
+        }
     }
 
     internal func rebuildIndexFromNotes() throws {
@@ -572,17 +579,13 @@ public final class VaultManager: @unchecked Sendable {
             let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
             let effMode: String
             if rawMode.isEmpty {
-                effMode = cleanHostInput.isEmpty ? "builtin" : "custom"
-            } else if rawMode == "custom" {
-                effMode = "custom"
-            } else if rawMode == "builtin_cn" {
-                effMode = "builtin_cn"
+                effMode = cleanHostInput.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
             } else {
-                effMode = "builtin"
+                effMode = RelayGate.normalizeMode(rawMode)
             }
 
             let next: OcrConfig
-            if effMode == "builtin" || effMode == "builtin_cn" {
+            if effMode != RelayGate.modeCustom {
                 if !cleanHostInput.isEmpty, let parsed = try? OcrClient.parseEndpoint(cleanHostInput, port: port) {
                     let savedHost = OcrClient.isBuiltinOcrHost(parsed.host) ? "" : parsed.host
                     next = OcrConfig(mode: effMode, host: savedHost, port: parsed.port, autoIndex: autoIndex)
@@ -596,9 +599,9 @@ public final class VaultManager: @unchecked Sendable {
                 }
                 let parsed = try OcrClient.parseEndpoint(cleanHostInput, port: port)
                 if OcrClient.isBuiltinOcrHost(parsed.host) {
-                    next = OcrConfig(mode: "builtin", host: "", port: parsed.port, autoIndex: autoIndex)
+                    next = OcrConfig(mode: RelayGate.modeBuiltin, host: "", port: parsed.port, autoIndex: autoIndex)
                 } else {
-                    next = OcrConfig(mode: "custom", host: parsed.host, port: parsed.port, autoIndex: autoIndex)
+                    next = OcrConfig(mode: RelayGate.modeCustom, host: parsed.host, port: parsed.port, autoIndex: autoIndex)
                 }
             }
             config.ocr = next
@@ -615,17 +618,13 @@ public final class VaultManager: @unchecked Sendable {
             let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
             let effMode: String
             if rawMode.isEmpty {
-                effMode = cleanHostInput.isEmpty ? "builtin" : "custom"
-            } else if rawMode == "custom" {
-                effMode = "custom"
-            } else if rawMode == "builtin_cn" {
-                effMode = "builtin_cn"
+                effMode = cleanHostInput.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
             } else {
-                effMode = "builtin"
+                effMode = RelayGate.normalizeMode(rawMode)
             }
 
             let next: VoiceConfig
-            if effMode == "builtin" || effMode == "builtin_cn" {
+            if effMode != RelayGate.modeCustom {
                 if !cleanHostInput.isEmpty, let parsed = try? VoiceClient.parseEndpoint(cleanHostInput, port: port) {
                     let savedHost = VoiceClient.isBuiltinVoiceHost(parsed.host) ? "" : parsed.host
                     next = VoiceConfig(mode: effMode, host: savedHost, port: parsed.port)
@@ -639,9 +638,9 @@ public final class VaultManager: @unchecked Sendable {
                 }
                 let parsed = try VoiceClient.parseEndpoint(cleanHostInput, port: port)
                 if VoiceClient.isBuiltinVoiceHost(parsed.host) {
-                    next = VoiceConfig(mode: "builtin", host: "", port: parsed.port)
+                    next = VoiceConfig(mode: RelayGate.modeBuiltin, host: "", port: parsed.port)
                 } else {
-                    next = VoiceConfig(mode: "custom", host: parsed.host, port: parsed.port)
+                    next = VoiceConfig(mode: RelayGate.modeCustom, host: parsed.host, port: parsed.port)
                 }
             }
             config.voice = next
@@ -752,7 +751,8 @@ public final class VaultManager: @unchecked Sendable {
 
     internal func createNoteInternal(_ raw: Note, prevOcrText: String = "", persistIdx: Bool = true) throws -> Note {
         let key = try requireUnlocked()
-        let ntype = validNoteTypes.contains(raw.type) ? raw.type : "text"
+        let rawType = raw.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ntype = NoteBlockRegistry.shared.isRegisteredNoteType(rawType) ? rawType : "text"
         let now = NoteCodec.utcNowIso()
         let nid = (!raw.id.isEmpty && NoteCodec.isValidSafeId(raw.id)) ? raw.id : UUID().uuidString.lowercased()
         let sortVal = (raw.sortOrder == 0.0 && !index.isEmpty && raw.createdAt.isEmpty) ? nextTopSortOrder(pinned: raw.pinned) : raw.sortOrder
@@ -798,7 +798,8 @@ public final class VaultManager: @unchecked Sendable {
     ) throws -> Note {
         try synchronized {
             _ = try requireUnlocked()
-            let ntype = validNoteTypes.contains(type) ? type : "text"
+            let rawType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ntype = NoteBlockRegistry.shared.isRegisteredNoteType(rawType) ? rawType : "text"
             let nb = notebookId ?? config.notebooks.first?.id
             let draft = Note(
                 id: UUID().uuidString.lowercased(),
@@ -820,7 +821,8 @@ public final class VaultManager: @unchecked Sendable {
             guard !note.id.isEmpty && NoteCodec.isValidSafeId(note.id) else {
                 throw VaultError.invalidArgument("无效的笔记 ID")
             }
-            let ntype = validNoteTypes.contains(note.type) ? note.type : "text"
+            let rawType = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ntype = NoteBlockRegistry.shared.isRegisteredNoteType(rawType) ? rawType : "text"
             let f = try noteFile(note.id)
             let existingDisk: Note? = FileManager.default.fileExists(atPath: f.path) ? (try? readEncryptedNote(f, noteId: note.id, key: key)) : nil
             let existingMeta = index[note.id]
