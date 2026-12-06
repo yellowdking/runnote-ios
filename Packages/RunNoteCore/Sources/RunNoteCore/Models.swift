@@ -7,6 +7,7 @@ public let validNoteTypes: Set<String> = ["text", "sketch", "mindmap", "topology
 public enum VaultError: LocalizedError, Sendable, Equatable {
     case locked
     case wrongPassword
+    case authFailed(String)
     case corrupt(String)
     case notFound(String)
     case invalidArgument(String)
@@ -18,6 +19,8 @@ public enum VaultError: LocalizedError, Sendable, Equatable {
             return "请先解锁"
         case .wrongPassword:
             return "密码不正确"
+        case .authFailed(let msg):
+            return msg.isEmpty ? "口令错误" : msg
         case .corrupt(let msg):
             return msg.isEmpty ? "文件已损坏" : msg
         case .notFound(let msg):
@@ -27,6 +30,83 @@ public enum VaultError: LocalizedError, Sendable, Equatable {
         case .ioError(let msg):
             return msg.isEmpty ? "存储读写失败" : msg
         }
+    }
+}
+
+public struct NoteLockInfo: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var salt: String
+    public var iterations: Int
+    public var verifier: String
+    public var biometricAllowed: Bool
+    public var updatedAt: String
+
+    public init(
+        enabled: Bool = true,
+        salt: String,
+        iterations: Int = NotePrivacyLockEngine.defaultIterations,
+        verifier: String,
+        biometricAllowed: Bool = true,
+        updatedAt: String = ""
+    ) {
+        self.enabled = enabled
+        self.salt = salt.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.iterations = max(1, iterations)
+        self.verifier = verifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.biometricAllowed = biometricAllowed
+        self.updatedAt = updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, salt, iterations, verifier, biometricAllowed, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        self.salt = ((try? c.decodeIfPresent(String.self, forKey: .salt)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.iterations = max(
+            1,
+            (try? c.decodeIfPresent(Int.self, forKey: .iterations)) ?? NotePrivacyLockEngine.defaultIterations
+        )
+        self.verifier = ((try? c.decodeIfPresent(String.self, forKey: .verifier)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.biometricAllowed = (try? c.decodeIfPresent(Bool.self, forKey: .biometricAllowed)) ?? true
+        self.updatedAt = ((try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func fromJSONValue(_ val: JSONValue) -> NoteLockInfo? {
+        guard case .object(let obj) = val else { return nil }
+        let enabled = obj["enabled"]?.boolValue ?? true
+        let salt = (obj["salt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let iterations = max(1, obj["iterations"]?.intValue ?? NotePrivacyLockEngine.defaultIterations)
+        let verifier = (obj["verifier"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let biometricAllowed = obj["biometricAllowed"]?.boolValue ?? true
+        let updatedAt = (obj["updatedAt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled && (salt.isEmpty || verifier.isEmpty) {
+            return nil
+        }
+        return NoteLockInfo(
+            enabled: enabled,
+            salt: salt,
+            iterations: iterations,
+            verifier: verifier,
+            biometricAllowed: biometricAllowed,
+            updatedAt: updatedAt
+        )
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object([
+            "enabled": .bool(enabled),
+            "salt": .string(salt),
+            "iterations": .int(Int64(iterations)),
+            "verifier": .string(verifier),
+            "biometricAllowed": .bool(biometricAllowed),
+            "updatedAt": .string(updatedAt),
+        ])
     }
 }
 
@@ -291,6 +371,7 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
     public var content: [String: JSONValue]
     public var conflictOf: String?
     public var syncMeta: SyncMeta
+    public var noteLock: NoteLockInfo?
 
     public init(
         schemaVersion: Int = 2,
@@ -308,7 +389,8 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         sortOrder: Double = 0.0,
         content: [String: JSONValue]? = nil,
         conflictOf: String? = nil,
-        syncMeta: SyncMeta = SyncMeta()
+        syncMeta: SyncMeta = SyncMeta(),
+        noteLock: NoteLockInfo? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -326,6 +408,45 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         self.content = content ?? NoteCodec.defaultContent(forType: type)
         self.conflictOf = conflictOf
         self.syncMeta = syncMeta
+        self.noteLock = (noteLock?.enabled == true) ? noteLock : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, type, title, notebookId, tags
+        case pinned, favorite, trashed, trashedAt, createdAt, updatedAt
+        case sortOrder, content, conflictOf, syncMeta, noteLock
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let ntype = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "text"
+        let isTrashed = (try? c.decodeIfPresent(Bool.self, forKey: .trashed)) ?? false
+        let rawTrashedAt = (try? c.decodeIfPresent(String.self, forKey: .trashedAt))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedLock = try? c.decodeIfPresent(NoteLockInfo.self, forKey: .noteLock)
+
+        self.schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 2
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        self.type = ntype
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "未命名笔记"
+        self.notebookId = try? c.decodeIfPresent(String.self, forKey: .notebookId)
+        self.tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
+        self.pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
+        self.favorite = (try? c.decodeIfPresent(Bool.self, forKey: .favorite)) ?? false
+        self.trashed = isTrashed
+        self.trashedAt = (isTrashed && rawTrashedAt?.isEmpty == false) ? rawTrashedAt : nil
+        self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+        self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+        self.sortOrder = (try? c.decodeIfPresent(Double.self, forKey: .sortOrder)) ?? 0.0
+        self.content = (try? c.decodeIfPresent([String: JSONValue].self, forKey: .content))
+            ?? NoteCodec.defaultContent(forType: ntype)
+        self.conflictOf = try? c.decodeIfPresent(String.self, forKey: .conflictOf)
+        self.syncMeta = (try? c.decodeIfPresent(SyncMeta.self, forKey: .syncMeta)) ?? SyncMeta()
+        if let lock = decodedLock, lock.enabled, !lock.salt.isEmpty, !lock.verifier.isEmpty {
+            self.noteLock = lock
+        } else {
+            self.noteLock = nil
+        }
     }
 
     public static func fromJSONValue(_ root: JSONValue) throws -> Note {
@@ -378,6 +499,12 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
                 ocrText: smObj["ocrText"]?.stringValue ?? ""
             )
         }
+        let parsedLock: NoteLockInfo?
+        if let lockVal = d["noteLock"], let info = NoteLockInfo.fromJSONValue(lockVal), info.enabled {
+            parsedLock = info
+        } else {
+            parsedLock = nil
+        }
         return Note(
             schemaVersion: schemaVer,
             id: id,
@@ -394,7 +521,8 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
             sortOrder: sortOrder,
             content: content,
             conflictOf: conflictOf,
-            syncMeta: sm
+            syncMeta: sm,
+            noteLock: parsedLock
         )
     }
 
@@ -442,6 +570,9 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         if let conflictOf = conflictOf, !conflictOf.isEmpty {
             root["conflictOf"] = .string(conflictOf)
         }
+        if let nl = noteLock, nl.enabled {
+            root["noteLock"] = nl.toJSONValue()
+        }
         return .object(root)
     }
 }
@@ -468,6 +599,8 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     public var excerpt: String
     public var searchText: String
     public var ocrText: String
+    public var noteLocked: Bool
+    public var noteLockBiometric: Bool
 
     public init(
         id: String,
@@ -488,7 +621,9 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         autoPush: Bool = false,
         excerpt: String = "",
         searchText: String = "",
-        ocrText: String = ""
+        ocrText: String = "",
+        noteLocked: Bool = false,
+        noteLockBiometric: Bool = false
     ) {
         self.id = id
         self.type = type
@@ -509,11 +644,14 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.excerpt = excerpt
         self.searchText = searchText
         self.ocrText = ocrText
+        self.noteLocked = noteLocked
+        self.noteLockBiometric = noteLockBiometric
     }
 
     enum CodingKeys: String, CodingKey {
         case id, type, title, notebookId, tags, pinned, favorite, trashed, trashedAt
         case createdAt, updatedAt, sortOrder, rev, syncBadge, syncedPeers, autoPush, excerpt, searchText, ocrText
+        case noteLocked, noteLockBiometric
     }
 
     public init(from decoder: Decoder) throws {
@@ -539,6 +677,8 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.excerpt = (try? c.decodeIfPresent(String.self, forKey: .excerpt)) ?? ""
         self.searchText = (try? c.decodeIfPresent(String.self, forKey: .searchText)) ?? ""
         self.ocrText = (try? c.decodeIfPresent(String.self, forKey: .ocrText)) ?? ""
+        self.noteLocked = (try? c.decodeIfPresent(Bool.self, forKey: .noteLocked)) ?? false
+        self.noteLockBiometric = (try? c.decodeIfPresent(Bool.self, forKey: .noteLockBiometric)) ?? false
     }
 }
 
