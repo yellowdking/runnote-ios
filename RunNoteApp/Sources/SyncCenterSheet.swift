@@ -230,8 +230,8 @@ public struct SyncCenterSheet: View {
                         relayBuiltinTapCount = 0
                         if isCnSaved {
                             Task {
-                                let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
-                                pingOk = res.ok
+                                _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
+                                pingOk = nil
                                 pingStatusText = "官方中继"
                                 await refreshAll()
                                 statusHint = "已切换为官方中继"
@@ -244,15 +244,20 @@ public struct SyncCenterSheet: View {
                     }
                     if isCustomSaved {
                         Task {
-                            let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
-                            pingOk = res.ok
-                            pingStatusText = res.ok ? "已连通 \(res.latencyMs)ms" : "官方中继"
+                            _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabel)
+                            pingOk = nil
+                            pingStatusText = "官方中继"
                             await refreshAll()
                             statusHint = "已切换为官方中继"
                         }
+                    } else {
+                        pingOk = nil
+                        pingStatusText = isCnSaved ? "真·官方中继" : "官方中继"
                     }
                 } else {
                     relayChoice = next
+                    pingOk = nil
+                    pingStatusText = isCustomSaved ? "自定义中继" : "未配置"
                 }
             }
             .alert("口令验证", isPresented: $showCnRelayPrompt) {
@@ -952,7 +957,12 @@ public struct SyncCenterSheet: View {
 
     private func refreshAllAndPing() async {
         await refreshAll()
-        await runPing()
+        if relayStatus?.configured == true {
+            await runPing()
+        } else {
+            pingOk = nil
+            pingStatusText = relayStatus?.statusText ?? "官方中继"
+        }
     }
 
     private func runPing() async {

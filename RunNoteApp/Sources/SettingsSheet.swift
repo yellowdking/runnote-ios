@@ -41,6 +41,10 @@ public struct SettingsSheet: View {
     @State private var ocrAutoIndex: Bool = true
     @State private var ocrStatusLabel: String = "官方中继"
     @State private var ocrPingOk: Bool?
+    @State private var ocrBuiltinTapCount: Int = 0
+    @State private var ocrBuiltinLastTapAt: Date = .distantPast
+    @State private var showOcrCnPrompt: Bool = false
+    @State private var ocrCnPassDraft: String = ""
 
     // Voice & Translation state
     @State private var voiceChoice: String = "builtin"
@@ -265,24 +269,13 @@ public struct SettingsSheet: View {
                 options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: ocrChoice
             ) { next in
-                ocrChoice = next
-                ocrPingOk = nil
-                if next == "builtin" {
-                    ocrStatusLabel = "官方默认"
-                    if isCustomSaved {
-                        let portNum = Int(ocrPortDraft) ?? 18620
-                        if let saved = try? viewModel.vault.saveOcrConfig(
-                            host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                            port: portNum,
-                            autoIndex: ocrAutoIndex,
-                            mode: "builtin"
-                        ) {
-                            viewModel.config.ocr = saved
-                            viewModel.showToast("已切换为官方默认")
-                        }
-                    }
-                } else {
-                    ocrStatusLabel = (isCustomSaved && !viewModel.config.ocr.host.isEmpty) ? "自定义中继" : "未配置"
+                handleOcrModeSelection(next)
+            }
+            .alert("口令验证", isPresented: $showOcrCnPrompt) {
+                SecureField("输入验证口令", text: $ocrCnPassDraft)
+                Button("取消", role: .cancel) {}
+                Button("确认") {
+                    confirmOcrCnPasscodeAction()
                 }
             }
 
@@ -324,19 +317,7 @@ public struct SettingsSheet: View {
                 HStack(spacing: 8) {
                     if isCustomSaved {
                         Button {
-                            let portNum = Int(ocrPortDraft) ?? 18620
-                            if let saved = try? viewModel.vault.saveOcrConfig(
-                                host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                                port: portNum,
-                                autoIndex: ocrAutoIndex,
-                                mode: "builtin"
-                            ) {
-                                viewModel.config.ocr = saved
-                                ocrChoice = "builtin"
-                                ocrPingOk = nil
-                                ocrStatusLabel = "官方中继"
-                                viewModel.showToast("已切换为官方中继")
-                            }
+                            restoreDefaultOcrAction()
                         } label: {
                             Text("恢复默认")
                                 .font(.system(size: 13, weight: .medium))
@@ -375,21 +356,7 @@ public struct SettingsSheet: View {
             }
             .tint(palette.accent)
             .onChange(of: ocrAutoIndex) { nextVal in
-                if suppressOcrAutoIndexSave {
-                    suppressOcrAutoIndexSave = false
-                    return
-                }
-                let effMode = (viewModel.config.ocr.mode == "custom" && !viewModel.config.ocr.host.isEmpty) ? "custom" : "builtin"
-                let effHost = effMode == "custom" ? viewModel.config.ocr.host : ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                let effPort = effMode == "custom" ? viewModel.config.ocr.port : (Int(ocrPortDraft) ?? 18620)
-                if let saved = try? viewModel.vault.saveOcrConfig(
-                    host: effHost,
-                    port: effPort,
-                    autoIndex: nextVal,
-                    mode: effMode
-                ) {
-                    viewModel.config.ocr = saved
-                }
+                handleOcrAutoIndexChanged(nextVal)
             }
         }
     }
@@ -478,7 +445,7 @@ public struct SettingsSheet: View {
     private var syncRelayCard: some View {
         let isCustomSaved = relayStatus?.mode == .custom
         let isCnSaved = relayStatus?.mode == .builtinCn
-        let defaultBuiltinLabel = isCnSaved ? "真·官方中继" : "官方默认"
+        let defaultBuiltinLabel = isCnSaved ? "真·官方中继" : "官方中继"
         let statusText = !relayPingText.isEmpty
             ? relayPingText
             : (relayChoice == "builtin" ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置"))
@@ -488,66 +455,13 @@ public struct SettingsSheet: View {
                 options: [("builtin", "官方默认"), ("custom", "自定义中继")],
                 selectedKey: relayChoice
             ) { next in
-                if next == "builtin" {
-                    let now = Date()
-                    if now.timeIntervalSince(relayBuiltinLastTapAt) <= 2.5 {
-                        relayBuiltinTapCount += 1
-                    } else {
-                        relayBuiltinTapCount = 1
-                    }
-                    relayBuiltinLastTapAt = now
-                    relayChoice = "builtin"
-                    if relayBuiltinTapCount >= 7 {
-                        relayBuiltinTapCount = 0
-                        if isCnSaved {
-                            Task {
-                                let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-                                relayPingOk = res.ok
-                                relayPingText = ""
-                                relayStatus = await viewModel.syncBridge.getRelayStatus()
-                                viewModel.showToast("已切换为官方中继")
-                            }
-                        } else {
-                            cnRelayPassDraft = ""
-                            showCnRelayPrompt = true
-                        }
-                        return
-                    }
-                    relayPingText = ""
-                    relayPingOk = nil
-                    if isCustomSaved {
-                        Task {
-                            let res = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-                            relayPingOk = res.ok
-                            relayPingText = ""
-                            relayStatus = await viewModel.syncBridge.getRelayStatus()
-                            viewModel.showToast("已切换为官方中继")
-                        }
-                    }
-                } else {
-                    relayChoice = next
-                    relayPingText = ""
-                    relayPingOk = nil
-                }
+                handleRelayModeSelection(next)
             }
             .alert("口令验证", isPresented: $showCnRelayPrompt) {
                 SecureField("输入验证口令", text: $cnRelayPassDraft)
                 Button("取消", role: .cancel) {}
                 Button("确认") {
-                    let pass = cnRelayPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task {
-                        let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabelDraft)
-                        let st = await viewModel.syncBridge.getRelayStatus()
-                        relayStatus = st
-                        relayChoice = st.mode == .custom ? "custom" : "builtin"
-                        if res.ok || st.mode == .builtinCn {
-                            relayPingOk = res.ok
-                            relayPingText = ""
-                            viewModel.showToast("已切换为真·官方中继")
-                        } else {
-                            viewModel.showToast(res.error.isEmpty ? "口令错误" : res.error)
-                        }
-                    }
+                    confirmSyncCnPasscodeAction()
                 }
             }
 
@@ -633,6 +547,7 @@ public struct SettingsSheet: View {
                                 _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
                                 relayStatus = await viewModel.syncBridge.getRelayStatus()
                                 relayChoice = "builtin"
+                                relayPingOk = nil
                                 relayPingText = ""
                                 viewModel.showToast("已切换为官方中继")
                             }
@@ -754,7 +669,13 @@ public struct SettingsSheet: View {
             suppressOcrAutoIndexSave = true
             ocrAutoIndex = ocr.autoIndex
         }
-        ocrStatusLabel = ocrChoice == "builtin" ? "官方默认" : (ocr.host.isEmpty ? "未配置" : "自定义中继")
+        if ocr.mode == "builtin_cn" {
+            ocrStatusLabel = "真·官方中继"
+        } else if ocr.mode == "custom" {
+            ocrStatusLabel = ocr.host.isEmpty ? "未配置" : "自定义中继"
+        } else {
+            ocrStatusLabel = "官方中继"
+        }
 
         let voice = viewModel.config.voice
         voiceChoice = voice.mode == "custom" ? "custom" : "builtin"
@@ -823,27 +744,220 @@ public struct SettingsSheet: View {
         }
     }
 
+    private func handleOcrModeSelection(_ next: String) {
+        let isCustomSaved = viewModel.config.ocr.mode == "custom"
+        let isCnSaved = viewModel.config.ocr.mode == "builtin_cn"
+        if next == "builtin" {
+            let now = Date()
+            if now.timeIntervalSince(ocrBuiltinLastTapAt) <= 2.5 {
+                ocrBuiltinTapCount += 1
+            } else {
+                ocrBuiltinTapCount = 1
+            }
+            ocrBuiltinLastTapAt = now
+            ocrChoice = "builtin"
+            if ocrBuiltinTapCount >= 7 {
+                ocrBuiltinTapCount = 0
+                if isCnSaved {
+                    let portNum = Int(ocrPortDraft) ?? 18620
+                    if let saved = try? viewModel.vault.saveOcrConfig(
+                        host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                        port: portNum,
+                        autoIndex: ocrAutoIndex,
+                        mode: "builtin"
+                    ) {
+                        viewModel.config.ocr = saved
+                    }
+                    ocrPingOk = nil
+                    ocrStatusLabel = "官方中继"
+                    viewModel.showToast("已切换为官方中继")
+                } else {
+                    ocrCnPassDraft = ""
+                    showOcrCnPrompt = true
+                }
+                return
+            }
+            ocrPingOk = nil
+            if isCustomSaved {
+                let portNum = Int(ocrPortDraft) ?? 18620
+                if let saved = try? viewModel.vault.saveOcrConfig(
+                    host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                    port: portNum,
+                    autoIndex: ocrAutoIndex,
+                    mode: "builtin"
+                ) {
+                    viewModel.config.ocr = saved
+                    ocrStatusLabel = "官方中继"
+                    viewModel.showToast("已切换为官方中继")
+                } else {
+                    ocrStatusLabel = "官方中继"
+                }
+            } else {
+                ocrStatusLabel = isCnSaved ? "真·官方中继" : "官方中继"
+            }
+        } else {
+            ocrChoice = next
+            ocrPingOk = nil
+            ocrStatusLabel = (isCustomSaved && !viewModel.config.ocr.host.isEmpty) ? "自定义中继" : "未配置"
+        }
+    }
+
+    private func confirmOcrCnPasscodeAction() {
+        let pass = ocrCnPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SyncBridge.verifyCnRelayPasscode(pass) else {
+            viewModel.showToast("口令错误")
+            return
+        }
+        let portNum = Int(ocrPortDraft) ?? 18620
+        if let saved = try? viewModel.vault.saveOcrConfig(
+            host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: portNum,
+            autoIndex: ocrAutoIndex,
+            mode: "builtin_cn"
+        ) {
+            viewModel.config.ocr = saved
+            ocrChoice = "builtin"
+            ocrPingOk = nil
+            ocrStatusLabel = "真·官方中继"
+            viewModel.showToast("已切换为真·官方中继")
+        }
+    }
+
+    private func restoreDefaultOcrAction() {
+        let portNum = Int(ocrPortDraft) ?? 18620
+        if let saved = try? viewModel.vault.saveOcrConfig(
+            host: ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: portNum,
+            autoIndex: ocrAutoIndex,
+            mode: "builtin"
+        ) {
+            viewModel.config.ocr = saved
+            ocrChoice = "builtin"
+            ocrPingOk = nil
+            ocrStatusLabel = "官方中继"
+            viewModel.showToast("已切换为官方中继")
+        }
+    }
+
+    private func handleOcrAutoIndexChanged(_ nextVal: Bool) {
+        if suppressOcrAutoIndexSave {
+            suppressOcrAutoIndexSave = false
+            return
+        }
+        let currentMode = viewModel.config.ocr.mode
+        let effMode: String
+        if currentMode == "custom" && !viewModel.config.ocr.host.isEmpty {
+            effMode = "custom"
+        } else if currentMode == "builtin_cn" {
+            effMode = "builtin_cn"
+        } else {
+            effMode = "builtin"
+        }
+        let effHost = effMode == "custom" ? viewModel.config.ocr.host : ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effPort = effMode == "custom" ? viewModel.config.ocr.port : (Int(ocrPortDraft) ?? 18620)
+        if let saved = try? viewModel.vault.saveOcrConfig(
+            host: effHost,
+            port: effPort,
+            autoIndex: nextVal,
+            mode: effMode
+        ) {
+            viewModel.config.ocr = saved
+        }
+    }
+
+    private func handleRelayModeSelection(_ next: String) {
+        let isCustomSaved = relayStatus?.mode == .custom
+        let isCnSaved = relayStatus?.mode == .builtinCn
+        if next == "builtin" {
+            let now = Date()
+            if now.timeIntervalSince(relayBuiltinLastTapAt) <= 2.5 {
+                relayBuiltinTapCount += 1
+            } else {
+                relayBuiltinTapCount = 1
+            }
+            relayBuiltinLastTapAt = now
+            relayChoice = "builtin"
+            if relayBuiltinTapCount >= 7 {
+                relayBuiltinTapCount = 0
+                if isCnSaved {
+                    Task {
+                        _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+                        relayPingOk = nil
+                        relayPingText = ""
+                        relayStatus = await viewModel.syncBridge.getRelayStatus()
+                        viewModel.showToast("已切换为官方中继")
+                    }
+                } else {
+                    cnRelayPassDraft = ""
+                    showCnRelayPrompt = true
+                }
+                return
+            }
+            relayPingText = ""
+            relayPingOk = nil
+            if isCustomSaved {
+                Task {
+                    _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+                    relayPingOk = nil
+                    relayPingText = ""
+                    relayStatus = await viewModel.syncBridge.getRelayStatus()
+                    viewModel.showToast("已切换为官方中继")
+                }
+            }
+        } else {
+            relayChoice = next
+            relayPingText = ""
+            relayPingOk = nil
+        }
+    }
+
+    private func confirmSyncCnPasscodeAction() {
+        let pass = cnRelayPassDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabelDraft)
+            let st = await viewModel.syncBridge.getRelayStatus()
+            relayStatus = st
+            relayChoice = st.mode == .custom ? "custom" : "builtin"
+            if res.ok || st.mode == .builtinCn {
+                relayPingOk = res.ok
+                relayPingText = ""
+                viewModel.showToast("已切换为真·官方中继")
+            } else {
+                viewModel.showToast(res.error.isEmpty ? "口令错误" : res.error)
+            }
+        }
+    }
+
     private func pingOcrAction() {
-        let mode = ocrChoice
+        let choice = ocrChoice
         let host = ocrHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int(ocrPortDraft) ?? 18620
-        if mode == "custom" && host.isEmpty {
+        if choice == "custom" && host.isEmpty {
             ocrPingOk = false
             ocrStatusLabel = "请输入服务地址"
             return
+        }
+        let effMode: String
+        if choice == "builtin" {
+            effMode = viewModel.config.ocr.mode == "builtin_cn" ? "builtin_cn" : "builtin"
+        } else {
+            effMode = "custom"
         }
         ocrStatusLabel = "测试中…"
         ocrPingOk = nil
         Task {
             let res = await OcrClient.ping(
-                host: mode == "builtin" ? "" : host,
+                host: choice == "builtin" ? "" : host,
                 port: port,
-                mode: mode
+                mode: effMode
             )
             ocrPingOk = res.ok
-            ocrStatusLabel = res.ok
-                ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
-                : (res.error.isEmpty ? "连接失败" : res.error)
+            if res.ok {
+                let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
+                ocrStatusLabel = effMode == "builtin_cn" ? "真·官方中继 · \(base)" : base
+            } else {
+                ocrStatusLabel = res.error.isEmpty ? "连接失败" : res.error
+            }
         }
     }
 
@@ -862,7 +976,8 @@ public struct SettingsSheet: View {
                 mode: "custom"
             )
             viewModel.config.ocr = saved
-            ocrStatusLabel = "自定义中继"
+            ocrChoice = saved.mode == "custom" ? "custom" : "builtin"
+            ocrStatusLabel = saved.mode == "custom" ? "自定义中继" : "官方中继"
             ocrPingOk = nil
             viewModel.showToast("已保存")
         } catch {
