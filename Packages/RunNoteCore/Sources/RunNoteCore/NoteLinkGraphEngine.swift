@@ -45,6 +45,8 @@ public struct NoteRelationItem: Codable, Sendable, Equatable, Identifiable {
     public var exists: Bool
     public var viaNodeId: String?
     public var viaNodeLabel: String?
+    public var snippet: String
+    public var noteLocked: Bool
 
     public init(
         id: String = "",
@@ -53,7 +55,9 @@ public struct NoteRelationItem: Codable, Sendable, Equatable, Identifiable {
         noteType: String = "text",
         exists: Bool = true,
         viaNodeId: String? = nil,
-        viaNodeLabel: String? = nil
+        viaNodeLabel: String? = nil,
+        snippet: String = "",
+        noteLocked: Bool = false
     ) {
         let fallbackKey = noteId.isEmpty ? "unresolved:\(noteTitle)" : noteId
         let computedId = viaNodeId.map { "\(fallbackKey)|node:\($0)" } ?? "\(fallbackKey)|wiki"
@@ -64,6 +68,32 @@ public struct NoteRelationItem: Codable, Sendable, Equatable, Identifiable {
         self.exists = exists
         self.viaNodeId = viaNodeId
         self.viaNodeLabel = viaNodeLabel
+        self.snippet = snippet
+        self.noteLocked = noteLocked
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, noteId, noteTitle, noteType, exists, viaNodeId, viaNodeLabel, snippet, noteLocked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedNoteId = (try? c.decodeIfPresent(String.self, forKey: .noteId)) ?? ""
+        let decodedTitle = (try? c.decodeIfPresent(String.self, forKey: .noteTitle)) ?? ""
+        let decodedViaNodeId = try? c.decodeIfPresent(String.self, forKey: .viaNodeId)
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        let fallbackKey = decodedNoteId.isEmpty ? "unresolved:\(decodedTitle)" : decodedNoteId
+        let computedId = decodedViaNodeId.map { "\(fallbackKey)|node:\($0)" } ?? "\(fallbackKey)|wiki"
+
+        self.id = rawId.isEmpty ? computedId : rawId
+        self.noteId = decodedNoteId
+        self.noteTitle = decodedTitle
+        self.noteType = (try? c.decodeIfPresent(String.self, forKey: .noteType)) ?? "text"
+        self.exists = (try? c.decodeIfPresent(Bool.self, forKey: .exists)) ?? true
+        self.viaNodeId = decodedViaNodeId
+        self.viaNodeLabel = try? c.decodeIfPresent(String.self, forKey: .viaNodeLabel)
+        self.snippet = (try? c.decodeIfPresent(String.self, forKey: .snippet)) ?? ""
+        self.noteLocked = (try? c.decodeIfPresent(Bool.self, forKey: .noteLocked)) ?? false
     }
 }
 
@@ -671,7 +701,7 @@ public enum NoteLinkGraphEngine {
                 scored.append((40, s))
             } else if isSubsequence(qLower, in: titleLower) {
                 scored.append((25, s))
-            } else if s.searchText.lowercased().contains(qLower) {
+            } else if !vault.isNoteLockedEffective(s.id) && s.searchText.lowercased().contains(qLower) {
                 scored.append((15, s))
             }
         }
@@ -717,77 +747,94 @@ public enum NoteLinkGraphEngine {
         }
 
         // 1. Refresh target's own `nodeLinks` & build `outgoing`
-        let rawOwnNodeLinks = parseNodeLinks(from: targetNote.content)
-        let ownNodeLabels = nodeLabelMap(for: targetNote)
+        let targetIsLocked = vault.isNoteLockedEffective(targetNote.id)
+        let rawOwnNodeLinks = targetIsLocked ? [:] : parseNodeLinks(from: targetNote.content)
+        let ownNodeLabels = targetIsLocked ? [:] : nodeLabelMap(for: targetNote)
         var refreshedOwnNodeLinks: [String: [MountedNodeNoteRef]] = [:]
         var outgoing: [NoteRelationItem] = []
         var seenOutgoingKeys = Set<String>()
 
-        for token in extractWikiLinks(from: targetNote) {
-            if let resolved = resolveTokenTarget(token) {
-                guard resolved.id != targetNote.id else { continue }
-                let key = "wiki:\(resolved.id)"
-                if seenOutgoingKeys.insert(key).inserted {
-                    outgoing.append(
-                        NoteRelationItem(
-                            id: "\(resolved.id)|wiki",
-                            noteId: resolved.id,
-                            noteTitle: resolved.title,
-                            noteType: resolved.type,
-                            exists: true,
-                            viaNodeId: nil,
-                            viaNodeLabel: nil
-                        )
-                    )
-                }
-            } else {
-                let key = "unresolved:\(token.targetTitle.lowercased())"
-                if seenOutgoingKeys.insert(key).inserted {
-                    outgoing.append(
-                        NoteRelationItem(
-                            id: "unresolved:\(token.targetTitle)|wiki",
-                            noteId: "",
-                            noteTitle: token.targetTitle,
-                            noteType: "unresolved",
-                            exists: false,
-                            viaNodeId: nil,
-                            viaNodeLabel: nil
-                        )
-                    )
-                }
-            }
-        }
-
-        let sortedOwnNodeIds = orderedNodeKeys(rawOwnNodeLinks, orderedDescriptors: extractDiagramNodes(from: targetNote))
-        for nid in sortedOwnNodeIds {
-            guard let refs = rawOwnNodeLinks[nid] else { continue }
-            var refreshedRefs: [MountedNodeNoteRef] = []
-            let nLabel = ownNodeLabels[nid] ?? nid
-            for ref in refs {
-                if let resolved = activeNotesById[ref.noteId] {
-                    refreshedRefs.append(MountedNodeNoteRef(noteId: resolved.id, noteTitle: resolved.title))
-                    if resolved.id != targetNote.id {
-                        let key = "node:\(nid):\(resolved.id)"
-                        if seenOutgoingKeys.insert(key).inserted {
-                            outgoing.append(
-                                NoteRelationItem(
-                                    id: "\(resolved.id)|node:\(nid)",
-                                    noteId: resolved.id,
-                                    noteTitle: resolved.title,
-                                    noteType: resolved.type,
-                                    exists: true,
-                                    viaNodeId: nid,
-                                    viaNodeLabel: nLabel
-                                )
+        if !targetIsLocked {
+            for token in extractWikiLinks(from: targetNote) {
+                if let resolved = resolveTokenTarget(token) {
+                    guard resolved.id != targetNote.id else { continue }
+                    let key = "wiki:\(resolved.id)"
+                    if seenOutgoingKeys.insert(key).inserted {
+                        let resolvedLocked = vault.isNoteLockedEffective(resolved.id)
+                        let outSnippet = resolvedLocked
+                            ? "已加锁"
+                            : NoteCodec.extractSearchAndExcerpt(resolved).excerpt
+                        outgoing.append(
+                            NoteRelationItem(
+                                id: "\(resolved.id)|wiki",
+                                noteId: resolved.id,
+                                noteTitle: resolved.title,
+                                noteType: resolved.type,
+                                exists: true,
+                                viaNodeId: nil,
+                                viaNodeLabel: nil,
+                                snippet: outSnippet,
+                                noteLocked: resolvedLocked
                             )
-                        }
+                        )
                     }
                 } else {
-                    refreshedRefs.append(ref)
+                    let key = "unresolved:\(token.targetTitle.lowercased())"
+                    if seenOutgoingKeys.insert(key).inserted {
+                        outgoing.append(
+                            NoteRelationItem(
+                                id: "unresolved:\(token.targetTitle)|wiki",
+                                noteId: "",
+                                noteTitle: token.targetTitle,
+                                noteType: "unresolved",
+                                exists: false,
+                                viaNodeId: nil,
+                                viaNodeLabel: nil,
+                                snippet: "",
+                                noteLocked: false
+                            )
+                        )
+                    }
                 }
             }
-            if !refreshedRefs.isEmpty {
-                refreshedOwnNodeLinks[nid] = refreshedRefs
+
+            let sortedOwnNodeIds = orderedNodeKeys(rawOwnNodeLinks, orderedDescriptors: extractDiagramNodes(from: targetNote))
+            for nid in sortedOwnNodeIds {
+                guard let refs = rawOwnNodeLinks[nid] else { continue }
+                var refreshedRefs: [MountedNodeNoteRef] = []
+                let nLabel = ownNodeLabels[nid] ?? nid
+                for ref in refs {
+                    if let resolved = activeNotesById[ref.noteId] {
+                        refreshedRefs.append(MountedNodeNoteRef(noteId: resolved.id, noteTitle: resolved.title))
+                        if resolved.id != targetNote.id {
+                            let key = "node:\(nid):\(resolved.id)"
+                            if seenOutgoingKeys.insert(key).inserted {
+                                let resolvedLocked = vault.isNoteLockedEffective(resolved.id)
+                                let outSnippet = resolvedLocked
+                                    ? "已加锁"
+                                    : NoteCodec.extractSearchAndExcerpt(resolved).excerpt
+                                outgoing.append(
+                                    NoteRelationItem(
+                                        id: "\(resolved.id)|node:\(nid)",
+                                        noteId: resolved.id,
+                                        noteTitle: resolved.title,
+                                        noteType: resolved.type,
+                                        exists: true,
+                                        viaNodeId: nid,
+                                        viaNodeLabel: nLabel,
+                                        snippet: outSnippet,
+                                        noteLocked: resolvedLocked
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        refreshedRefs.append(ref)
+                    }
+                }
+                if !refreshedRefs.isEmpty {
+                    refreshedOwnNodeLinks[nid] = refreshedRefs
+                }
             }
         }
 
@@ -796,10 +843,16 @@ public enum NoteLinkGraphEngine {
         var seenBacklinkKeys = Set<String>()
 
         for source in orderedActiveNotes where source.id != targetNote.id {
+            let sourceLocked = vault.isNoteLockedEffective(source.id)
             for token in extractWikiLinks(from: source) {
                 if let resolved = resolveTokenTarget(token), resolved.id == targetNote.id {
                     let key = "\(source.id)|wiki"
                     if seenBacklinkKeys.insert(key).inserted {
+                        let backSnippet = extractBacklinkSnippet(
+                            from: source,
+                            matchingRawToken: token.raw,
+                            isSourceLocked: sourceLocked
+                        )
                         backlinks.append(
                             NoteRelationItem(
                                 id: key,
@@ -808,7 +861,9 @@ public enum NoteLinkGraphEngine {
                                 noteType: source.type,
                                 exists: true,
                                 viaNodeId: nil,
-                                viaNodeLabel: nil
+                                viaNodeLabel: nil,
+                                snippet: backSnippet,
+                                noteLocked: sourceLocked
                             )
                         )
                     }
@@ -833,7 +888,9 @@ public enum NoteLinkGraphEngine {
                                     noteType: source.type,
                                     exists: true,
                                     viaNodeId: srcNodeId,
-                                    viaNodeLabel: resolvedNodeLabel
+                                    viaNodeLabel: sourceLocked ? nil : resolvedNodeLabel,
+                                    snippet: sourceLocked ? "已加锁" : resolvedNodeLabel,
+                                    noteLocked: sourceLocked
                                 )
                             )
                         }
@@ -1079,6 +1136,33 @@ public enum NoteLinkGraphEngine {
             )
         }
         return out
+    }
+
+    internal static func extractBacklinkSnippet(
+        from source: Note,
+        matchingRawToken rawToken: String,
+        isSourceLocked: Bool
+    ) -> String {
+        if isSourceLocked {
+            return "已加锁"
+        }
+        let md = source.content["markdown"]?.stringValue ?? ""
+        let html = source.content["html"]?.stringValue ?? ""
+        let candidateBody = !md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? md
+            : NoteCodec.stripHtml(html)
+        let lines = candidateBody
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !rawToken.isEmpty,
+               trimmed.range(of: rawToken, options: [.caseInsensitive]) != nil {
+                return String(trimmed.prefix(120))
+            }
+        }
+        return NoteCodec.extractSearchAndExcerpt(source).excerpt
     }
 
     // MARK: - Private Helpers
