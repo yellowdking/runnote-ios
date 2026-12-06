@@ -17,37 +17,22 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
     public var port: Int
 
     public var configured: Bool {
-        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if m == "custom" {
+        let m = RelayGate.normalizeMode(mode)
+        if m == RelayGate.modeCustom {
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        if m == "builtin_cn" {
+        if m == RelayGate.modeBuiltinCn {
             return VoiceClient.hasBuiltinVoice
         }
         return false
     }
 
     public var statusText: String {
-        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if m == "custom" {
-            return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置自定义中继" : "自定义中继"
-        }
-        if m == "builtin_cn" {
-            return "真·官方中继"
-        }
-        return "官方中继"
+        RelayGate.statusLabel(mode: mode, customEndpoint: host)
     }
 
     public init(mode: String = "builtin", host: String = "", port: Int = defaultVoicePort) {
-        let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cleanMode: String
-        if rawMode == "custom" {
-            cleanMode = "custom"
-        } else if rawMode == "builtin_cn" {
-            cleanMode = "builtin_cn"
-        } else {
-            cleanMode = "builtin"
-        }
+        let cleanMode = RelayGate.normalizeMode(mode)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         self.mode = cleanMode
         self.host = VoiceClient.isBuiltinVoiceHost(cleanHost) ? "" : cleanHost
@@ -64,10 +49,10 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         let safeHost = VoiceClient.isBuiltinVoiceHost(rawHost) ? "" : rawHost
         let rawMode = (try? c.decodeIfPresent(String.self, forKey: .mode))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let resolvedMode: String
-        if rawMode == "builtin" || rawMode == "builtin_cn" || rawMode == "custom" {
-            resolvedMode = (rawMode == "custom" && VoiceClient.isBuiltinVoiceHost(rawHost)) ? "builtin" : rawMode
+        if RelayGate.supportedModes.contains(rawMode) {
+            resolvedMode = (rawMode == RelayGate.modeCustom && VoiceClient.isBuiltinVoiceHost(rawHost)) ? RelayGate.modeBuiltin : rawMode
         } else {
-            resolvedMode = safeHost.isEmpty ? "builtin" : "custom"
+            resolvedMode = safeHost.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
         }
         let rawPort = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? defaultVoicePort
         self.mode = resolvedMode
@@ -822,34 +807,38 @@ public enum VoiceClient {
     }
 
     public static func ping(config: VoiceConfig) async -> PingResult {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleanMode != "builtin_cn" && cleanMode != "custom" {
+        let cleanMode = RelayGate.normalizeMode(config.mode)
+        guard RelayGate.isRelayActive(cleanMode) else {
+            DiagLogger.shared.record(domain: "voice", code: "RELAY_DISABLED", stage: "ping", ok: false)
             return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
         }
-        return await ping(host: cleanMode == "custom" ? config.host : "", port: config.port, mode: cleanMode)
+        return await ping(host: cleanMode == RelayGate.modeCustom ? config.host : "", port: config.port, mode: cleanMode)
     }
 
     public static func ping(host: String = "", port: Int = defaultVoicePort, mode: String = "builtin") async -> PingResult {
-        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(mode)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (cleanHost, port)
         } else {
             if cleanHost.isEmpty {
+                DiagLogger.shared.record(domain: "voice", code: "RELAY_DISABLED", stage: "ping", ok: false)
                 return PingResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
             }
             (effHost, effPort) = (cleanHost, port)
         }
         guard !effHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            DiagLogger.shared.record(domain: "voice", code: "NOT_CONFIGURED", stage: "ping", ok: false)
             return PingResult(ok: false, error: "未配置语音服务", code: "NOT_CONFIGURED")
         }
         let ep: ParsedEndpoint
         do {
             ep = try parseEndpoint(effHost, port: effPort)
         } catch {
+            DiagLogger.shared.record(domain: "voice", code: "INVALID_ENDPOINT", stage: "ping", ok: false, detail: effHost)
             return PingResult(ok: false, error: "服务地址无效", code: "INVALID_ENDPOINT")
         }
         let t0 = DispatchTime.now().uptimeNanoseconds
@@ -864,11 +853,16 @@ public enum VoiceClient {
             )
             let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000))
             if (200...299).contains(code) {
+                DiagLogger.shared.record(domain: "voice", code: "OK", stage: "ping", ok: true, durationMs: ms)
                 return PingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
             }
             let err = extractError(bodyStr)
-            return PingResult(ok: false, error: redactBuiltinVoice(err.isEmpty ? "连接失败 (\(code))" : err), code: "HTTP_\(code)")
+            let cleanErr = redactBuiltinVoice(err.isEmpty ? "连接失败 (\(code))" : err)
+            DiagLogger.shared.record(domain: "voice", code: "HTTP_\(code)", stage: "ping", ok: false, durationMs: ms, detail: cleanErr)
+            return PingResult(ok: false, error: cleanErr, code: "HTTP_\(code)")
         } catch {
+            let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000))
+            DiagLogger.shared.record(domain: "voice", code: "UNREACHABLE", stage: "ping", ok: false, durationMs: ms)
             return PingResult(ok: false, error: redactBuiltinVoice(error.localizedDescription.isEmpty ? "无法连接服务" : "无法连接服务"), code: "UNREACHABLE")
         }
     }
@@ -879,11 +873,11 @@ public enum VoiceClient {
         config: VoiceConfig = VoiceConfig(),
         lang: String = "zh"
     ) async -> TranscribeResult {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(config.mode)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (config.host, config.port)
         } else {
             return TranscribeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
@@ -941,11 +935,11 @@ public enum VoiceClient {
         sourceLang: String = "auto",
         config: VoiceConfig = VoiceConfig()
     ) async -> TranslateResult {
-        let cleanMode = config.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = RelayGate.normalizeMode(config.mode)
         let (effHost, effPort): (String, Int)
-        if cleanMode == "builtin_cn" {
+        if cleanMode == RelayGate.modeBuiltinCn {
             (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == "custom" {
+        } else if cleanMode == RelayGate.modeCustom {
             (effHost, effPort) = (config.host, config.port)
         } else {
             return TranslateResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")

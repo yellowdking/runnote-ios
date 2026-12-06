@@ -6,6 +6,7 @@ import SyncToolSDK
 
 public final class SyncBridge: @unchecked Sendable {
     public enum RelayMode: String, Codable, Sendable {
+        case offline
         case builtin
         case builtinCn = "builtin_cn"
         case custom
@@ -289,14 +290,7 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     public static func verifyCnRelayPasscode(_ raw: String) -> Bool {
-        let cand = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cand.isEmpty else { return false }
-        let digest = SHA256.hash(data: Data("runnote:cn-relay:\(cand)".utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        guard hex.count == cnRelayPassSha256.count else { return false }
-        var diff: UInt8 = 0
-        for (a, b) in zip(hex.utf8, cnRelayPassSha256.utf8) { diff |= (a ^ b) }
-        return diff == 0
+        RelayGate.verifyPasscode(raw)
     }
 
     public static var hasBuiltinRelay: Bool {
@@ -389,7 +383,7 @@ public final class SyncBridge: @unchecked Sendable {
             try await keyStore.setLocalLabel(effLabel)
         }
 
-        if cfg.mode == .builtin {
+        if cfg.mode == .builtin || cfg.mode == .offline {
             throw SyncUserError(code: "ERR_RELAY_DISABLED", message: "连接失败")
         }
 
@@ -416,7 +410,7 @@ public final class SyncBridge: @unchecked Sendable {
             guard !targetUri.isEmpty else {
                 throw SyncUserError(code: "ERR_NOT_CONFIGURED", message: "未配置同步中继")
             }
-        case .builtin:
+        case .builtin, .offline:
             throw SyncUserError(code: "ERR_RELAY_DISABLED", message: "连接失败")
         }
 
@@ -540,15 +534,18 @@ public final class SyncBridge: @unchecked Sendable {
         let configured: Bool
         let statusText: String
         switch cfg.mode {
+        case .offline:
+            configured = false
+            statusText = RelayGate.statusLabel(mode: RelayGate.modeOffline)
         case .builtinCn:
             configured = hasCn
-            statusText = hasCn ? "真·官方中继" : "未配置中继"
+            statusText = hasCn ? RelayGate.statusLabel(mode: RelayGate.modeBuiltinCn) : "未配置中继"
         case .builtin:
             configured = false
-            statusText = "官方中继"
+            statusText = RelayGate.statusLabel(mode: RelayGate.modeBuiltin)
         case .custom:
             configured = customSet
-            statusText = customSet ? "自定义中继" : "未配置自定义中继"
+            statusText = RelayGate.statusLabel(mode: RelayGate.modeCustom, customEndpoint: customSet ? "custom" : "")
         }
         return RelayStatus(
             mode: cfg.mode,
@@ -664,13 +661,17 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     public func ping() async -> RelayPingResult {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         do {
             let client = try await resolveClient()
             let pong = try await client.ping()
             let ms = max(1, pong.rttMs)
+            DiagLogger.shared.record(domain: "sync", code: "OK", stage: "ping", ok: true, durationMs: Int(ms))
             return RelayPingResult(ok: true, latencyMs: ms, statusText: "已连通 \(ms)ms")
         } catch {
             let mapped = Self.mapError(error, fallback: "无法连接中继服务")
+            let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            DiagLogger.shared.record(domain: "sync", code: mapped.code, stage: "ping", ok: false, durationMs: ms, detail: mapped.message)
             return RelayPingResult(ok: false, error: mapped.message)
         }
     }
