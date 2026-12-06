@@ -612,6 +612,7 @@ public struct VoiceNoteEditorView: View {
     @State private var flushToken = UUID()
     @State private var showMetaSheet: Bool = false
     @State private var showPresenter: Bool = false
+    @State private var backlinks: [NoteRelationItem] = []
     @State private var debounceTask: Task<Void, Never>?
     @State private var recorderRegistry = VoiceRecorderFlushRegistry()
 
@@ -694,6 +695,11 @@ public struct VoiceNoteEditorView: View {
             .scrollDismissesKeyboard(.interactively)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.bgApp)
+
+            BacklinksFooterBar(backlinks: backlinks) { targetNoteId in
+                flushSaveImmediately()
+                Task { await viewModel.openNote(id: targetNoteId) }
+            }
         }
         .background(palette.bgApp)
         .navigationBarHidden(true)
@@ -702,6 +708,7 @@ public struct VoiceNoteEditorView: View {
             viewModel.registerEditorFlushHandler(token: tok) { @MainActor in
                 flushSaveImmediately()
             }
+            refreshBacklinks()
         }
         .onDisappear {
             debounceTask?.cancel()
@@ -735,6 +742,10 @@ public struct VoiceNoteEditorView: View {
                 currentNote.trashedAt = nextNote.trashedAt
                 currentNote.syncMeta = nextNote.syncMeta
             }
+            refreshBacklinks()
+        }
+        .onChange(of: viewModel.notes) { _ in
+            refreshBacklinks()
         }
         .sheet(isPresented: $showMetaSheet) {
             EditorMetaSheetView(
@@ -752,6 +763,14 @@ public struct VoiceNoteEditorView: View {
                 .environmentObject(viewModel)
                 .environment(\.runPalette, palette)
         }
+    }
+
+    private func refreshBacklinks() {
+        guard viewModel.vaultStatus.unlocked else {
+            backlinks = []
+            return
+        }
+        backlinks = (try? NoteLinkGraphEngine.relations(for: currentNote.id, in: viewModel.vault).backlinks) ?? []
     }
 
     private var editorTopBar: some View {
