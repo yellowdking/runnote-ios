@@ -89,6 +89,13 @@ public struct MainShellView: View {
         )
     }
 
+    private var noteLockSetupBinding: Binding<IdentifiableNoteId?> {
+        Binding(
+            get: { viewModel.noteLockSetupTargetId.map { IdentifiableNoteId(id: $0) } },
+            set: { viewModel.noteLockSetupTargetId = $0?.id }
+        )
+    }
+
     public var body: some View {
         ZStack(alignment: .top) {
             palette.bgApp.ignoresSafeArea()
@@ -177,6 +184,11 @@ public struct MainShellView: View {
                 .environmentObject(viewModel)
                 .environment(\.runPalette, palette)
         }
+        .sheet(item: noteLockSetupBinding) { item in
+            NoteLockSetupSheet(noteId: item.id)
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
         .sheet(item: $viewModel.shareSheetPayload) { item in
             ActivityShareSheet(items: item.items)
         }
@@ -195,6 +207,7 @@ public struct MainShellView: View {
                 viewModel.showTodoBoardSheet = false
                 viewModel.showKnowledgeGraphSheet = false
                 viewModel.historyTargetNoteId = nil
+                viewModel.noteLockSetupTargetId = nil
                 viewModel.showSyncSheet = false
                 viewModel.showSearchSheet = false
                 viewModel.showSettingsSheet = false
@@ -329,7 +342,13 @@ private struct ActiveEditorContainer: View {
 
     var body: some View {
         Group {
-            if note.type == "text" {
+            if viewModel.isCurrentNoteLocked {
+                LockedNoteGateView(
+                    note: note,
+                    showBackButton: showBackButton,
+                    onToggleSidebar: onToggleSidebar
+                )
+            } else if note.type == "text" {
                 TextNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
             } else if note.type == "voice" {
                 VoiceNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
