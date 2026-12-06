@@ -1,65 +1,380 @@
 import Foundation
+import PDFKit
 
 extension VaultManager {
-    // MARK: - Full-Text & OCR Search
+    // MARK: - In-Memory SQLite FTS5 Search & Deep Attachment Indexing
 
-    public func searchNotes(query: String) throws -> [SearchResult] {
+    private static let extractableDocExts: Set<String> = [
+        ".docx", ".doc", ".rtf", ".xlsx", ".csv", ".tsv", ".pptx", ".txt", ".md", ".pdf"
+    ]
+
+    public func searchNotes(query: String, scope: String = "all") throws -> [SearchResultItem] {
         try synchronized {
             _ = try requireUnlocked()
-            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normScope = FtsSearchEngine.normalizeScope(scope)
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if q.isEmpty {
-                return try listNotes(trashed: false).prefix(20).map {
-                    SearchResult(summary: $0, snippet: $0.excerpt, matchSource: "content")
+                let baseList = try listNotes(trashed: false).filter { entry in
+                    switch normScope {
+                    case "voice":
+                        return entry.type == "voice"
+                    case "text":
+                        return entry.type != "voice"
+                    case "ocr":
+                        return !entry.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    default:
+                        return true
+                    }
+                }
+                return baseList.prefix(20).map {
+                    SearchResultItem(summary: $0, snippet: $0.excerpt, matchSource: "content")
                 }
             }
-            let terms = q.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
-            var scored: [(score: Int, item: SearchResult)] = []
 
-            for entry in index.values where !entry.trashed {
-                let titleL = entry.title.lowercased()
-                let tagsL = entry.tags.joined(separator: " ").lowercased()
-                let bodyL = entry.searchText.lowercased()
-                let ocrL = entry.ocrText.lowercased()
-                let haystack = "\(titleL)\n\(tagsL)\n\(bodyL)\n\(ocrL)"
-                guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
-
-                var score = 0
-                let inTitle = terms.contains { titleL.contains($0) }
-                let inTags = terms.contains { tagsL.contains($0) }
-                let inBody = terms.contains { bodyL.contains($0) }
-                let inOcr = terms.contains { ocrL.contains($0) }
-                for t in terms {
-                    if titleL.contains(t) { score += 10 }
-                    if tagsL.contains(t) { score += 5 }
-                    if bodyL.contains(t) { score += 2 }
-                    if ocrL.contains(t) { score += 2 }
-                }
-
-                let firstTerm = terms[0]
-                var snippet = entry.excerpt
-                let matchSource: String
-                if inOcr && !(inTitle || inTags || inBody) {
-                    matchSource = "ocr"
-                    let hitTerm = terms.first(where: { ocrL.contains($0) }) ?? firstTerm
-                    snippet = extractSnippet(source: entry.ocrText, term: hitTerm, fallback: entry.excerpt)
-                } else if inTitle {
-                    matchSource = "title"
-                } else if inTags {
-                    matchSource = "tag"
-                } else {
-                    matchSource = "content"
-                    let hitTerm = terms.first(where: { bodyL.contains($0) }) ?? firstTerm
-                    snippet = extractSnippet(source: entry.searchText, term: hitTerm, fallback: entry.excerpt)
-                }
-                scored.append((score, SearchResult(summary: entry, snippet: snippet, matchSource: matchSource)))
+            let nonTrashedCount = index.values.reduce(0) { $0 + ($1.trashed ? 0 : 1) }
+            if ftsEngine.indexedCount == 0 && nonTrashedCount > 0 {
+                rebuildFtsIndexUnlocked(persistDocCache: true)
             }
-
-            scored.sort { a, b in
-                if a.score != b.score { return a.score > b.score }
-                return a.item.summary.updatedAt > b.item.summary.updatedAt
-            }
-            return scored.prefix(50).map { $0.item }
+            return ftsEngine.search(query: q, scope: normScope, summaries: index, limit: 50)
         }
+    }
+
+    internal func rebuildFtsIndexUnlocked(persistDocCache: Bool) {
+        guard let key = dek else {
+            ftsEngine.close()
+            return
+        }
+        var docs: [FtsIndexedDocument] = []
+        docs.reserveCapacity(index.count)
+        var cacheDirty = false
+
+        for (nid, summary) in index where !summary.trashed {
+            guard let f = try? noteFile(nid),
+                  FileManager.default.fileExists(atPath: f.path),
+                  let note = try? readEncryptedNote(f, noteId: nid, key: key) else {
+                docs.append(
+                    FtsIndexedDocument(
+                        noteId: summary.id,
+                        noteType: summary.type,
+                        title: summary.title,
+                        tags: summary.tags,
+                        bodyText: summary.type == "voice" ? "" : summary.searchText,
+                        ocrText: summary.ocrText,
+                        attachmentText: "",
+                        voiceText: summary.type == "voice" ? summary.searchText : "",
+                        excerpt: summary.excerpt,
+                        updatedAt: summary.updatedAt
+                    )
+                )
+                continue
+            }
+            let built = buildFtsDocumentUnlocked(note: note, summary: summary, key: key)
+            if built.cacheDirtied { cacheDirty = true }
+            docs.append(built.doc)
+        }
+
+        ftsEngine.replaceAll(docs)
+        if cacheDirty && persistDocCache {
+            try? persistDocTextCache()
+        }
+    }
+
+    internal func syncFtsForNoteUnlocked(_ note: Note, summary: NoteSummary, persistDocCache: Bool) {
+        if note.trashed || summary.trashed {
+            ftsEngine.remove(noteId: note.id)
+            return
+        }
+        guard let key = dek else { return }
+        let built = buildFtsDocumentUnlocked(note: note, summary: summary, key: key)
+        ftsEngine.upsert(built.doc)
+        if built.cacheDirtied && persistDocCache {
+            try? persistDocTextCache()
+        }
+    }
+
+    private func buildFtsDocumentUnlocked(
+        note: Note,
+        summary: NoteSummary,
+        key: Data
+    ) -> (doc: FtsIndexedDocument, cacheDirtied: Bool) {
+        let bodyText = NoteBlockRegistry.shared.extractBodySearchTextExcludingAttachmentsAndVoice(for: note)
+        let voiceText = Self.extractVoiceSearchText(for: note)
+        let (attachmentText, cacheDirtied) = extractAttachmentSearchTextUnlocked(for: note, key: key)
+        let effOcr = summary.ocrText.isEmpty ? note.syncMeta.ocrText : summary.ocrText
+
+        let doc = FtsIndexedDocument(
+            noteId: note.id,
+            noteType: note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            title: note.title,
+            tags: note.tags,
+            bodyText: bodyText,
+            ocrText: effOcr,
+            attachmentText: attachmentText,
+            voiceText: voiceText,
+            excerpt: summary.excerpt,
+            updatedAt: summary.updatedAt
+        )
+        return (doc, cacheDirtied)
+    }
+
+    internal static func extractVoiceSearchText(for note: Note) -> String {
+        var parts: [String] = []
+        let ntype = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func appendClipTerms(_ clip: VoiceClipData) {
+            if !clip.transcript.isEmpty { parts.append(clip.transcript) }
+            for seg in clip.transcriptSegments where !seg.text.isEmpty {
+                parts.append(seg.text)
+            }
+            if let tr = clip.translation?.text, !tr.isEmpty { parts.append(tr) }
+            if !clip.summaryNote.isEmpty { parts.append(clip.summaryNote) }
+            for ann in clip.annotations where !ann.text.isEmpty {
+                parts.append(ann.text)
+            }
+        }
+
+        if ntype == "voice" {
+            let vData = parseVoiceNoteContent(note.content)
+            appendClipTerms(vData)
+        }
+
+        for vc in parseTextVoiceClips(note.content) {
+            if !vc.title.isEmpty && vc.title != "语音片段" {
+                parts.append(vc.title)
+            }
+            appendClipTerms(vc)
+        }
+
+        if let rawMarkers = note.content["markers"]?.arrayValue ?? note.content["voiceMarkers"]?.arrayValue {
+            for m in rawMarkers {
+                if let obj = m.objectValue {
+                    let lbl = (obj["label"]?.stringValue ?? obj["text"]?.stringValue ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !lbl.isEmpty { parts.append(lbl) }
+                }
+            }
+        }
+
+        guard !parts.isEmpty else { return "" }
+        let collapsed = parts
+            .joined(separator: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(collapsed.prefix(24_000))
+    }
+
+    private func extractAttachmentSearchTextUnlocked(
+        for note: Note,
+        key: Data
+    ) -> (text: String, cacheDirtied: Bool) {
+        struct CandidateDoc {
+            var assetId: String
+            var fileName: String
+            var mime: String
+            var explicitDoc: Bool
+        }
+
+        var candidatesByAid: [String: CandidateDoc] = [:]
+        var orderedAids: [String] = []
+
+        func registerCandidate(assetId: String, fileName: String, mime: String, explicitDoc: Bool) {
+            let aid = assetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard NoteCodec.isValidAssetId(aid) else { return }
+            if var existing = candidatesByAid[aid] {
+                if existing.fileName.isEmpty && !fileName.isEmpty { existing.fileName = fileName }
+                if existing.mime.isEmpty && !mime.isEmpty { existing.mime = mime }
+                if explicitDoc { existing.explicitDoc = true }
+                candidatesByAid[aid] = existing
+            } else {
+                orderedAids.append(aid)
+                candidatesByAid[aid] = CandidateDoc(
+                    assetId: aid,
+                    fileName: fileName.trimmingCharacters(in: .whitespacesAndNewlines),
+                    mime: mime.trimmingCharacters(in: .whitespacesAndNewlines),
+                    explicitDoc: explicitDoc
+                )
+            }
+        }
+
+        for docAtt in parseTextDocAttachments(note.content) {
+            registerCandidate(
+                assetId: docAtt.assetId,
+                fileName: docAtt.fileName,
+                mime: docAtt.mime,
+                explicitDoc: true
+            )
+        }
+
+        for arrKey in ["embeds", "attachments"] {
+            if let arr = note.content[arrKey]?.arrayValue {
+                for item in arr {
+                    guard let obj = item.objectValue else { continue }
+                    let aid = obj["assetId"]?.stringValue ?? ""
+                    let name = obj["fileName"]?.stringValue ?? obj["name"]?.stringValue ?? ""
+                    let mime = obj["mime"]?.stringValue ?? ""
+                    let (_, ext) = OfficeCodec.normalizeMimeAndExt(fileName: name, mime: mime)
+                    let isDoc = Self.extractableDocExts.contains(ext)
+                    registerCandidate(assetId: aid, fileName: name, mime: mime, explicitDoc: isDoc)
+                }
+            }
+        }
+
+        for aid in NoteParcelCodec.collectNoteAssetIds(note) where candidatesByAid[aid] == nil {
+            registerCandidate(assetId: aid, fileName: "", mime: "", explicitDoc: false)
+        }
+
+        guard !orderedAids.isEmpty else { return ("", false) }
+
+        var parts: [String] = []
+        var cacheDirty = false
+
+        for aid in orderedAids {
+            guard let cand = candidatesByAid[aid] else { continue }
+            if cand.explicitDoc && !cand.fileName.isEmpty {
+                parts.append(cand.fileName)
+            }
+
+            if let cached = docTextCache[aid] {
+                if !cached.isEmpty {
+                    parts.append(cached)
+                }
+                continue
+            }
+
+            if nonDocAssetIds.contains(aid) {
+                continue
+            }
+
+            if !cand.mime.isEmpty && !cand.explicitDoc {
+                let lowMime = cand.mime.lowercased()
+                if lowMime.hasPrefix("image/") || lowMime.hasPrefix("audio/") || lowMime.hasPrefix("video/") {
+                    nonDocAssetIds.insert(aid)
+                    continue
+                }
+            }
+
+            guard let (rawBytes, storedMime) = try? getAssetBytesUnlocked(assetId: aid, key: key) else {
+                continue
+            }
+            let effMime = cand.mime.isEmpty ? storedMime : cand.mime
+            let (_, ext) = OfficeCodec.normalizeMimeAndExt(fileName: cand.fileName, mime: effMime)
+            guard Self.extractableDocExts.contains(ext) else {
+                nonDocAssetIds.insert(aid)
+                continue
+            }
+
+            let extracted = Self.extractPlaintextFromDocumentBytes(
+                rawBytes: rawBytes,
+                fileName: cand.fileName.isEmpty ? "attachment\(ext)" : cand.fileName,
+                mime: effMime
+            )
+            docTextCache[aid] = extracted
+            cacheDirty = true
+            if !extracted.isEmpty {
+                parts.append(extracted)
+            }
+        }
+
+        guard !parts.isEmpty else { return ("", cacheDirty) }
+        let joined = parts
+            .joined(separator: "\n")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (String(joined.prefix(48_000)), cacheDirty)
+    }
+
+    private func getAssetBytesUnlocked(assetId: String, key: Data) throws -> (data: Data, mime: String) {
+        let aid = assetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard NoteCodec.isValidAssetId(aid) else { throw VaultError.invalidArgument("无效的资源 ID") }
+        let assetFile = assetsDir.appendingPathComponent("\(aid).rna")
+        guard FileManager.default.fileExists(atPath: assetFile.path) else {
+            throw VaultError.notFound("找不到资源")
+        }
+        let payload = try VaultCrypto.decryptEnvelope(
+            blob: try Data(contentsOf: assetFile),
+            dek: key,
+            expectedKind: VaultCrypto.kindAsset,
+            fileId: aid
+        )
+        guard payload.count >= 4 else { throw VaultError.corrupt("资源数据已损坏") }
+        let metaLen = Int(UInt32(payload[0]) << 24 | UInt32(payload[1]) << 16 | UInt32(payload[2]) << 8 | UInt32(payload[3]))
+        guard metaLen > 0 && 4 + metaLen <= payload.count else {
+            throw VaultError.corrupt("资源数据已损坏")
+        }
+        let meta = try JSONDecoder().decode(AssetHeaderMeta.self, from: payload.subdata(in: 4..<(4 + metaLen)))
+        let raw = payload.subdata(in: (4 + metaLen)..<payload.count)
+        return (raw, meta.mime.isEmpty ? "application/octet-stream" : meta.mime)
+    }
+
+    internal static func extractPlaintextFromDocumentBytes(
+        rawBytes: Data,
+        fileName: String,
+        mime: String
+    ) -> String {
+        guard !rawBytes.isEmpty else { return "" }
+        let (normMime, ext) = OfficeCodec.normalizeMimeAndExt(fileName: fileName, mime: mime)
+        let maxChars = 32_000
+
+        if ext == ".pdf" || normMime == "application/pdf" {
+            guard let pdfDoc = PDFDocument(data: rawBytes), !pdfDoc.isLocked else {
+                return ""
+            }
+            var pageTexts: [String] = []
+            var total = 0
+            let pageLimit = min(pdfDoc.pageCount, 300)
+            for idx in 0..<pageLimit {
+                if total >= maxChars { break }
+                if let pageStr = pdfDoc.page(at: idx)?.string {
+                    let clean = pageStr
+                        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        let piece = String(clean.prefix(maxChars - total))
+                        pageTexts.append(piece)
+                        total += piece.count
+                    }
+                }
+            }
+            if pageTexts.isEmpty, let whole = pdfDoc.string {
+                let clean = whole
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return String(clean.prefix(maxChars))
+            }
+            return pageTexts.joined(separator: "\n")
+        }
+
+        guard extractableDocExts.contains(ext),
+              let parsed = try? OfficeCodec.parseBytes(rawBytes, fileName: fileName, mime: normMime) else {
+            return ""
+        }
+
+        var chunks: [String] = []
+        if !parsed.editableText.isEmpty {
+            chunks.append(parsed.editableText)
+        }
+        if !parsed.extractedText.isEmpty {
+            chunks.append(parsed.extractedText)
+        }
+        for sheet in parsed.sheets {
+            if !sheet.name.isEmpty { chunks.append(sheet.name) }
+            for row in sheet.rows {
+                let nonEmpty = row.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !nonEmpty.isEmpty {
+                    chunks.append(nonEmpty.joined(separator: " "))
+                }
+            }
+        }
+        for slide in parsed.slides {
+            if !slide.title.isEmpty { chunks.append(slide.title) }
+            if !slide.body.isEmpty { chunks.append(slide.body) }
+        }
+
+        let collapsed = chunks
+            .joined(separator: "\n")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(collapsed.prefix(maxChars))
     }
 
     internal func extractSnippet(source: String, term: String, fallback: String) -> String {
@@ -98,16 +413,21 @@ extension VaultManager {
             let capped = String(merged.prefix(4000))
             if capped != entry.ocrText {
                 let f = try noteFile(noteId)
+                var updatedNote: Note?
                 if FileManager.default.fileExists(atPath: f.path),
                    var cur = try? readEncryptedNote(f, noteId: noteId, key: key) {
                     var sm = NoteCodec.normalizeSyncMeta(cur.syncMeta, note: cur)
                     sm.ocrText = capped
                     cur.syncMeta = sm
                     try? writeEncryptedNote(cur, key: key)
+                    updatedNote = cur
                 }
                 entry.ocrText = capped
                 index[noteId] = entry
                 try persistIndex()
+                if let updatedNote {
+                    syncFtsForNoteUnlocked(updatedNote, summary: entry, persistDocCache: false)
+                }
             }
             return entry
         }
@@ -372,7 +692,8 @@ extension VaultManager {
         peerLastHash: String? = nil,
         syncedRev: Int? = nil,
         localDeviceId: String = "",
-        autoPush: Bool? = nil
+        autoPush: Bool? = nil,
+        syncedAssetIds: [String]? = nil
     ) throws -> NoteSummary {
         try synchronized {
             let key = try requireUnlocked()
@@ -383,6 +704,13 @@ extension VaultManager {
             let curRev = max(1, syncedRev ?? sm.rev)
             let prevPeer = sm.peers[peerId]
             let effPeerHash = (peerLastHash?.isEmpty == false) ? peerLastHash! : ((prevPeer?.peerLastHash.isEmpty == false) ? prevPeer!.peerLastHash : curHash)
+            let mergedSyncedAssets: [String]
+            if let explicit = syncedAssetIds {
+                let combined = SyncPeerInfo.sanitizeAssetIds((prevPeer?.syncedAssetIds ?? []) + explicit)
+                mergedSyncedAssets = combined.count > 500 ? Array(combined.suffix(500)) : combined
+            } else {
+                mergedSyncedAssets = prevPeer?.syncedAssetIds ?? []
+            }
 
             sm.peers[peerId] = SyncPeerInfo(
                 label: peerLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (prevPeer?.label ?? "已配对设备") : peerLabel.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -391,7 +719,8 @@ extension VaultManager {
                 lastSyncedHash: curHash,
                 peerLastHash: effPeerHash,
                 lastSyncedAt: NoteCodec.utcNowIso(),
-                autoPush: autoPush ?? (prevPeer?.autoPush ?? false)
+                autoPush: autoPush ?? (prevPeer?.autoPush ?? false),
+                syncedAssetIds: mergedSyncedAssets
             )
             let prevOcr = String((index[noteId]?.ocrText ?? sm.ocrText).prefix(4000))
             sm.contentHash = localHash
@@ -417,7 +746,8 @@ extension VaultManager {
         incomingContentHash: String = "",
         incomingBaseHash: String = "",
         incomingOcrText: String = "",
-        incomingOcrAssetIds: [String] = []
+        incomingOcrAssetIds: [String] = [],
+        incomingSyncedAssetIds: [String] = []
     ) throws -> IncomingMergeResult {
         try synchronized {
             let key = try requireUnlocked()
@@ -455,6 +785,9 @@ extension VaultManager {
             let incOcr = String(incomingOcrText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
             let incOcrAids = Array(Set((incomingOcrAssetIds + inc.syncMeta.ocrAssetIds).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { NoteCodec.isValidAssetId($0) })).sorted()
             let peerKey = senderId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "peer:\(senderLabel.isEmpty ? "unknown" : senderLabel)" : senderId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let verifiedSyncedAssets = SyncPeerInfo.sanitizeAssetIds(
+                incomingSyncedAssetIds + NoteParcelCodec.collectNoteAssetIds(inc)
+            ).filter { hasAsset($0) }
 
             // Case 1: New note
             if !FileManager.default.fileExists(atPath: try noteFile(cleanId).path) {
@@ -467,7 +800,8 @@ extension VaultManager {
                     lastSyncedHash: savedHash,
                     peerLastHash: incHash,
                     lastSyncedAt: NoteCodec.utcNowIso(),
-                    autoPush: false
+                    autoPush: false,
+                    syncedAssetIds: verifiedSyncedAssets
                 )
                 created.syncMeta = SyncMeta(
                     rev: incRev,
@@ -482,6 +816,7 @@ extension VaultManager {
                 let summary = NoteCodec.makeNoteSummary(note: created, prevOcrText: incOcr)
                 index[cleanId] = summary
                 try persistIndex()
+                syncFtsForNoteUnlocked(created, summary: summary, persistDocCache: true)
                 return IncomingMergeResult(action: "created", note: created, summary: summary)
             }
 
@@ -529,11 +864,16 @@ extension VaultManager {
                     peerPlatform: senderPlatform,
                     syncedHash: localHash,
                     peerLastHash: incHash,
-                    syncedRev: max(localSync.rev, incRev)
+                    syncedRev: max(localSync.rev, incRev),
+                    syncedAssetIds: verifiedSyncedAssets
                 )
+                let finalNote = try getNote(noteId: cleanId)
+                if metadataChanged {
+                    syncFtsForNoteUnlocked(finalNote, summary: summary, persistDocCache: true)
+                }
                 return IncomingMergeResult(
                     action: metadataChanged ? "updated" : "unchanged",
-                    note: try getNote(noteId: cleanId),
+                    note: finalNote,
                     summary: summary
                 )
             }
@@ -580,9 +920,12 @@ extension VaultManager {
                     peerPlatform: senderPlatform,
                     syncedHash: savedHash,
                     peerLastHash: incHash,
-                    syncedRev: mergedRev
+                    syncedRev: mergedRev,
+                    syncedAssetIds: verifiedSyncedAssets
                 )
-                return IncomingMergeResult(action: "updated", note: try getNote(noteId: cleanId), summary: summary)
+                let finalNote = try getNote(noteId: cleanId)
+                syncFtsForNoteUnlocked(finalNote, summary: summary, persistDocCache: true)
+                return IncomingMergeResult(action: "updated", note: finalNote, summary: summary)
             }
 
             // Case 4: Concurrent conflict -> preserve both versions!
@@ -647,9 +990,12 @@ extension VaultManager {
                     peerPlatform: senderPlatform,
                     syncedHash: savedHash,
                     peerLastHash: incHash,
-                    syncedRev: nextRev
+                    syncedRev: nextRev,
+                    syncedAssetIds: verifiedSyncedAssets
                 )
-                return IncomingMergeResult(action: "conflict", note: try getNote(noteId: cleanId), summary: mainSummary, conflictCopy: conflictSummary)
+                let finalMain = try getNote(noteId: cleanId)
+                syncFtsForNoteUnlocked(finalMain, summary: mainSummary, persistDocCache: true)
+                return IncomingMergeResult(action: "conflict", note: finalMain, summary: mainSummary, conflictCopy: conflictSummary)
             } else {
                 let incTitle = inc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? localNote.title : inc.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let copyNote = try createNoteInternal(
@@ -675,9 +1021,12 @@ extension VaultManager {
                     peerPlatform: senderPlatform,
                     syncedHash: incHash,
                     peerLastHash: incHash,
-                    syncedRev: incRev
+                    syncedRev: incRev,
+                    syncedAssetIds: verifiedSyncedAssets
                 )
-                return IncomingMergeResult(action: "conflict", note: try getNote(noteId: cleanId), summary: mainSummary, conflictCopy: conflictSummary)
+                let finalMain = try getNote(noteId: cleanId)
+                syncFtsForNoteUnlocked(finalMain, summary: mainSummary, persistDocCache: true)
+                return IncomingMergeResult(action: "conflict", note: finalMain, summary: mainSummary, conflictCopy: conflictSummary)
             }
         }
     }
@@ -688,7 +1037,7 @@ extension VaultManager {
         let fm = FileManager.default
         var fileEntries: [(name: String, fileURL: URL)] = []
 
-        for rel in ["vault.json", "config.enc", "index.enc"] {
+        for rel in ["vault.json", "config.enc", "index.enc", "doc_text_cache.enc"] {
             let p = dataDir.appendingPathComponent(rel)
             if fm.fileExists(atPath: p.path) {
                 fileEntries.append((rel, p))
@@ -788,7 +1137,7 @@ extension VaultManager {
                     return
                 }
 
-                let allowed = (name == "vault.json" || name == "config.enc" || name == "index.enc")
+                let allowed = (name == "vault.json" || name == "config.enc" || name == "index.enc" || name == "doc_text_cache.enc")
                     || (parts.count == 2 && parts[0] == "notes" && parts[1].hasSuffix(".rn") && NoteCodec.isValidSafeId(String(parts[1].dropLast(3))))
                     || (parts.count == 2 && parts[0] == "assets" && parts[1].hasSuffix(".rna") && NoteCodec.isValidAssetId(String(parts[1].dropLast(4))))
                     || (parts.count == 3 && parts[0] == "history" && NoteCodec.isValidSafeId(parts[1]) && parts[2].hasSuffix(".rnh") && NoteCodec.isValidSafeId(String(parts[2].dropLast(4))))
@@ -810,7 +1159,7 @@ extension VaultManager {
 
             // Atomic two-phase directory & root-file swap with rollback if any move fails
             try fm.createDirectory(at: rollbackDir, withIntermediateDirectories: true)
-            let swapItems = ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "sync_state.enc"]
+            let swapItems = ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "doc_text_cache.enc", "sync_state.enc"]
             var movedToRollback: [String] = []
             var movedFromStage: [String] = []
 
@@ -822,7 +1171,7 @@ extension VaultManager {
                         movedToRollback.append(item)
                     }
                 }
-                for item in ["notes", "assets", "history", "vault.json", "config.enc", "index.enc"] {
+                for item in ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "doc_text_cache.enc"] {
                     let stagedURL = stageDir.appendingPathComponent(item)
                     if fm.fileExists(atPath: stagedURL.path) {
                         try fm.moveItem(at: stagedURL, to: dataDir.appendingPathComponent(item))
@@ -853,5 +1202,205 @@ extension VaultManager {
             }
             return RestoreResult(status: st, needsUnlock: true)
         }
+    }
+
+    // MARK: - Rolling Local Encrypted Vault Snapshots (`snap_YYYYMMDD_HHMMSS_<4hex>.rnbak`)
+
+    public static let maxLocalSnapshots: Int = 5
+    public static let autoLocalSnapshotIntervalSec: TimeInterval = 24 * 3600
+
+    private static let localSnapshotFileRegex = try! NSRegularExpression(
+        pattern: "^snap_([0-9]{8}_[0-9]{6})_[0-9a-f]{4,16}\\.rnbak$",
+        options: [.caseInsensitive]
+    )
+
+    private func resolveValidatedSnapshotURL(_ rawId: String) throws -> URL {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              !trimmed.contains(":"),
+              !trimmed.contains("\0") else {
+            throw VaultError.invalidArgument("无效的快照名称")
+        }
+        let candidateName = trimmed.lowercased().hasSuffix(".rnbak") ? trimmed : "\(trimmed).rnbak"
+        let nsRange = NSRange(candidateName.startIndex..<candidateName.endIndex, in: candidateName)
+        guard Self.localSnapshotFileRegex.firstMatch(in: candidateName, options: [], range: nsRange) != nil else {
+            throw VaultError.invalidArgument("无效的快照名称")
+        }
+        let targetURL = backupsDir.appendingPathComponent(candidateName, isDirectory: false)
+        let resolvedParent = targetURL.deletingLastPathComponent().standardizedFileURL.path
+        let expectedParent = backupsDir.standardizedFileURL.path
+        guard resolvedParent == expectedParent else {
+            throw VaultError.invalidArgument("无效的快照路径")
+        }
+        return targetURL
+    }
+
+    private static func parseSnapshotTimestampIso(fileName: String, fallbackDate: Date?) -> String {
+        let nsRange = NSRange(fileName.startIndex..<fileName.endIndex, in: fileName)
+        if let m = localSnapshotFileRegex.firstMatch(in: fileName, options: [], range: nsRange),
+           m.numberOfRanges >= 2,
+           let r = Range(m.range(at: 1), in: fileName) {
+            let stamp = String(fileName[r])
+            let df = DateFormatter()
+            df.calendar = Calendar(identifier: .gregorian)
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = "yyyyMMdd_HHmmss"
+            if let parsedDate = df.date(from: stamp) {
+                if let fb = fallbackDate, abs(fb.timeIntervalSince(parsedDate)) < 2.0 {
+                    return NoteCodec.utcNowIso(from: fb)
+                }
+                return NoteCodec.utcNowIso(from: parsedDate)
+            }
+        }
+        if let fb = fallbackDate {
+            return NoteCodec.utcNowIso(from: fb)
+        }
+        return NoteCodec.utcNowIso()
+    }
+
+    private func nextSnapshotFileNameUnlocked(now: Date) -> String {
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let secKey = df.string(from: now)
+
+        let fracMs = Int((now.timeIntervalSince1970.truncatingRemainder(dividingBy: 1.0)) * 1000.0)
+        let clampedMs = max(0, min(999, fracMs))
+        let randNib = Int(VaultCrypto.randomBytes(1)[0] & 0x0F)
+        let baseSub = min(0xFFE0, clampedMs * 16 + randNib)
+
+        var subVal: Int
+        if secKey == lastLocalSnapSecKey {
+            subVal = min(0xFFFF, max(lastLocalSnapSubSeq + 1, baseSub))
+        } else {
+            lastLocalSnapSecKey = secKey
+            subVal = baseSub
+        }
+
+        let fm = FileManager.default
+        var candidate = String(format: "snap_%@_%04x.rnbak", secKey, subVal)
+        while fm.fileExists(atPath: backupsDir.appendingPathComponent(candidate).path) {
+            subVal += 1
+            if subVal > 0xFFFF {
+                let extraHex = VaultCrypto.randomBytes(3).map { String(format: "%02x", $0) }.joined()
+                candidate = "snap_\(secKey)_ffff\(extraHex).rnbak"
+                break
+            }
+            candidate = String(format: "snap_%@_%04x.rnbak", secKey, subVal)
+        }
+        lastLocalSnapSubSeq = subVal
+        return candidate
+    }
+
+    internal func listLocalSnapshotsUnlocked() -> [LocalSnapshotInfo] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: backupsDir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey]
+        ) else {
+            return []
+        }
+
+        var items: [LocalSnapshotInfo] = []
+        for u in urls {
+            let name = u.lastPathComponent
+            let nsRange = NSRange(name.startIndex..<name.endIndex, in: name)
+            guard Self.localSnapshotFileRegex.firstMatch(in: name, options: [], range: nsRange) != nil else {
+                continue
+            }
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let mtime = vals?.contentModificationDate ?? vals?.creationDate
+            let createdIso = Self.parseSnapshotTimestampIso(fileName: name, fallbackDate: mtime)
+            items.append(LocalSnapshotInfo(id: name, createdAt: createdIso, sizeBytes: max(0, size)))
+        }
+
+        items.sort { a, b in
+            a.id.lowercased() > b.id.lowercased()
+        }
+        return items
+    }
+
+    public func listLocalSnapshots() -> [LocalSnapshotInfo] {
+        synchronized {
+            listLocalSnapshotsUnlocked()
+        }
+    }
+
+    @discardableResult
+    public func createLocalSnapshot(now: Date = Date()) throws -> LocalSnapshotInfo {
+        try synchronized {
+            _ = try requireUnlocked()
+            return try createLocalSnapshotUnlocked(now: now)
+        }
+    }
+
+    @discardableResult
+    internal func createLocalSnapshotUnlocked(now: Date = Date()) throws -> LocalSnapshotInfo {
+        guard exists else { throw VaultError.notFound("尚未初始化保险库") }
+        try ensureDirs()
+        let fileName = nextSnapshotFileNameUnlocked(now: now)
+        let destURL = backupsDir.appendingPathComponent(fileName, isDirectory: false)
+        _ = try exportBackup(to: destURL)
+        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+
+        let allSnaps = listLocalSnapshotsUnlocked()
+        if allSnaps.count > Self.maxLocalSnapshots {
+            for stale in allSnaps.dropFirst(Self.maxLocalSnapshots) {
+                let staleURL = backupsDir.appendingPathComponent(stale.id, isDirectory: false)
+                try? FileManager.default.removeItem(at: staleURL)
+            }
+        }
+
+        let vals = try? destURL.resourceValues(forKeys: [.fileSizeKey])
+        let sz = Int64(vals?.fileSize ?? 0)
+        return LocalSnapshotInfo(
+            id: fileName,
+            createdAt: Self.parseSnapshotTimestampIso(fileName: fileName, fallbackDate: now),
+            sizeBytes: max(0, sz)
+        )
+    }
+
+    public func restoreLocalSnapshot(id: String) throws -> RestoreBackupResult {
+        let snapURL = try synchronized {
+            let u = try resolveValidatedSnapshotURL(id)
+            guard FileManager.default.fileExists(atPath: u.path) else {
+                throw VaultError.notFound("找不到该快照")
+            }
+            return u
+        }
+        return try restoreBackup(from: snapURL)
+    }
+
+    public func deleteLocalSnapshot(id: String) throws {
+        try synchronized {
+            _ = try requireUnlocked()
+            let snapURL = try resolveValidatedSnapshotURL(id)
+            guard FileManager.default.fileExists(atPath: snapURL.path) else {
+                throw VaultError.notFound("找不到该快照")
+            }
+            try FileManager.default.removeItem(at: snapURL)
+        }
+    }
+
+    internal func maybeCreateAutoLocalSnapshotUnlocked(now: Date = Date()) {
+        guard dek != nil, exists, !index.isEmpty else { return }
+        let existing = listLocalSnapshotsUnlocked()
+        if let latest = existing.first {
+            if let latestTs = NoteCodec.parseIsoTimeInterval(latest.createdAt) {
+                if (now.timeIntervalSince1970 - latestTs) < Self.autoLocalSnapshotIntervalSec {
+                    return
+                }
+            } else {
+                return
+            }
+        }
+        _ = try? createLocalSnapshotUnlocked(now: now)
     }
 }
