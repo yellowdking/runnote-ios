@@ -61,7 +61,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "3.7.0")
+        let v = VaultManager(appVersion: "3.8.0")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -93,11 +93,11 @@ public final class AppViewModel: ObservableObject {
         lastUserActivityUptime = ProcessInfo.processInfo.systemUptime
     }
 
-    public static var exportsTempDir: URL {
+    nonisolated public static var exportsTempDir: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("runnote-exports", isDirectory: true)
     }
 
-    public static func cleanupTemporaryExports() {
+    nonisolated public static func cleanupTemporaryExports() {
         let fm = FileManager.default
         let baseTmp = fm.temporaryDirectory
         try? fm.removeItem(at: exportsTempDir)
@@ -652,7 +652,85 @@ public final class AppViewModel: ObservableObject {
         shareSheetPayload = ActivityShareItem(items: [tempURL])
     }
 
-    public static func sanitizeExportFilename(_ raw: String, fallback: String) -> String {
+    public func presentPdfShare(for note: Note) async {
+        recordUserActivity()
+        await flushActiveEditorIfNeeded()
+        let v = vault
+        let latest = (try? v.getNote(noteId: note.id)) ?? note
+        let safeTitle = Self.sanitizeExportFilename(latest.title, fallback: "笔记")
+        Self.cleanupTemporaryExports()
+        let dir = Self.exportsTempDir
+        let exportedURL: URL? = await Task.detached(priority: .userInitiated) {
+            guard let pdfBytes = try? PdfAndImageExporter.exportNoteAsPdf(note: latest, vault: v),
+                  !pdfBytes.isEmpty else {
+                return nil
+            }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tempURL = dir.appendingPathComponent("\(safeTitle).pdf")
+            do {
+                try pdfBytes.write(to: tempURL, options: .atomic)
+                return tempURL
+            } catch {
+                return nil
+            }
+        }.value
+
+        if let exportedURL {
+            shareSheetPayload = ActivityShareItem(items: [exportedURL])
+        } else {
+            showToast("导出失败")
+        }
+    }
+
+    public func presentLongImageShare(for note: Note) async {
+        recordUserActivity()
+        await flushActiveEditorIfNeeded()
+        let v = vault
+        let latest = (try? v.getNote(noteId: note.id)) ?? note
+        let safeTitle = Self.sanitizeExportFilename(latest.title, fallback: "笔记")
+        Self.cleanupTemporaryExports()
+        let dir = Self.exportsTempDir
+        let exportedURL: URL? = await Task.detached(priority: .userInitiated) {
+            guard let pngBytes = try? PdfAndImageExporter.exportNoteAsLongPng(note: latest, vault: v, widthPx: 1240),
+                  !pngBytes.isEmpty else {
+                return nil
+            }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tempURL = dir.appendingPathComponent("\(safeTitle).png")
+            do {
+                try pngBytes.write(to: tempURL, options: .atomic)
+                return tempURL
+            } catch {
+                return nil
+            }
+        }.value
+
+        if let exportedURL {
+            shareSheetPayload = ActivityShareItem(items: [exportedURL])
+        } else {
+            showToast("导出失败")
+        }
+    }
+
+    public func presentPdfShare(forSummary summary: NoteSummary) async {
+        await flushActiveEditorIfNeeded()
+        guard let full = try? vault.getNote(noteId: summary.id) else {
+            showToast("导出失败")
+            return
+        }
+        await presentPdfShare(for: full)
+    }
+
+    public func presentLongImageShare(forSummary summary: NoteSummary) async {
+        await flushActiveEditorIfNeeded()
+        guard let full = try? vault.getNote(noteId: summary.id) else {
+            showToast("导出失败")
+            return
+        }
+        await presentLongImageShare(for: full)
+    }
+
+    nonisolated public static func sanitizeExportFilename(_ raw: String, fallback: String) -> String {
         let cleaned = raw
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")

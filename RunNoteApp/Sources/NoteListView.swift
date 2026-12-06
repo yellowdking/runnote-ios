@@ -414,6 +414,16 @@ public struct NoteListView: View {
                 Label("分享与同步", systemImage: "arrow.triangle.2.circlepath")
             }
             Button {
+                Task { await viewModel.presentPdfShare(forSummary: summary) }
+            } label: {
+                Label("导出 PDF", systemImage: "doc.richtext")
+            }
+            Button {
+                Task { await viewModel.presentLongImageShare(forSummary: summary) }
+            } label: {
+                Label("导出长图", systemImage: "photo")
+            }
+            Button {
                 viewModel.togglePin(summary)
             } label: {
                 Label(summary.pinned ? "取消置顶" : "置顶", systemImage: "pin")

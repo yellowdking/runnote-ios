@@ -49,7 +49,7 @@ private struct DocKindBadgeView: View {
         switch kind {
         case "sheet": return "tablecells"
         case "ppt": return "play.rectangle"
-        case "pdf": return "doc.richtext"
+        case "pdf": return "doc.richtext.fill"
         default: return "doc.text"
         }
     }
@@ -61,7 +61,8 @@ private struct DocKindBadgeView: View {
         case "ppt":
             return (palette.amber.opacity(0.18), palette.amber)
         case "pdf":
-            return (palette.danger.opacity(0.15), palette.danger)
+            let coralRed = Color(red: 0.89, green: 0.33, blue: 0.31)
+            return (coralRed.opacity(0.16), coralRed)
         default:
             let docBlue = Color(red: 0.23, green: 0.49, blue: 0.85)
             return (docBlue.opacity(0.16), docBlue)
@@ -97,11 +98,23 @@ private func prepareDocShareItem(
     vault: VaultManager,
     assetId: String,
     fileName: String,
+    docKind: String = "doc",
+    annotationsByPage: [Int: [PdfInkStroke]] = [:],
     onToast: ((String) -> Void)?
 ) -> DocShareItem? {
     guard let (raw, _) = try? vault.getAssetBytes(assetId: assetId), !raw.isEmpty else {
         onToast?("读取文档失败")
         return nil
+    }
+    let payloadData: Data
+    if docKind == "pdf", !annotationsByPage.isEmpty,
+       let rendered = try? PdfAndImageExporter.renderAnnotatedPdf(
+           originalPdfData: raw,
+           annotationsByPage: annotationsByPage
+       ) {
+        payloadData = rendered
+    } else {
+        payloadData = raw
     }
     let ltStr = String(Unicode.Scalar(60 as UInt8))
     let gtStr = String(Unicode.Scalar(62 as UInt8))
@@ -110,10 +123,11 @@ private func prepareDocShareItem(
         .trimmingCharacters(in: .whitespacesAndNewlines)
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_doc_share", isDirectory: true)
     try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-    let safeName = (cleanBase.isEmpty || cleanBase == "." || cleanBase == "..") ? "文档" : cleanBase
+    let fallbackBase = docKind == "pdf" ? "文档.pdf" : "文档"
+    let safeName = (cleanBase.isEmpty || cleanBase == "." || cleanBase == "..") ? fallbackBase : cleanBase
     let outURL = tmpDir.appendingPathComponent(safeName)
     do {
-        try raw.write(to: outURL, options: .atomic)
+        try payloadData.write(to: outURL, options: .atomic)
         return DocShareItem(url: outURL)
     } catch {
         onToast?("导出文档失败")
@@ -136,6 +150,7 @@ struct InlineDocAttachmentCard: View {
     @State private var showModal: Bool = false
     @State private var startInEdit: Bool = false
     @State private var shareItem: DocShareItem?
+    @State private var lazyPdfPageCount: Int = 0
 
     var body: some View {
         cardRow
@@ -144,6 +159,18 @@ struct InlineDocAttachmentCard: View {
                 viewModel.recordUserActivity()
                 startInEdit = false
                 showModal = true
+            }
+            .task(id: doc.assetId) {
+                guard doc.docKind == "pdf", doc.pageCount <= 0 else { return }
+                let v = vault
+                let aid = doc.assetId
+                let count = await Task.detached(priority: .utility) { () -> Int in
+                    guard let (raw, _) = try? v.getAssetBytes(assetId: aid) else { return 0 }
+                    return PdfAndImageExporter.inspectPdfMetadata(raw).pageCount
+                }.value
+                if count > 0 {
+                    lazyPdfPageCount = count
+                }
             }
             .onAppear {
                 if autoOpenEditor && !readOnly {
@@ -163,27 +190,54 @@ struct InlineDocAttachmentCard: View {
                 ActivityShareSheet(items: [item.url])
             }
             .fullScreenCover(isPresented: $showModal) {
-                DocPreviewAndEditSheet(
-                    doc: doc,
-                    vault: vault,
-                    readOnly: readOnly,
-                    startInEditMode: startInEdit,
-                    onSaved: { updated in
-                        onUpdateDoc?(updated)
-                    },
-                    onDismiss: {
-                        showModal = false
-                        startInEdit = false
-                    },
-                    onToast: onToast
-                )
-                .environmentObject(viewModel)
-                .environment(\.runPalette, palette)
+                if doc.docKind == "pdf" {
+                    PdfInlineAnnotatorSheet(
+                        doc: doc,
+                        vault: vault,
+                        readOnly: readOnly,
+                        onSaved: { updated in
+                            onUpdateDoc?(updated)
+                        },
+                        onDismiss: {
+                            showModal = false
+                        },
+                        onToast: onToast
+                    )
+                    .environmentObject(viewModel)
+                    .environment(\.runPalette, palette)
+                } else {
+                    DocPreviewAndEditSheet(
+                        doc: doc,
+                        vault: vault,
+                        readOnly: readOnly,
+                        startInEditMode: startInEdit,
+                        onSaved: { updated in
+                            onUpdateDoc?(updated)
+                        },
+                        onDismiss: {
+                            showModal = false
+                            startInEdit = false
+                        },
+                        onToast: onToast
+                    )
+                    .environmentObject(viewModel)
+                    .environment(\.runPalette, palette)
+                }
             }
     }
 
     private var cardRow: some View {
         let sizeTxt = OfficeCodec.formatDocSize(doc.sizeBytes)
+        let effPages = doc.pageCount > 0 ? doc.pageCount : lazyPdfPageCount
+        let metaTxt: String = {
+            if doc.docKind == "pdf" {
+                var parts: [String] = []
+                if effPages > 0 { parts.append("\(effPages) 页") }
+                if !sizeTxt.isEmpty { parts.append(sizeTxt) }
+                return parts.joined(separator: " · ")
+            }
+            return sizeTxt
+        }()
         return HStack(spacing: 10) {
             DocKindBadgeView(kind: doc.docKind)
 
@@ -192,8 +246,8 @@ struct InlineDocAttachmentCard: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
-                if !sizeTxt.isEmpty {
-                    Text(sizeTxt)
+                if !metaTxt.isEmpty {
+                    Text(metaTxt)
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.textMuted)
                 }
@@ -201,9 +255,16 @@ struct InlineDocAttachmentCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
-                shareItem = prepareDocShareItem(vault: vault, assetId: doc.assetId, fileName: doc.fileName, onToast: onToast)
+                shareItem = prepareDocShareItem(
+                    vault: vault,
+                    assetId: doc.assetId,
+                    fileName: doc.fileName,
+                    docKind: doc.docKind,
+                    annotationsByPage: doc.annotationsByPage,
+                    onToast: onToast
+                )
             } label: {
-                Text("导出")
+                Text(doc.docKind == "pdf" ? "导出 PDF" : "导出")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.accent)
                     .padding(.horizontal, 8)
