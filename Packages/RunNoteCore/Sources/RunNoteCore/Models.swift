@@ -49,37 +49,22 @@ public struct OcrConfig: Codable, Sendable, Equatable {
     public var autoIndex: Bool
 
     public var configured: Bool {
-        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if m == "custom" {
+        let m = RelayGate.normalizeMode(mode)
+        if m == RelayGate.modeCustom {
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        if m == "builtin_cn" {
+        if m == RelayGate.modeBuiltinCn {
             return OcrClient.hasBuiltinOcr
         }
         return false
     }
 
     public var statusText: String {
-        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if m == "custom" {
-            return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置自定义中继" : "自定义中继"
-        }
-        if m == "builtin_cn" {
-            return "真·官方中继"
-        }
-        return "官方中继"
+        RelayGate.statusLabel(mode: mode, customEndpoint: host)
     }
 
     public init(mode: String = "builtin", host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true) {
-        let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cleanMode: String
-        if rawMode == "custom" {
-            cleanMode = "custom"
-        } else if rawMode == "builtin_cn" {
-            cleanMode = "builtin_cn"
-        } else {
-            cleanMode = "builtin"
-        }
+        let cleanMode = RelayGate.normalizeMode(mode)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         self.mode = cleanMode
         self.host = OcrClient.isBuiltinOcrHost(cleanHost) ? "" : cleanHost
@@ -97,10 +82,10 @@ public struct OcrConfig: Codable, Sendable, Equatable {
         let safeHost = OcrClient.isBuiltinOcrHost(rawHost) ? "" : rawHost
         let rawMode = (try? c.decodeIfPresent(String.self, forKey: .mode))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let resolvedMode: String
-        if rawMode == "builtin" || rawMode == "builtin_cn" || rawMode == "custom" {
-            resolvedMode = (rawMode == "custom" && OcrClient.isBuiltinOcrHost(rawHost)) ? "builtin" : rawMode
+        if RelayGate.supportedModes.contains(rawMode) {
+            resolvedMode = (rawMode == RelayGate.modeCustom && OcrClient.isBuiltinOcrHost(rawHost)) ? RelayGate.modeBuiltin : rawMode
         } else {
-            resolvedMode = safeHost.isEmpty ? "builtin" : "custom"
+            resolvedMode = safeHost.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
         }
         let rawPort = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? defaultOcrPort
         self.mode = resolvedMode
