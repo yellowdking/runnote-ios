@@ -20,13 +20,15 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 10a. Version & XcodeGen project metadata alignment (`4.0.0` / `40000`)
+        // 10a. Version & XcodeGen project metadata alignment (`VERSION` == `MARKETING_VERSION`)
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "4.0.0")
+        let verParts = verStr.split(separator: ".").compactMap { Int($0) }
+        XCTAssertEqual(verParts.count, 3)
+        let expectedBuildNum = verParts[0] * 10000 + verParts[1] * 100 + verParts[2]
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains(#"MARKETING_VERSION: "4.0.0""#))
-        XCTAssertTrue(projYml.contains(#"CURRENT_PROJECT_VERSION: "40000""#))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"\(verStr)\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"\(expectedBuildNum)\""))
 
         // 10a-1b. Inline body blocks round-trip without exposing raw `asset://` tags in text segments
         let inlineAid1 = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
