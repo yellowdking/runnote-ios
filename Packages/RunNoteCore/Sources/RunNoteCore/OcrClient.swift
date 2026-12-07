@@ -581,9 +581,10 @@ public enum OcrClient {
                 return RecognizeResult(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
             }
             let startNs = DispatchTime.now().uptimeNanoseconds
+            let reqFormat = format
             do {
                 let res = try await Task.detached(priority: .userInitiated) {
-                    try OfflineAiEngine.shared.recognizeImageData(imageBytes)
+                    try OfflineAiEngine.shared.recognizeImageData(imageBytes, format: reqFormat)
                 }.value
                 let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
                 DiagLogger.shared.record(domain: "ocr", code: "OK_OFFLINE", stage: "recognize", ok: res.ok, durationMs: ms)

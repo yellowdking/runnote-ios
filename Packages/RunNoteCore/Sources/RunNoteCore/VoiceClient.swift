@@ -79,19 +79,6 @@ public struct VoiceSegment: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { "\(startMs)-\(endMs)-\(text.prefix(12))" }
-    public var startMs: Int64
-    public var endMs: Int64
-    public var text: String
-
-    public init(startMs: Int64 = 0, endMs: Int64 = 0, text: String = "") {
-        self.startMs = max(0, startMs)
-        self.endMs = max(self.startMs, endMs)
-        self.text = text
-    }
-}
-
 public struct VoiceTranslation: Codable, Sendable, Equatable {
     public var targetLang: String
     public var text: String
@@ -182,12 +169,9 @@ public func parseVoiceNoteContent(_ content: [String: JSONValue]) -> VoiceClipDa
     var tSegs: [TranscriptSegment] = []
     if let rawTSegs = content["transcriptSegments"]?.arrayValue {
         for item in rawTSegs {
-            guard let obj = item.objectValue else { continue }
-            let txt = (obj["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !txt.isEmpty else { continue }
-            let st = Int64(obj["startMs"]?.doubleValue ?? Double(obj["startMs"]?.intValue ?? 0))
-            let ed = Int64(obj["endMs"]?.doubleValue ?? Double(obj["endMs"]?.intValue ?? Int(st)))
-            tSegs.append(TranscriptSegment(startMs: max(0, st), endMs: max(st, ed), text: txt))
+            if let parsedSeg = TranscriptSegment.fromJSONValue(item) {
+                tSegs.append(parsedSeg)
+            }
         }
     }
 
@@ -251,13 +235,7 @@ public func encodeVoiceNoteContent(_ data: VoiceClipData, includeClipMeta: Bool 
     let sumDur = data.segments.reduce(Int64(0)) { $0 + $1.durationMs }
     out["durationMs"] = .int(data.durationMs > 0 ? data.durationMs : sumDur)
     out["transcript"] = .string(data.transcript)
-    out["transcriptSegments"] = .array(data.transcriptSegments.map { ts in
-        .object([
-            "startMs": .int(ts.startMs),
-            "endMs": .int(ts.endMs),
-            "text": .string(ts.text),
-        ])
-    })
+    out["transcriptSegments"] = .array(data.transcriptSegments.map { $0.toJSONValue() })
     if let tr = data.translation, !tr.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         out["translation"] = .object([
             "targetLang": .string(tr.targetLang),
@@ -880,7 +858,8 @@ public enum VoiceClient {
         audioBytes: Data,
         mime: String = "audio/mp4",
         config: VoiceConfig = VoiceConfig(),
-        lang: String = "zh"
+        lang: String = "zh",
+        diarize: Bool = true
     ) async -> TranscribeResult {
         let cleanMode = RelayGate.normalizeMode(config.mode)
         if cleanMode == RelayGate.modeOffline {
@@ -896,16 +875,19 @@ public enum VoiceClient {
                 if lowerMime.contains("wav") { return "wav" }
                 if lowerMime.contains("aac") { return "aac" }
                 if lowerMime.contains("ogg") { return "ogg" }
+                if lowerMime.contains("quicktime") || lowerMime.contains("mov") { return "mov" }
+                if lowerMime.contains("video/mp4") { return "mp4" }
                 return "m4a"
             }()
             let cleanLang = lang.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effLang = cleanLang.isEmpty ? "zh-CN" : cleanLang
+            let effLang = cleanLang.isEmpty ? "auto" : cleanLang
             let startNs = DispatchTime.now().uptimeNanoseconds
             do {
                 let res = try await OfflineAiEngine.shared.transcribeAudioData(
                     audioBytes,
                     fileExtension: ext,
-                    language: effLang
+                    language: effLang,
+                    diarize: diarize
                 )
                 let ms = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
                 DiagLogger.shared.record(domain: "voice", code: res.ok ? "OK_OFFLINE" : res.code, stage: "transcribe", ok: res.ok, durationMs: ms)
@@ -964,10 +946,17 @@ public enum VoiceClient {
                     let edSec = sObj["end"]?.doubleValue ?? ((sObj["endMs"]?.doubleValue ?? (stSec * 1000.0)) / 1000.0)
                     let stMs = max(0, Int64(stSec * 1000.0))
                     let edMs = max(stMs, Int64(edSec * 1000.0))
-                    segs.append(TranscriptSegment(startMs: stMs, endMs: edMs, text: sTxt))
+                    let spk = (sObj["speaker"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    segs.append(TranscriptSegment(startMs: stMs, endMs: edMs, text: sTxt, speaker: spk))
                 }
             }
-            return TranscribeResult(ok: true, text: text, segments: segs, durationSec: durSec)
+            if diarize && !segs.isEmpty && segs.allSatisfy({ $0.speaker.isEmpty }) {
+                segs = OfflineVoicePlusEngine.assignSpeakersToAudioData(audioBytes, fileExtension: "m4a", segments: segs)
+            }
+            let finalText = diarize
+                ? OfflineVoicePlusEngine.formatTranscriptWithSpeakers(segs, fallbackText: text)
+                : text
+            return TranscribeResult(ok: true, text: finalText, segments: segs, durationSec: durSec)
         } catch {
             return TranscribeResult(ok: false, error: "转写连接失败", code: "NETWORK")
         }
