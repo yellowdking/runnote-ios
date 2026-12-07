@@ -17,6 +17,7 @@ public struct SearchSheet: View {
         ("voice", "语音"),
         ("attachment", "附件"),
         ("ocr", "图片"),
+        ("image_semantic", "搜图"),
     ]
 
     public init() {}
@@ -150,6 +151,8 @@ public struct SearchSheet: View {
             return "附件"
         case "ocr":
             return "图片"
+        case "image_semantic":
+            return "画面"
         case "voice":
             return "语音"
         default:

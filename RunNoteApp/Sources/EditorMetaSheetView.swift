@@ -10,6 +10,7 @@ public struct EditorMetaSheetView: View {
     @Environment(\.runPalette) private var palette
     @EnvironmentObject private var viewModel: AppViewModel
     @State private var newTagInput: String = ""
+    @State private var relatedSummaries: [NoteSummary] = []
 
     public init(
         note: Binding<Note>,
@@ -67,6 +68,7 @@ public struct EditorMetaSheetView: View {
                                                 updated.tags.removeAll { $0 == tag }
                                                 note = updated
                                                 onChanged(updated)
+                                                reloadRelatedNotes()
                                             } label: {
                                                 Image(systemName: "xmark.circle.fill")
                                                     .font(.system(size: 13))
@@ -105,6 +107,82 @@ public struct EditorMetaSheetView: View {
                         RoundedRectangle(cornerRadius: RunNoteRadii.card)
                             .strokeBorder(palette.borderSubtle, lineWidth: 1)
                     )
+
+                    // Local Read-Aloud (`朗读`)
+                    if !viewModel.isNoteLockedEffective(note.id) {
+                        Button {
+                            let targetNote = note
+                            appendDraftTag()
+                            dismiss()
+                            if OfflineTtsPlayer.shared.isActive && OfflineTtsPlayer.shared.activeNoteId == targetNote.id {
+                                OfflineTtsPlayer.shared.stop()
+                            } else if !OfflineTtsPlayer.shared.startReading(note: targetNote) {
+                                viewModel.showToast("暂无可朗读内容")
+                            }
+                        } label: {
+                            let readingThis = OfflineTtsPlayer.shared.isActive && OfflineTtsPlayer.shared.activeNoteId == note.id
+                            HStack(spacing: 8) {
+                                Image(systemName: readingThis ? "stop.circle.fill" : "speaker.wave.2")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                Text(readingThis ? "停止朗读" : "朗读")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(palette.textPrimary)
+                                Spacer()
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Semantic Related Notes (`相关推荐`)
+                    if !viewModel.isNoteLockedEffective(note.id) && !relatedSummaries.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("相关推荐")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(palette.textPrimary)
+
+                            VStack(spacing: 8) {
+                                ForEach(relatedSummaries) { item in
+                                    Button {
+                                        let targetId = item.id
+                                        appendDraftTag()
+                                        dismiss()
+                                        Task { await viewModel.openNote(id: targetId) }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            NoteTypeBadgeView(type: item.type)
+                                            Text(item.title.isEmpty ? "无标题" : item.title)
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundStyle(palette.textPrimary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(palette.textMuted)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 10)
+                                        .background(palette.bgInset, in: RoundedRectangle(cornerRadius: 10))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                        )
+                    }
 
                     // Per-Note Privacy Lock
                     let hasLock = note.noteLock?.enabled == true
@@ -191,6 +269,26 @@ public struct EditorMetaSheetView: View {
                     }
                 }
             }
+            .task(id: note.id) {
+                reloadRelatedNotes()
+            }
+        }
+    }
+
+    private func reloadRelatedNotes() {
+        let targetId = note.id
+        guard !viewModel.isNoteLockedEffective(targetId) else {
+            relatedSummaries = []
+            return
+        }
+        let vault = viewModel.vault
+        Task.detached(priority: .utility) {
+            let items = vault.relatedNotes(for: targetId, limit: 4)
+            await MainActor.run {
+                if note.id == targetId && !viewModel.isNoteLockedEffective(targetId) {
+                    relatedSummaries = items
+                }
+            }
         }
     }
 
@@ -231,5 +329,6 @@ public struct EditorMetaSheetView: View {
         updated.tags.append(clean)
         note = updated
         onChanged(updated)
+        reloadRelatedNotes()
     }
 }
