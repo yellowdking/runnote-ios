@@ -123,35 +123,35 @@ public struct Notebook: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct OcrConfig: Codable, Sendable, Equatable {
-    public var mode: String
-    public var host: String
+    public var mode: String {
+        didSet {
+            if mode != RelayGate.modeOffline {
+                mode = RelayGate.modeOffline
+            }
+        }
+    }
+    public var host: String {
+        didSet {
+            if !host.isEmpty {
+                host = ""
+            }
+        }
+    }
     public var port: Int
     public var autoIndex: Bool
 
     public var configured: Bool {
-        let m = RelayGate.normalizeMode(mode)
-        if m == RelayGate.modeOffline {
-            return true
-        }
-        if m == RelayGate.modeCustom {
-            return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        if m == RelayGate.modeBuiltinCn {
-            return OcrClient.hasBuiltinOcr
-        }
-        return false
+        true
     }
 
     public var statusText: String {
-        RelayGate.statusLabel(mode: mode, customEndpoint: host)
+        RelayGate.statusLabel(mode: RelayGate.modeOffline)
     }
 
-    public init(mode: String = "builtin", host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true) {
-        let cleanMode = RelayGate.normalizeMode(mode)
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.mode = cleanMode
-        self.host = OcrClient.isBuiltinOcrHost(cleanHost) ? "" : cleanHost
-        self.port = (1...65535).contains(port) ? port : defaultOcrPort
+    public init(mode: String = "offline", host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true) {
+        self.mode = RelayGate.modeOffline
+        self.host = ""
+        self.port = defaultOcrPort
         self.autoIndex = autoIndex
     }
 
@@ -161,19 +161,12 @@ public struct OcrConfig: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawHost = (try? c.decodeIfPresent(String.self, forKey: .host))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let safeHost = OcrClient.isBuiltinOcrHost(rawHost) ? "" : rawHost
-        let rawMode = (try? c.decodeIfPresent(String.self, forKey: .mode))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let resolvedMode: String
-        if RelayGate.supportedModes.contains(rawMode) {
-            resolvedMode = (rawMode == RelayGate.modeCustom && OcrClient.isBuiltinOcrHost(rawHost)) ? RelayGate.modeBuiltin : rawMode
-        } else {
-            resolvedMode = safeHost.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
-        }
-        let rawPort = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? defaultOcrPort
-        self.mode = resolvedMode
-        self.host = safeHost
-        self.port = (1...65535).contains(rawPort) ? rawPort : defaultOcrPort
+        _ = try? c.decodeIfPresent(String.self, forKey: .mode)
+        _ = try? c.decodeIfPresent(String.self, forKey: .host)
+        _ = try? c.decodeIfPresent(Int.self, forKey: .port)
+        self.mode = RelayGate.modeOffline
+        self.host = ""
+        self.port = defaultOcrPort
         self.autoIndex = (try? c.decodeIfPresent(Bool.self, forKey: .autoIndex)) ?? true
     }
 }
