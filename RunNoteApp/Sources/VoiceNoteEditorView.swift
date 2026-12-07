@@ -106,21 +106,6 @@ private struct OfflineTranslationTaskHost: View {
 }
 #endif
 
-private func voiceRelayBlockedMessage(config: VoiceConfig, customUnsetMessage: String) -> String? {
-    guard !config.configured else { return nil }
-    let mode = RelayGate.normalizeMode(config.mode)
-    if mode == RelayGate.modeOffline {
-        return nil
-    }
-    if RelayGate.isDefaultBlocked(mode) {
-        return "连接失败"
-    }
-    if mode == RelayGate.modeCustom {
-        return customUnsetMessage
-    }
-    return "连接失败"
-}
-
 internal func probeAudioDurationMs(data: Data, fileExtension: String = "m4a") -> Int64 {
     let tmp = FileManager.default.temporaryDirectory
         .appendingPathComponent("probe_\(UUID().uuidString.prefix(8)).\(fileExtension)")
@@ -1052,7 +1037,7 @@ struct VoiceNoteReadOnlyPreviewPane: View {
 
 struct VoiceClipCardView: View {
     let clip: VoiceClipData
-    let voiceConfig: VoiceConfig
+    var voiceConfig: VoiceConfig = VoiceConfig()
     let vault: VaultManager
     var compact: Bool = false
     var readOnly: Bool = false
@@ -1872,11 +1857,6 @@ struct VoiceClipCardView: View {
 
     private func runTranscribeAll() {
         guard !clip.segments.isEmpty, !asrBusy else { return }
-        if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置语音服务") {
-            DiagLogger.shared.record(domain: "voice", code: "RELAY_GATE", stage: "transcribe", ok: false, detail: blockedMsg)
-            onToast(blockedMsg)
-            return
-        }
         asrBusy = true
         let segsSnapshot = clip.segments
         let cfg = voiceConfig
@@ -1976,60 +1956,27 @@ struct VoiceClipCardView: View {
     private func runTranslateTranscript(lang: String) {
         let src = clip.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !src.isEmpty, !translateBusy else { return }
-        if RelayGate.normalizeMode(voiceConfig.mode) == RelayGate.modeOffline {
-            #if canImport(Translation) && compiler(>=6.0)
-            if #available(iOS 18.0, macOS 15.0, *) {
-                guard let pair = OfflineAiEngine.shared.resolveTranslationLanguages(for: src, targetLang: lang) else {
-                    var updated = clip
-                    updated.translation = VoiceTranslation(targetLang: lang, text: src)
-                    onUpdateClip(updated, true)
-                    return
-                }
-                translateBusy = true
-                offlineTranslationJob = OfflineTranslationJob(
-                    id: UUID(),
-                    sourceText: src,
-                    sourceLangCode: pair.source,
-                    targetLangCode: pair.target,
-                    startedNs: DispatchTime.now().uptimeNanoseconds
-                )
+        #if canImport(Translation) && compiler(>=6.0)
+        if #available(iOS 18.0, macOS 15.0, *) {
+            guard let pair = OfflineAiEngine.shared.resolveTranslationLanguages(for: src, targetLang: lang) else {
+                var updated = clip
+                updated.translation = VoiceTranslation(targetLang: lang, text: src)
+                onUpdateClip(updated, true)
                 return
             }
-            #endif
-            DiagLogger.shared.record(domain: "voice", code: "OS_UNSUPPORTED", stage: "translate", ok: false)
-            onToast("当前系统版本暂不支持离线翻译")
-            return
-        }
-        if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置翻译服务") {
-            DiagLogger.shared.record(domain: "voice", code: "RELAY_GATE", stage: "translate", ok: false, detail: blockedMsg)
-            onToast(blockedMsg)
-            return
-        }
-        translateBusy = true
-        let cfg = voiceConfig
-        let startNs = DispatchTime.now().uptimeNanoseconds
-        Task {
-            let res = await VoiceClient.translateText(text: src, targetLang: lang, sourceLang: "auto", config: cfg)
-            let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
-            DiagLogger.shared.record(
-                domain: "voice",
-                code: res.ok ? "OK" : (res.code.isEmpty ? "ERR" : res.code),
-                stage: "translate",
-                ok: res.ok,
-                durationMs: elapsedMs,
-                detail: res.ok ? "" : res.error
+            translateBusy = true
+            offlineTranslationJob = OfflineTranslationJob(
+                id: UUID(),
+                sourceText: src,
+                sourceLangCode: pair.source,
+                targetLangCode: pair.target,
+                startedNs: DispatchTime.now().uptimeNanoseconds
             )
-            await MainActor.run {
-                translateBusy = false
-                if res.ok && !res.text.isEmpty {
-                    var updated = clip
-                    updated.translation = VoiceTranslation(targetLang: lang, text: res.text)
-                    onUpdateClip(updated, true)
-                } else {
-                    onToast(res.error.isEmpty ? "翻译失败" : res.error)
-                }
-            }
+            return
         }
+        #endif
+        DiagLogger.shared.record(domain: "voice", code: "OS_UNSUPPORTED", stage: "translate", ok: false)
+        onToast("当前系统版本暂不支持离线翻译")
     }
 }
 
@@ -2113,7 +2060,7 @@ struct TranslateTextSheetView: View {
 
     init(
         initialText: String,
-        voiceConfig: VoiceConfig,
+        voiceConfig: VoiceConfig = VoiceConfig(),
         primaryActionTitle: String? = nil,
         onPrimaryAction: ((String) -> Void)? = nil
     ) {
@@ -2252,57 +2199,25 @@ struct TranslateTextSheetView: View {
     private func runTranslate(lang: String) {
         let clean = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !busy else { return }
-        if RelayGate.normalizeMode(voiceConfig.mode) == RelayGate.modeOffline {
-            errorText = ""
-            #if canImport(Translation) && compiler(>=6.0)
-            if #available(iOS 18.0, macOS 15.0, *) {
-                guard let pair = OfflineAiEngine.shared.resolveTranslationLanguages(for: clean, targetLang: lang) else {
-                    translatedText = clean
-                    return
-                }
-                busy = true
-                offlineTranslationJob = OfflineTranslationJob(
-                    id: UUID(),
-                    sourceText: clean,
-                    sourceLangCode: pair.source,
-                    targetLangCode: pair.target,
-                    startedNs: DispatchTime.now().uptimeNanoseconds
-                )
+        errorText = ""
+        #if canImport(Translation) && compiler(>=6.0)
+        if #available(iOS 18.0, macOS 15.0, *) {
+            guard let pair = OfflineAiEngine.shared.resolveTranslationLanguages(for: clean, targetLang: lang) else {
+                translatedText = clean
                 return
             }
-            #endif
-            DiagLogger.shared.record(domain: "voice", code: "OS_UNSUPPORTED", stage: "translate_sheet", ok: false)
-            errorText = "当前系统版本暂不支持离线翻译"
-            return
-        }
-        if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置翻译服务") {
-            DiagLogger.shared.record(domain: "voice", code: "RELAY_GATE", stage: "translate_sheet", ok: false, detail: blockedMsg)
-            errorText = blockedMsg
-            return
-        }
-        busy = true
-        errorText = ""
-        let cfg = voiceConfig
-        let startNs = DispatchTime.now().uptimeNanoseconds
-        Task {
-            let res = await VoiceClient.translateText(text: clean, targetLang: lang, sourceLang: "auto", config: cfg)
-            let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
-            DiagLogger.shared.record(
-                domain: "voice",
-                code: res.ok ? "OK" : (res.code.isEmpty ? "ERR" : res.code),
-                stage: "translate_sheet",
-                ok: res.ok,
-                durationMs: elapsedMs,
-                detail: res.ok ? "" : res.error
+            busy = true
+            offlineTranslationJob = OfflineTranslationJob(
+                id: UUID(),
+                sourceText: clean,
+                sourceLangCode: pair.source,
+                targetLangCode: pair.target,
+                startedNs: DispatchTime.now().uptimeNanoseconds
             )
-            await MainActor.run {
-                busy = false
-                if res.ok && !res.text.isEmpty {
-                    translatedText = res.text
-                } else {
-                    errorText = res.error.isEmpty ? "翻译失败" : res.error
-                }
-            }
+            return
         }
+        #endif
+        DiagLogger.shared.record(domain: "voice", code: "OS_UNSUPPORTED", stage: "translate_sheet", ok: false)
+        errorText = "当前系统版本暂不支持离线翻译"
     }
 }
