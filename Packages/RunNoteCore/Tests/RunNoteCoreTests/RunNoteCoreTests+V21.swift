@@ -341,115 +341,13 @@ extension RunNoteCoreTests {
         XCTAssertEqual(stAfterTtl.count, 4)
         XCTAssertGreaterThanOrEqual(stAfterTtl.watermark, nowBase + 50)
 
-        // 9c. `OcrClient` v0.7.0 hardening: adaptive margin, dual-clock freshness, single-flight coalescing,
-        // `X-OCR-Server-Time` fallback, `3xx`/`64 MiB` guards, and FastAPI `422` `loc: msg` formatting
-        XCTAssertEqual(OcrClient.maxResponseBytes, 64 * 1024 * 1024)
-        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 10.0), 5.0, accuracy: 0.001)
-        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 100.0), 20.0, accuracy: 0.001)
-        XCTAssertEqual(OcrClient.computeRefreshMargin(expiresIn: 600.0), 60.0, accuracy: 0.001)
-
-        let mono0: TimeInterval = 1_000.0
-        let wall0: TimeInterval = 1_765_500_000.0
-        let sess = OcrClient.CachedSession(
-            ticket: "tkt-1",
-            sessionKey: "sk-1",
-            expiresAtUptime: mono0 + 600.0,
-            expiresAtWall: wall0 + 600.0,
-            refreshMarginSec: 60.0,
-            clockOffsetSec: 0.0
-        )
-        XCTAssertTrue(OcrClient.isSessionFresh(sess, failedTicket: nil, nowUptime: mono0 + 100.0, nowWall: wall0 + 100.0))
-        XCTAssertFalse(OcrClient.isSessionFresh(sess, failedTicket: "tkt-1", nowUptime: mono0 + 10.0, nowWall: wall0 + 10.0))
-        XCTAssertTrue(OcrClient.isSessionFresh(sess, failedTicket: "tkt-old", nowUptime: mono0 + 10.0, nowWall: wall0 + 10.0))
-        // Simulated background deep sleep: monotonic uptime barely advanced (+5s), wall clock advanced +550s -> stale!
-        XCTAssertFalse(OcrClient.isSessionFresh(sess, failedTicket: nil, nowUptime: mono0 + 5.0, nowWall: wall0 + 550.0))
-
-        // Single-flight handshake coalescing + `failedTicket` race protection
-        let counter = TestHandshakeCounter()
-        let testStore = OcrClient.SessionStore()
-        let coordinator = OcrClient.HandshakeCoordinator()
-        let testEp = try OcrClient.parseEndpoint(hostOrUrl: "127.0.0.1", port: 18620)
-
-        try await withThrowingTaskGroup(of: String.self) { group in
-            for _ in 0..<8 {
-                group.addTask {
-                    let s = try await coordinator.ensureSession(
-                        endpoint: testEp,
-                        failedTicket: nil,
-                        force: false,
-                        timeout: 5.0,
-                        store: testStore
-                    ) { ep, _ in
-                        let idx = await counter.next()
-                        try await Task.sleep(nanoseconds: 25_000_000)
-                        let nowM = ProcessInfo.processInfo.systemUptime
-                        let nowW = Date().timeIntervalSince1970
-                        let minted = OcrClient.CachedSession(
-                            ticket: "coalesced-\(idx)",
-                            sessionKey: "sk-\(idx)",
-                            expiresAtUptime: nowM + 600.0,
-                            expiresAtWall: nowW + 600.0,
-                            refreshMarginSec: 60.0,
-                            clockOffsetSec: 0.0
-                        )
-                        testStore.put(baseUrl: ep.baseUrl, session: minted)
-                        return minted
-                    }
-                    return s.ticket
-                }
-            }
-            for try await tkt in group {
-                XCTAssertEqual(tkt, "coalesced-1")
-            }
-        }
-        let firstCount = await counter.value()
-        XCTAssertEqual(firstCount, 1)
-
-        // When a sibling already rotated ticket to `coalesced-2`, retrying with `failedTicket: "coalesced-1"` reuses `coalesced-2` without extra handshake
-        let rotated = OcrClient.CachedSession(
-            ticket: "coalesced-2",
-            sessionKey: "sk-2",
-            expiresAtUptime: ProcessInfo.processInfo.systemUptime + 600.0,
-            expiresAtWall: Date().timeIntervalSince1970 + 600.0,
-            refreshMarginSec: 60.0,
-            clockOffsetSec: 3.5
-        )
-        testStore.put(baseUrl: testEp.baseUrl, session: rotated)
-        let reusedAfterSibling = try await coordinator.ensureSession(
-            endpoint: testEp,
-            failedTicket: "coalesced-1",
-            force: false,
-            timeout: 5.0,
-            store: testStore
-        ) { _, _ in
-            _ = await counter.next()
-            throw URLError(.cannotConnectToHost)
-        }
-        let secondCount = await counter.value()
-        XCTAssertEqual(reusedAfterSibling.ticket, "coalesced-2")
-        XCTAssertEqual(secondCount, 1)
-
-        // `X-OCR-Server-Time` header fallback & JSON body extraction
-        let bodyTime = OcrClient.extractServerTime(body: Data(tb64("eyJzZXJ2ZXJfdGltZSI6MTc2NTUwMDEyMy41fQ==").utf8), headerValue: "1765500999")
-        XCTAssertEqual(bodyTime ?? 0, 1_765_500_123.5, accuracy: 0.01)
-        let hdrFallback = OcrClient.extractServerTime(body: Data(tb64("eyJkZXRhaWwiOiJ1bmF1dGhvcml6ZWQifQ==").utf8), headerValue: " 1765500456.25 ")
-        XCTAssertEqual(hdrFallback ?? 0, 1_765_500_456.25, accuracy: 0.01)
-        XCTAssertNil(OcrClient.extractServerTime(body: Data(), headerValue: "invalid"))
-
-        // Request path normalization & FastAPI 422 `detail` array formatting + built-in host redaction
-        XCTAssertEqual(OcrClient.normalizeRequestPath(tb64("djEvb2NyP2Zvcm1hdD10ZXh0Jm1vZGVsPWEgYiNmcmFn")), tb64("L3YxL29jcj9mb3JtYXQ9dGV4dCZtb2RlbD1hJTIwYg=="))
-        XCTAssertEqual(OcrClient.normalizeRequestPath(tb64("L3YxL21vZGVscz8jYW5jaG9y")), "/v1/models")
-
-        let builtinHost = OcrClient.unsealBuiltinEndpoint().host
-        let err422Raw = Data((tb64("eyJkZXRhaWwiOlt7ImxvYyI6WyJxdWVyeSIsInJvaSJdLCJtc2ciOiJpbnZhbGlkIHJvaSBib3gifSx7ImxvYyI6WyJib2R5IiwwXSwibXNnIjoidXBzdHJlYW0g") + builtinHost + tb64("IHJlamVjdGVkIn1dfQ==")).utf8)
-        let mapped422 = OcrClient.mapHttpError(422, body: err422Raw)
-        XCTAssertEqual(mapped422.code, "BAD_REQUEST")
-        XCTAssertTrue(mapped422.error.contains("query.roi: invalid roi box"))
-        XCTAssertTrue(mapped422.error.contains("body.0:"))
-        XCTAssertFalse(mapped422.error.contains(builtinHost))
-
-        XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpRedirectBlockedError(statusCode: 302)).code, "REDIRECT_BLOCKED")
-        XCTAssertEqual(OcrClient.mapNetworkError(OcrClient.OhpResponseTooLargeError()).code, "RESPONSE_TOO_LARGE")
+        // 9c. `OcrClient` pure on-device local upload guard & instant offline readiness (`v4.4.0`)
+        XCTAssertEqual(OcrClient.maxUploadBytes, 15 * 1024 * 1024)
+        let localPing = await OcrClient.ping()
+        XCTAssertTrue(localPing.ok)
+        let emptyImgRes = await OcrClient.recognize(imageBytes: Data(), mime: "image/png", config: OcrConfig())
+        XCTAssertFalse(emptyImgRes.ok)
+        XCTAssertEqual(emptyImgRes.code, "INVALID_IMAGE")
     }
 
     // MARK: - 10. v3.0.0 LTS Deep Cross-Audit Hardening Suite
