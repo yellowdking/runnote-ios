@@ -91,20 +91,12 @@ extension RunNoteCoreTests {
         XCTAssertTrue(NoteCodec.extractTextEmbeds(content: realDiagramContent, markdown: "正文").isEmpty)
 
         // 10b. P0 `LanScanner.parseHttpBanner` Unicode case-folding `String.Index` safety (`İ` 2B -> combining-dot 3B)
-        let trickyHtml = tb64("SFRUUC8xLjEgMjAwIE9LDQpYLUJhbm5lcjogxLDEsMSwxLDEsMSwDQoNCjxodG1sPjxoZWFkPjxUSVRMRSBsYW5nPSJ0ciI+T3BlbldydCDnvZHlhbMgxLAxPC9USVRMRT48L2hlYWQ+PC9odG1sPg==")
+        let trickyHtml = tb64("SFRUUC8xLjEgMjAwIE9LDQpYLUJhbm5lcjogxLDEsMSwxLDEsMSwNCg0KPGh0bWw+PGhlYWQ+PFRJVExFIGxhbmc9InRyIj5PcGVuV3J0IOe9keWFs8SxLDE8L1RJVExFPjwvaGVhZD48L2h0bWw+")
         let parsedBanner = LanScanner.parseHttpBanner(trickyHtml)
         XCTAssertEqual(parsedBanner.title, "OpenWrt 网关 İ1")
         XCTAssertEqual(parsedBanner.vendor, "OpenWrt")
 
-        // 10c. P0 `OcrClient` astronomical `server_time` / `Int64` overflow guard & `AutoIndexSerialQueue` cancellation
-        XCTAssertNil(OcrClient.extractServerTime(body: Data(#"{"server_time":1e30}"#.utf8), headerValue: "9e50"))
-        let validFallbackTs = OcrClient.extractServerTime(body: Data(#"{"server_time":-999}"#.utf8), headerValue: "1765500500")
-        XCTAssertEqual(validFallbackTs ?? 0, 1_765_500_500.0, accuracy: 0.01)
-        XCTAssertEqual(OcrClient.clampClockOffset(1e100), OcrClient.maxClockOffsetSec, accuracy: 0.001)
-        XCTAssertEqual(OcrClient.clampClockOffset(.infinity), 0.0, accuracy: 0.001)
-        let clampedSafeTs = OcrClient.safeTimestampInt64(nowWall: 1_765_500_000.0, offsetSec: 1e100)
-        XCTAssertEqual(clampedSafeTs, 1_765_586_400)
-
+        // 10c. P0 `OcrClient.AutoIndexSerialQueue` FIFO ordering & cancellation
         let serialQueue = OcrClient.AutoIndexSerialQueue()
         let tracker = TestQueueTracker()
         let gate = TestQueueGate()
@@ -376,17 +368,10 @@ extension RunNoteCoreTests {
         XCTAssertTrue(wrapHtml.contains("data-wrap=\"right\""))
         XCTAssertEqual(NoteCodec.htmlToMarkdown(wrapHtml), "![image|w=48,wrap=right](asset://\(wrapAid))")
 
-        // v3.2.0 VoiceClient VHP-v1 primitives, voice notes, timestamped annotations & inline voice blocks
-        let expectedVoiceIp = ["43", "155", "231", "14"].joined(separator: ".")
-        let unsealedVoice = VoiceClient.unsealBuiltinEndpoint()
-        XCTAssertEqual(unsealedVoice.host, expectedVoiceIp)
-        XCTAssertEqual(unsealedVoice.port, 18630)
-        XCTAssertFalse(VoiceClient.redactBuiltinVoice("http://\(expectedVoiceIp):18630/v1").contains(expectedVoiceIp))
-        let proof = VoiceClient.computeHandshakeProof(timestamp: 1_765_500_000, clientNonce: "00112233445566778899aabbccddeeff")
-        XCTAssertEqual(proof.count, 64)
-        let skey = VoiceClient.deriveSessionKey(clientNonce: "0011", serverNonce: "2233")
-        let sig = VoiceClient.signRequest(sessionKey: skey, ts: 1_765_500_005, nonce: "aabbcc", method: "POST", pathWithQuery: "/v1/translate", body: Data("{}".utf8))
-        XCTAssertEqual(sig.count, 64)
+        // v3.2.0 / v4.4.0 VoiceClient local readiness, voice notes, timestamped annotations & inline voice blocks
+        let localVoicePing = await VoiceClient.ping()
+        XCTAssertTrue(localVoicePing.ok)
+        XCTAssertEqual(supportedTranslateLangs.map(\.key), ["zh", "en", "ja", "ko"])
 
         let voiceBlockMd = "纪要\n![语音](voice://vc-test01)\n后续行动"
         let parsedVoiceBlocks = NoteCodec.parseBodyBlocks(markdown: voiceBlockMd)
@@ -497,58 +482,36 @@ extension RunNoteCoreTests {
         XCTAssertTrue(docHtml.contains("data-doc-id=\"doc-test01\""))
         XCTAssertEqual(NoteCodec.htmlToMarkdown(docHtml), "前文\n\n![文档](doc://doc-test01)\n\n后文")
 
-        // v3.4.3 Default `builtin` OCR & Sync relay disabled (`默认不通，测试也不通`) + `builtin_cn` mode persistence
+        // v4.4.0 Pure on-device OCR (`mode == "offline"`, `configured == true` always) while Sync relay default `.builtin` stays disabled
         let defaultOcrCfg = OcrConfig()
-        XCTAssertEqual(defaultOcrCfg.mode, "builtin")
-        XCTAssertFalse(defaultOcrCfg.configured)
-        XCTAssertEqual(defaultOcrCfg.statusText, "官方中继")
+        XCTAssertEqual(defaultOcrCfg.mode, "offline")
+        XCTAssertEqual(defaultOcrCfg.host, "")
+        XCTAssertTrue(defaultOcrCfg.configured)
+        XCTAssertEqual(defaultOcrCfg.statusText, "本地离线")
 
-        let cnOcrCfg = OcrConfig(mode: "builtin_cn")
-        XCTAssertEqual(cnOcrCfg.mode, "builtin_cn")
-        XCTAssertEqual(cnOcrCfg.configured, OcrClient.hasBuiltinOcr)
-        XCTAssertEqual(cnOcrCfg.statusText, "真·官方中继")
+        let legacyInputOcrCfg = OcrConfig(mode: "custom", host: "127.0.0.1", port: 18620, autoIndex: false)
+        XCTAssertEqual(legacyInputOcrCfg.mode, "offline")
+        XCTAssertEqual(legacyInputOcrCfg.host, "")
+        XCTAssertTrue(legacyInputOcrCfg.configured)
+        XCTAssertFalse(legacyInputOcrCfg.autoIndex)
 
-        let emptyCustomOcrCfg = OcrConfig(mode: "custom", host: "")
-        XCTAssertFalse(emptyCustomOcrCfg.configured)
-        XCTAssertEqual(emptyCustomOcrCfg.statusText, "未配置自定义中继")
+        let savedOcrFalse = try restoredVault.saveOcrConfig(autoIndex: false)
+        XCTAssertEqual(savedOcrFalse.mode, "offline")
+        XCTAssertFalse(savedOcrFalse.autoIndex)
+        XCTAssertTrue(savedOcrFalse.configured)
+        XCTAssertEqual(try restoredVault.getConfig().ocr.mode, "offline")
+        XCTAssertFalse(try restoredVault.getConfig().ocr.autoIndex)
+        let resetDefOcr = try restoredVault.saveOcrConfig(autoIndex: true)
+        XCTAssertEqual(resetDefOcr.mode, "offline")
+        XCTAssertTrue(resetDefOcr.autoIndex)
+        XCTAssertTrue(resetDefOcr.configured)
 
-        let validCustomOcrCfg = OcrConfig(mode: "custom", host: "127.0.0.1", port: 18620)
-        XCTAssertTrue(validCustomOcrCfg.configured)
-        XCTAssertEqual(validCustomOcrCfg.statusText, "自定义中继")
-
-        let savedCnOcr = try restoredVault.saveOcrConfig(host: "", port: 18620, autoIndex: false, mode: "builtin_cn")
-        XCTAssertEqual(savedCnOcr.mode, "builtin_cn")
-        XCTAssertFalse(savedCnOcr.autoIndex)
-        XCTAssertTrue(savedCnOcr.configured)
-        XCTAssertEqual(try restoredVault.getConfig().ocr.mode, "builtin_cn")
-        let resetDefOcr = try restoredVault.saveOcrConfig(host: "", port: 18620, autoIndex: true, mode: "builtin")
-        XCTAssertEqual(resetDefOcr.mode, "builtin")
-        XCTAssertFalse(resetDefOcr.configured)
-
-        let ocrPingDefault = await OcrClient.ping(mode: "builtin")
-        XCTAssertFalse(ocrPingDefault.ok)
-        XCTAssertEqual(ocrPingDefault.error, "连接失败")
-        let ocrPingDefaultCfg = await OcrClient.ping(config: OcrConfig(mode: "builtin", host: "127.0.0.1", port: 18620))
-        XCTAssertFalse(ocrPingDefaultCfg.ok)
-        XCTAssertEqual(ocrPingDefaultCfg.error, "连接失败")
-        let ocrRecDefault = await OcrClient.recognize(imageBytes: Data([0x89, 0x50]), mime: "image/png", config: defaultOcrCfg)
-        XCTAssertFalse(ocrRecDefault.ok)
-        XCTAssertEqual(ocrRecDefault.error, "连接失败")
-        let ocrAutoDefault = await OcrClient.enqueueAutoIndex(imageBytes: Data([0x89, 0x50]), mime: "image/png", config: defaultOcrCfg)
-        XCTAssertFalse(ocrAutoDefault.ok)
-        XCTAssertEqual(ocrAutoDefault.error, "连接失败")
-        let ocrZonesDefault = await OcrClient.recognizeZonesBatch(
-            payloadBytes: Data("%PDF-1.7\n".utf8),
-            mime: "application/pdf",
-            config: defaultOcrCfg,
-            main: .defaultMain,
-            header: nil,
-            footer: nil
-        )
-        XCTAssertFalse(ocrZonesDefault.ok)
-        XCTAssertEqual(ocrZonesDefault.error, "连接失败")
+        let ocrPingDefault = await OcrClient.ping()
+        XCTAssertTrue(ocrPingDefault.ok)
+        let ocrPingDefaultCfg = await OcrClient.ping(config: defaultOcrCfg)
+        XCTAssertTrue(ocrPingDefaultCfg.ok)
         let ocrCapsDefault = await OcrClient.fetchCapabilities(config: defaultOcrCfg)
-        XCTAssertTrue(ocrCapsDefault.isEmpty)
+        XCTAssertTrue(ocrCapsDefault.contains("zones_v1"))
 
         let defRelaySt = await bridge.getRelayStatus()
         XCTAssertEqual(defRelaySt.mode, .builtin)
@@ -583,44 +546,27 @@ extension RunNoteCoreTests {
         }
         XCTAssertEqual(smartBlockedErr, "连接失败")
 
-        // v3.4.4 Default `builtin` Voice & Translation relay disabled (`默认不通，测试也不通`) + `builtin_cn` mode persistence
+        // v4.4.0 Pure on-device Voice & Translation (`mode == "offline"`, `configured == true` always)
         let defaultVoiceCfg = VoiceConfig()
-        XCTAssertEqual(defaultVoiceCfg.mode, "builtin")
-        XCTAssertFalse(defaultVoiceCfg.configured)
-        XCTAssertEqual(defaultVoiceCfg.statusText, "官方中继")
+        XCTAssertEqual(defaultVoiceCfg.mode, "offline")
+        XCTAssertEqual(defaultVoiceCfg.host, "")
+        XCTAssertTrue(defaultVoiceCfg.configured)
+        XCTAssertEqual(defaultVoiceCfg.statusText, "本地离线")
 
-        let cnVoiceCfg = VoiceConfig(mode: "builtin_cn")
-        XCTAssertEqual(cnVoiceCfg.mode, "builtin_cn")
-        XCTAssertEqual(cnVoiceCfg.configured, VoiceClient.hasBuiltinVoice)
-        XCTAssertEqual(cnVoiceCfg.statusText, "真·官方中继")
+        let savedLocalVoice = try restoredVault.saveVoiceConfig()
+        XCTAssertEqual(savedLocalVoice.mode, "offline")
+        XCTAssertTrue(savedLocalVoice.configured)
+        XCTAssertEqual(try restoredVault.getConfig().voice.mode, "offline")
 
-        let emptyCustomVoiceCfg = VoiceConfig(mode: "custom", host: "")
-        XCTAssertFalse(emptyCustomVoiceCfg.configured)
-        XCTAssertEqual(emptyCustomVoiceCfg.statusText, "未配置自定义中继")
-
-        let validCustomVoiceCfg = VoiceConfig(mode: "custom", host: "127.0.0.1", port: 18630)
-        XCTAssertTrue(validCustomVoiceCfg.configured)
-        XCTAssertEqual(validCustomVoiceCfg.statusText, "自定义中继")
-
-        let savedCnVoice = try restoredVault.saveVoiceConfig(host: "", port: 18630, mode: "builtin_cn")
-        XCTAssertEqual(savedCnVoice.mode, "builtin_cn")
-        XCTAssertTrue(savedCnVoice.configured)
-        XCTAssertEqual(try restoredVault.getConfig().voice.mode, "builtin_cn")
-        let resetDefVoice = try restoredVault.saveVoiceConfig(host: "", port: 18630, mode: "builtin")
-        XCTAssertEqual(resetDefVoice.mode, "builtin")
-        XCTAssertFalse(resetDefVoice.configured)
-
-        let voicePingDefault = await VoiceClient.ping(mode: "builtin")
-        XCTAssertFalse(voicePingDefault.ok)
-        XCTAssertEqual(voicePingDefault.error, "连接失败")
-        let voicePingDefaultCfg = await VoiceClient.ping(config: VoiceConfig(mode: "builtin", host: "127.0.0.1", port: 18630))
-        XCTAssertFalse(voicePingDefaultCfg.ok)
-        XCTAssertEqual(voicePingDefaultCfg.error, "连接失败")
-        let voiceAsrDefault = await VoiceClient.transcribeBytes(audioBytes: Data([0x00, 0x01]), mime: "audio/mp4", config: defaultVoiceCfg)
-        XCTAssertFalse(voiceAsrDefault.ok)
-        XCTAssertEqual(voiceAsrDefault.error, "连接失败")
-        let voiceTransDefault = await VoiceClient.translateText(text: "测试文本", targetLang: "en", config: defaultVoiceCfg)
-        XCTAssertFalse(voiceTransDefault.ok)
-        XCTAssertEqual(voiceTransDefault.error, "连接失败")
+        let voicePingDefault = await VoiceClient.ping()
+        XCTAssertTrue(voicePingDefault.ok)
+        let voicePingDefaultCfg = await VoiceClient.ping(config: defaultVoiceCfg)
+        XCTAssertTrue(voicePingDefaultCfg.ok)
+        let voiceAsrEmpty = await VoiceClient.transcribeBytes(audioBytes: Data(), mime: "audio/mp4", config: defaultVoiceCfg)
+        XCTAssertFalse(voiceAsrEmpty.ok)
+        XCTAssertEqual(voiceAsrEmpty.code, "EMPTY")
+        let voiceTransSameLang = await VoiceClient.translateText(text: "Pure English sentence.", targetLang: "en", config: defaultVoiceCfg)
+        XCTAssertTrue(voiceTransSameLang.ok)
+        XCTAssertEqual(voiceTransSameLang.text, "Pure English sentence.")
     }
 }
