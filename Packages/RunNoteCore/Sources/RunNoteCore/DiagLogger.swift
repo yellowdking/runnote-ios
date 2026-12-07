@@ -182,9 +182,7 @@ public final class DiagLogger: @unchecked Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        var out = OcrClient.redactBuiltinOcr(trimmed)
-        out = VoiceClient.redactBuiltinVoice(out)
-
+        var out = trimmed
         out = replaceRegex(synctoolUriRegex, in: out, with: "[REDACTED]")
         out = replaceRegex(bearerRegex, in: out, with: "Bearer [REDACTED]")
         out = replaceRegex(fileUrlRegex, in: out, with: "[PATH]")
