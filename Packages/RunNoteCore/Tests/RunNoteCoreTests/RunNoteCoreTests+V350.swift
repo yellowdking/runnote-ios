@@ -75,11 +75,11 @@ extension RunNoteCoreTests {
         XCTAssertTrue(offlineVoice.configured)
         XCTAssertEqual(offlineVoice.statusText, "本地离线")
 
-        // Passcode verification via RelayGate -> OcrClient.verifyCnRelayPasscode (zero plaintext literal)
+        // Passcode verification via RelayGate / SyncBridge (zero plaintext literal)
         let validBytes: [UInt8] = [0x31, 0x30, 0x30, 0x31, 0x78, 0x78, 0x62, 0x6F, 0x78]
         let validPass = String(decoding: validBytes, as: UTF8.self)
         XCTAssertTrue(RelayGate.verifyPasscode("  \(validPass)\n"))
-        XCTAssertTrue(OcrClient.verifyCnRelayPasscode(validPass))
+        XCTAssertTrue(SyncBridge.verifyCnRelayPasscode(validPass))
         XCTAssertFalse(RelayGate.verifyPasscode(""))
         XCTAssertFalse(RelayGate.verifyPasscode("wrong-passcode"))
     }
