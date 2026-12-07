@@ -11,6 +11,11 @@ internal struct DocTextCacheEnvelope: Codable {
     var entries: [String: String] = [:]
 }
 
+internal struct VisualTagsCacheEnvelope: Codable {
+    var version: Int = 1
+    var entries: [String: String] = [:]
+}
+
 internal struct AssetHeaderMeta: Codable {
     var mime: String = "image/png"
 }
@@ -53,6 +58,7 @@ public final class VaultManager: @unchecked Sendable {
     public let configFile: URL
     public let indexFile: URL
     public let docTextCacheFile: URL
+    public let visualTagsCacheFile: URL
     public let syncStateFile: URL
 
     internal let ftsEngine = FtsSearchEngine()
@@ -62,6 +68,8 @@ public final class VaultManager: @unchecked Sendable {
     internal var index: [String: NoteSummary] = [:]
     internal var docTextCache: [String: String] = [:]
     internal var nonDocAssetIds: Set<String> = []
+    internal var visualTagsCache: [String: String] = [:]
+    internal var nonImageAssetIds: Set<String> = []
     internal var unlockedNoteIds: Set<String> = []
     internal var lastSnapshotMeta: [String: (ts: TimeInterval, hash: String)] = [:]
     internal var lastLocalSnapSecKey: String = ""
@@ -94,6 +102,7 @@ public final class VaultManager: @unchecked Sendable {
         self.configFile = dataDir.appendingPathComponent("config.enc")
         self.indexFile = dataDir.appendingPathComponent("index.enc")
         self.docTextCacheFile = dataDir.appendingPathComponent("doc_text_cache.enc")
+        self.visualTagsCacheFile = dataDir.appendingPathComponent("visual_tags_cache.enc")
         self.syncStateFile = dataDir.appendingPathComponent("sync_state.enc")
 
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
@@ -195,6 +204,39 @@ public final class VaultManager: @unchecked Sendable {
             fileId: "doc_text_cache"
         ) {
             docTextCache = plainMap
+        }
+    }
+
+    internal func persistVisualTagsCache() throws {
+        let key = try requireUnlocked()
+        let env = VisualTagsCacheEnvelope(version: 1, entries: visualTagsCache)
+        let blob = try VaultCrypto.encryptCodable(env, dek: key, kind: VaultCrypto.kindIndex, fileId: "visual_tags_cache")
+        try VaultCrypto.atomicWriteBytes(to: visualTagsCacheFile, data: blob)
+    }
+
+    internal func loadVisualTagsCacheUnlocked(key: Data) {
+        visualTagsCache.removeAll(keepingCapacity: false)
+        nonImageAssetIds.removeAll(keepingCapacity: false)
+        guard FileManager.default.fileExists(atPath: visualTagsCacheFile.path),
+              let blob = try? Data(contentsOf: visualTagsCacheFile) else {
+            return
+        }
+        if let env = try? VaultCrypto.decryptCodable(
+            VisualTagsCacheEnvelope.self,
+            blob: blob,
+            dek: key,
+            expectedKind: VaultCrypto.kindIndex,
+            fileId: "visual_tags_cache"
+        ) {
+            visualTagsCache = env.entries
+        } else if let plainMap = try? VaultCrypto.decryptCodable(
+            [String: String].self,
+            blob: blob,
+            dek: key,
+            expectedKind: VaultCrypto.kindIndex,
+            fileId: "visual_tags_cache"
+        ) {
+            visualTagsCache = plainMap
         }
     }
 
@@ -320,8 +362,10 @@ public final class VaultManager: @unchecked Sendable {
             bumpStateEpochUnlocked()
             config = AppConfig()
             index.removeAll()
-            docTextCache.removeAll()
-            nonDocAssetIds.removeAll()
+            docTextCache.removeAll(keepingCapacity: false)
+            nonDocAssetIds.removeAll(keepingCapacity: false)
+            visualTagsCache.removeAll(keepingCapacity: false)
+            nonImageAssetIds.removeAll(keepingCapacity: false)
             unlockedNoteIds.removeAll(keepingCapacity: false)
             ftsEngine.close()
             lastSnapshotMeta.removeAll()
@@ -416,6 +460,7 @@ public final class VaultManager: @unchecked Sendable {
 
         index.removeAll()
         loadDocTextCacheUnlocked(key: unwrapped)
+        loadVisualTagsCacheUnlocked(key: unwrapped)
         var needRebuild = false
         if FileManager.default.fileExists(atPath: indexFile.path) {
             do {
@@ -480,6 +525,8 @@ public final class VaultManager: @unchecked Sendable {
             ftsEngine.close()
             docTextCache.removeAll(keepingCapacity: false)
             nonDocAssetIds.removeAll(keepingCapacity: false)
+            visualTagsCache.removeAll(keepingCapacity: false)
+            nonImageAssetIds.removeAll(keepingCapacity: false)
             unlockedNoteIds.removeAll(keepingCapacity: false)
             VaultCrypto.zeroData(&dek)
             bumpStateEpochUnlocked()
@@ -495,6 +542,8 @@ public final class VaultManager: @unchecked Sendable {
             ftsEngine.close()
             docTextCache.removeAll(keepingCapacity: false)
             nonDocAssetIds.removeAll(keepingCapacity: false)
+            visualTagsCache.removeAll(keepingCapacity: false)
+            nonImageAssetIds.removeAll(keepingCapacity: false)
             unlockedNoteIds.removeAll(keepingCapacity: false)
             VaultCrypto.zeroData(&dek)
             VaultCrypto.zeroData(&pendingMigratedSyncState)
