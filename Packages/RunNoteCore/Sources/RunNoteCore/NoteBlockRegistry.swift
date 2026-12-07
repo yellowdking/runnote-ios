@@ -23,19 +23,22 @@ public struct NoteTypeDescriptor: Sendable {
     }
 }
 
-/// Pluggable search-text & fallback-excerpt extractor for inline HTML or JSON attachment blocks.
+/// Pluggable search-text, asset-ID & fallback-excerpt extractor for inline HTML or JSON attachment blocks.
 public struct NoteBlockExtractor: Sendable {
     public let id: String
     public let extractSearchTerms: @Sendable (_ content: [String: JSONValue], _ html: String, _ markdown: String) -> [String]
+    public let extractAssetIds: (@Sendable (_ content: [String: JSONValue], _ html: String, _ markdown: String) -> [String])?
     public let fallbackExcerpt: (@Sendable (_ content: [String: JSONValue], _ html: String, _ markdown: String) -> String?)?
 
     public init(
         id: String,
         extractSearchTerms: @escaping @Sendable (_ content: [String: JSONValue], _ html: String, _ markdown: String) -> [String],
+        extractAssetIds: (@Sendable (_ content: [String: JSONValue], _ html: String, _ markdown: String) -> [String])? = nil,
         fallbackExcerpt: (@Sendable (_ content: [String: JSONValue], _ html: String, _ markdown: String) -> String?)? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.extractSearchTerms = extractSearchTerms
+        self.extractAssetIds = extractAssetIds
         self.fallbackExcerpt = fallbackExcerpt
     }
 }
@@ -59,6 +62,10 @@ public final class NoteBlockRegistry: @unchecked Sendable {
     )
     private static let mdInlineDocRegex = try! NSRegularExpression(
         pattern: "!\\[[^\\]]*\\]\\(doc://[A-Za-z0-9_-]{1,96}\\)",
+        options: [.caseInsensitive]
+    )
+    private static let mdInlineVideoRegex = try! NSRegularExpression(
+        pattern: "!\\[[^\\]]*\\]\\(video://[A-Za-z0-9_-]{1,96}\\)",
         options: [.caseInsensitive]
     )
 
@@ -230,6 +237,64 @@ public final class NoteBlockRegistry: @unchecked Sendable {
         return (String(joined.prefix(4000)), excerpt)
     }
 
+    public func extractSearchText(for note: Note) -> String {
+        extractSearchAndExcerpt(for: note).searchText
+    }
+
+    /// Collects all content-addressed SHA-256 asset IDs referenced by a note (including inline images,
+    /// document attachments, voice segments, linked diagram snapshots, and video `assetId` + `posterAssetId`).
+    public func extractAssetIds(for note: Note) -> [String] {
+        let normalizedType = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let extractors: [NoteBlockExtractor] = {
+            lock.lock()
+            defer { lock.unlock() }
+            return blockExtractorOrder.compactMap { blockExtractorsById[$0] }
+        }()
+
+        var ordered: [String] = []
+        var seen = Set<String>()
+        func addAsset(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if NoteCodec.isValidAssetId(clean), seen.insert(clean).inserted {
+                ordered.append(clean)
+            }
+        }
+
+        let effectiveContent: [String: JSONValue] = (normalizedType == "text")
+            ? NoteCodec.sanitizeTextNoteContent(note.content)
+            : note.content
+        let htmlStr = effectiveContent["html"]?.stringValue ?? ""
+        let mdStr = effectiveContent["markdown"]?.stringValue ?? ""
+        let combined = "\(htmlStr)\n\(mdStr)"
+        let matches = Self.textAssetScanRegex.matches(
+            in: combined,
+            range: NSRange(combined.startIndex..<combined.endIndex, in: combined)
+        )
+        for m in matches {
+            if let r = Range(m.range(at: 1), in: combined) {
+                addAsset(String(combined[r]))
+            }
+        }
+
+        if normalizedType == "voice" {
+            for seg in parseVoiceNoteContent(effectiveContent).segments {
+                addAsset(seg.assetId)
+            }
+        }
+
+        for ext in extractors {
+            if normalizedType != "text" && ext.id.hasPrefix("builtin.text.") {
+                continue
+            }
+            if let ids = ext.extractAssetIds?(effectiveContent, htmlStr, mdStr) {
+                for aid in ids {
+                    addAsset(aid)
+                }
+            }
+        }
+        return ordered
+    }
+
     internal func extractBodySearchTextExcludingAttachmentsAndVoice(for note: Note) -> String {
         let normalizedType = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalizedType == "voice" {
@@ -258,7 +323,7 @@ public final class NoteBlockRegistry: @unchecked Sendable {
         let mdStr = effectiveContent["markdown"]?.stringValue ?? ""
 
         for ext in extractors {
-            if ext.id == "builtin.text.voiceClips" || ext.id == "builtin.text.docs" {
+            if ext.id == "builtin.text.voiceClips" || ext.id == "builtin.text.docs" || ext.id == "builtin.text.videoAttachments" {
                 continue
             }
             if normalizedType != "text" && ext.id.hasPrefix("builtin.text.") {
@@ -391,6 +456,11 @@ public final class NoteBlockRegistry: @unchecked Sendable {
                     NoteCodec.extractLinkedDiagrams(content: content)
                         .map(\.title)
                         .filter { !$0.isEmpty }
+                },
+                extractAssetIds: { content, _, _ in
+                    NoteCodec.extractLinkedDiagrams(content: content)
+                        .map(\.assetId)
+                        .filter { !$0.isEmpty }
                 }
             ),
             NoteBlockExtractor(
@@ -398,6 +468,11 @@ public final class NoteBlockRegistry: @unchecked Sendable {
                 extractSearchTerms: { content, _, _ in
                     parseTextDocAttachments(content)
                         .map(\.fileName)
+                        .filter { !$0.isEmpty }
+                },
+                extractAssetIds: { content, _, _ in
+                    parseTextDocAttachments(content)
+                        .map(\.assetId)
                         .filter { !$0.isEmpty }
                 }
             ),
@@ -408,6 +483,10 @@ public final class NoteBlockRegistry: @unchecked Sendable {
                     for vc in parseTextVoiceClips(content) {
                         if !vc.title.isEmpty { terms.append(vc.title) }
                         if !vc.transcript.isEmpty { terms.append(vc.transcript) }
+                        for seg in vc.transcriptSegments {
+                            if !seg.speaker.isEmpty { terms.append(seg.speaker) }
+                            if !seg.text.isEmpty { terms.append(seg.text) }
+                        }
                         if let tr = vc.translation?.text, !tr.isEmpty { terms.append(tr) }
                         if !vc.summaryNote.isEmpty { terms.append(vc.summaryNote) }
                         for ann in vc.annotations where !ann.text.isEmpty {
@@ -415,6 +494,43 @@ public final class NoteBlockRegistry: @unchecked Sendable {
                         }
                     }
                     return terms
+                },
+                extractAssetIds: { content, _, _ in
+                    parseTextVoiceClips(content).flatMap { $0.segments.map(\.assetId) }
+                }
+            ),
+            NoteBlockExtractor(
+                id: "builtin.text.videoAttachments",
+                extractSearchTerms: { content, _, _ in
+                    var terms: [String] = []
+                    for vid in parseTextVideoAttachments(content) {
+                        if !vid.fileName.isEmpty { terms.append(vid.fileName) }
+                        for m in vid.markers where !m.text.isEmpty {
+                            terms.append(m.text)
+                        }
+                        if !vid.transcript.isEmpty { terms.append(vid.transcript) }
+                        for seg in vid.segments {
+                            if !seg.speaker.isEmpty { terms.append(seg.speaker) }
+                            if !seg.text.isEmpty { terms.append(seg.text) }
+                        }
+                    }
+                    return terms
+                },
+                extractAssetIds: { content, _, _ in
+                    var ids: [String] = []
+                    for vid in parseTextVideoAttachments(content) {
+                        if !vid.assetId.isEmpty { ids.append(vid.assetId) }
+                        if !vid.posterAssetId.isEmpty { ids.append(vid.posterAssetId) }
+                    }
+                    return ids
+                },
+                fallbackExcerpt: { content, _, _ in
+                    let vids = parseTextVideoAttachments(content)
+                    guard !vids.isEmpty else { return nil }
+                    if let firstTx = vids.first(where: { !$0.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.transcript {
+                        return String(firstTx.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+                    }
+                    return "[视频 · \(vids.count)]"
                 }
             ),
         ]
@@ -433,8 +549,12 @@ public final class NoteBlockRegistry: @unchecked Sendable {
             ? NoteCodec.stripHtml(NoteCodec.markdownToHtml(mdStr))
             : NoteCodec.stripHtml(htmlStr)
         let strippedMedia = regexReplace(
-            mdInlineDocRegex,
-            in: regexReplace(mdInlineVoiceRegex, in: regexReplace(mdInlineAssetImgRegex, in: rawPlain, with: " "), with: " "),
+            mdInlineVideoRegex,
+            in: regexReplace(
+                mdInlineDocRegex,
+                in: regexReplace(mdInlineVoiceRegex, in: regexReplace(mdInlineAssetImgRegex, in: rawPlain, with: " "), with: " "),
+                with: " "
+            ),
             with: " "
         )
         let plain = collapseWhitespace(strippedMedia)
@@ -442,6 +562,7 @@ public final class NoteBlockRegistry: @unchecked Sendable {
         let diagrams = NoteCodec.extractLinkedDiagrams(content: sanitized)
         let docAtts = parseTextDocAttachments(sanitized)
         let voiceClips = parseTextVoiceClips(sanitized)
+        let videoAtts = parseTextVideoAttachments(sanitized)
 
         let combined = "\(htmlStr)\n\(mdStr)"
         let matches = textAssetScanRegex.matches(
@@ -461,6 +582,12 @@ public final class NoteBlockRegistry: @unchecked Sendable {
             excerpt = String(plain.prefix(96))
         } else if !docAtts.isEmpty {
             excerpt = "[文档 · \(docAtts.count)]"
+        } else if !videoAtts.isEmpty {
+            if let firstTx = videoAtts.first(where: { !$0.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.transcript {
+                excerpt = String(firstTx.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+            } else {
+                excerpt = "[视频 · \(videoAtts.count)]"
+            }
         } else if !voiceClips.isEmpty {
             if let firstTx = voiceClips.first(where: { !$0.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.transcript {
                 excerpt = String(firstTx.prefix(96))

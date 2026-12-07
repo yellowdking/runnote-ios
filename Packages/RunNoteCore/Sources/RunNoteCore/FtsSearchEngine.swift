@@ -10,6 +10,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
     public var ocrText: String
     public var attachmentText: String
     public var voiceText: String
+    public var visualText: String
     public var excerpt: String
     public var updatedAt: String
     public var isLocked: Bool
@@ -23,6 +24,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
         ocrText: String = "",
         attachmentText: String = "",
         voiceText: String = "",
+        visualText: String = "",
         excerpt: String = "",
         updatedAt: String = "",
         isLocked: Bool = false
@@ -35,6 +37,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
         self.ocrText = ocrText
         self.attachmentText = attachmentText
         self.voiceText = voiceText
+        self.visualText = visualText
         self.excerpt = excerpt
         self.updatedAt = updatedAt
         self.isLocked = isLocked
@@ -44,7 +47,7 @@ public struct FtsIndexedDocument: Sendable, Equatable {
 /// Pure in-memory SQLite FTS5 full-text search engine (`sqlite3_open(":memory:", &db)`).
 /// Never touches disk; closes SQLite handle and wipes all in-memory structures on `close()`.
 public final class FtsSearchEngine: @unchecked Sendable {
-    public static let validScopes: Set<String> = ["all", "text", "voice", "attachment", "ocr"]
+    public static let validScopes: Set<String> = ["all", "text", "voice", "attachment", "ocr", "image_semantic"]
 
     internal struct ParsedQueryTerm {
         var raw: String
@@ -75,6 +78,12 @@ public final class FtsSearchEngine: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return documents.count
+    }
+
+    public func indexedDocument(for noteId: String) -> FtsIndexedDocument? {
+        lock.lock()
+        defer { lock.unlock() }
+        return documents[noteId]
     }
 
     // MARK: - CJK + ASCII Tokenizer
@@ -247,6 +256,7 @@ public final class FtsSearchEngine: @unchecked Sendable {
             ocr_tok,
             attach_tok,
             voice_tok,
+            visual_tok,
             tokenize='unicode61'
         );
         """
@@ -264,7 +274,7 @@ public final class FtsSearchEngine: @unchecked Sendable {
     }
 
     private func insertRowUnlocked(_ handle: OpaquePointer, doc: FtsIndexedDocument) {
-        let sql = "INSERT INTO notes_fts(note_id, title_tok, tags_tok, body_tok, ocr_tok, attach_tok, voice_tok) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO notes_fts(note_id, title_tok, tags_tok, body_tok, ocr_tok, attach_tok, voice_tok, visual_tok) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         var stmt: OpaquePointer? = nil
         let prepRc = sql.withCString { cSql in
             sqlite3_prepare_v2(handle, cSql, -1, &stmt, nil)
@@ -284,6 +294,7 @@ public final class FtsSearchEngine: @unchecked Sendable {
         _ = Self.bindText(s, 5, Self.tokenizeForFts(doc.ocrText))
         _ = Self.bindText(s, 6, Self.tokenizeForFts(doc.attachmentText))
         _ = Self.bindText(s, 7, Self.tokenizeForFts(doc.voiceText))
+        _ = Self.bindText(s, 8, Self.tokenizeForFts(doc.isLocked ? "" : doc.visualText))
         _ = sqlite3_step(s)
     }
 
@@ -410,6 +421,8 @@ public final class FtsSearchEngine: @unchecked Sendable {
                     clauses.append("(attach_tok : (\(inner)))")
                 case "ocr":
                     clauses.append("(ocr_tok : (\(inner)))")
+                case "image_semantic":
+                    clauses.append("(visual_tok : (\(inner)))")
                 default:
                     clauses.append("(\(inner))")
                 }
@@ -429,7 +442,7 @@ public final class FtsSearchEngine: @unchecked Sendable {
         guard !matchExpr.isEmpty else { return [] }
 
         let sql = """
-        SELECT note_id, bm25(notes_fts, 10.0, 6.0, 2.0, 2.0, 2.5, 2.5) AS rank_score
+        SELECT note_id, bm25(notes_fts, 10.0, 6.0, 2.0, 2.0, 2.5, 2.5, 2.8) AS rank_score
         FROM notes_fts
         WHERE notes_fts MATCH ?
         ORDER BY rank_score ASC
@@ -540,7 +553,11 @@ public final class FtsSearchEngine: @unchecked Sendable {
         if scope == "text" && doc.noteType == "voice" {
             return nil
         }
+        if scope == "image_semantic" && doc.isLocked {
+            return nil
+        }
 
+        let safeVisualText = doc.isLocked ? "" : doc.visualText
         let tagsJoined = doc.tags.joined(separator: " ")
         let scopedHaystack: String
         switch scope {
@@ -556,8 +573,10 @@ public final class FtsSearchEngine: @unchecked Sendable {
             scopedHaystack = doc.attachmentText
         case "ocr":
             scopedHaystack = doc.ocrText
+        case "image_semantic":
+            scopedHaystack = safeVisualText
         default:
-            scopedHaystack = "\(doc.title)\n\(tagsJoined)\n\(doc.bodyText)\n\(doc.ocrText)\n\(doc.attachmentText)\n\(doc.voiceText)"
+            scopedHaystack = "\(doc.title)\n\(tagsJoined)\n\(doc.bodyText)\n\(doc.ocrText)\n\(doc.attachmentText)\n\(doc.voiceText)\n\(safeVisualText)"
         }
 
         for term in terms {
@@ -580,6 +599,7 @@ public final class FtsSearchEngine: @unchecked Sendable {
         let inAttachment = probeTerms.contains { textContainsTerm(doc.attachmentText, $0) }
         let inVoice = probeTerms.contains { textContainsTerm(doc.voiceText, $0) }
         let inOcr = probeTerms.contains { textContainsTerm(doc.ocrText, $0) }
+        let inVisual = probeTerms.contains { textContainsTerm(safeVisualText, $0) }
 
         var fallbackScore = 0.0
         var phraseBoost = 0.0
@@ -620,6 +640,12 @@ public final class FtsSearchEngine: @unchecked Sendable {
                     phraseBoost += 1.0
                 }
             }
+            if textContainsTerm(safeVisualText, term) {
+                fallbackScore += 2.8
+                if safeVisualText.range(of: term.raw, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+                    phraseBoost += 1.2
+                }
+            }
         }
 
         let fallbackExcerpt = doc.excerpt.isEmpty ? summary.excerpt : doc.excerpt
@@ -633,6 +659,9 @@ public final class FtsSearchEngine: @unchecked Sendable {
         case "ocr":
             matchSource = "ocr"
             rawSnippet = extractContextualSnippet(in: doc.ocrText, terms: probeTerms, fallback: fallbackExcerpt)
+        case "image_semantic":
+            matchSource = "image_semantic"
+            rawSnippet = extractContextualSnippet(in: safeVisualText, terms: probeTerms, fallback: fallbackExcerpt)
         case "voice":
             matchSource = "voice"
             rawSnippet = extractContextualSnippet(in: doc.voiceText, terms: probeTerms, fallback: fallbackExcerpt)
@@ -662,6 +691,9 @@ public final class FtsSearchEngine: @unchecked Sendable {
             } else if inOcr && !(inTitle || inTags || inBody) {
                 matchSource = "ocr"
                 rawSnippet = extractContextualSnippet(in: doc.ocrText, terms: probeTerms, fallback: fallbackExcerpt)
+            } else if inVisual && !(inTitle || inTags || inBody || inOcr || inAttachment || inVoice) {
+                matchSource = "image_semantic"
+                rawSnippet = extractContextualSnippet(in: safeVisualText, terms: probeTerms, fallback: fallbackExcerpt)
             } else if inTitle {
                 matchSource = "title"
                 rawSnippet = inBody
