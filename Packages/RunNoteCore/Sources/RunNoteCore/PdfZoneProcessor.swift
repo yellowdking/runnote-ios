@@ -619,9 +619,14 @@ public enum PdfZoneProcessor {
         let headerJoined = finalHeaderLines.joined(separator: "\n")
         let footerJoined = footerLines.joined(separator: "\n")
 
+        let polishedMainText = OcrSmartFormatter.proofreadText(stitchedMainText)
+        let polishedMainMd = stitchedMainMd.isEmpty
+            ? polishedMainText
+            : OcrSmartFormatter.proofreadText(stitchedMainMd)
+
         let mainPair = ZoneTextPair(
-            text: stitchedMainText,
-            markdown: stitchedMainMd.isEmpty ? stitchedMainText : stitchedMainMd
+            text: polishedMainText,
+            markdown: polishedMainMd.isEmpty ? polishedMainText : polishedMainMd
         )
         let headerPair = ZoneTextPair(text: headerJoined, markdown: headerJoined)
         let footerPair = ZoneTextPair(text: footerJoined, markdown: footerJoined)

@@ -129,7 +129,7 @@ public final class OfflineAiEngine: @unchecked Sendable {
                     guard let page = doc.page(at: idx) else { return nil }
                     // Fast-path: 100% lossless native vector text when clean embedded digital text is present
                     if let nativeVectorText = OcrPreprocessEngine.extractCleanNativePdfPageText(page) {
-                        return nativeVectorText
+                        return OcrSmartFormatter.proofreadText(nativeVectorText)
                     }
                     // Fallback: high-DPI (`2600px`, ~300 DPI) upright rasterization + adaptive preprocessing + Vision OCR
                     guard let cgImg = PdfZoneProcessor.renderUprightPageCGImage(
