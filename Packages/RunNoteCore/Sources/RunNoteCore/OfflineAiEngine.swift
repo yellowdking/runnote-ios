@@ -72,6 +72,45 @@ public final class OfflineAiEngine: @unchecked Sendable {
         }
     }
 
+    /// Recognizes a pre-decoded/cropped `CGImage` directly without intermediate JPEG re-compression blur (`v4.5.0`).
+    public func recognizeCGImageDirect(
+        _ cgImage: CGImage,
+        orientation: CGImagePropertyOrientation = .up,
+        format: String = "text"
+    ) throws -> OcrResult {
+        guard cgImage.width > 0, cgImage.height > 0 else {
+            throw VaultError.invalidArgument("图片尺寸无效")
+        }
+        let cleanFmt = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanFmt == "markdown" || cleanFmt == "md" || cleanFmt == "table" {
+            return try ocrQueue.sync {
+                let layout = try OcrLayoutEngine.recognizeCGImageLayout(cgImage, orientation: orientation)
+                let chosen = layout.markdown.isEmpty ? layout.plainText : layout.markdown
+                return OcrResult(ok: true, text: chosen, elapsedMs: layout.elapsedMs)
+            }
+        }
+        return try ocrQueue.sync {
+            #if canImport(Vision)
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            let recognizedText: String = try autoreleasepool {
+                let pre = try OcrPreprocessEngine.normalizeCGImageForOcr(
+                    cgImage,
+                    exifOrientation: Int(orientation.rawValue)
+                )
+                let extracted = try OcrPreprocessEngine.extractFromPreprocessedCGImage(pre.cgImage)
+                return extracted.orderedText
+            }
+            let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            let cleanText = recognizedText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return OcrResult(ok: true, text: cleanText, elapsedMs: elapsedMs)
+            #else
+            throw VaultError.ioError("当前设备不支持")
+            #endif
+        }
+    }
+
     private func performRecognizeImageData(_ imageData: Data) throws -> OcrResult {
         #if canImport(Vision)
         let startNs = DispatchTime.now().uptimeNanoseconds
@@ -87,11 +126,21 @@ public final class OfflineAiEngine: @unchecked Sendable {
             let maxPages = min(doc.pageCount, 50)
             for idx in 0..<maxPages {
                 let pageText: String? = autoreleasepool {
-                    guard let page = doc.page(at: idx),
-                          let cgImg = PdfZoneProcessor.renderUprightPageCGImage(page, maxEdge: 2200) else {
+                    guard let page = doc.page(at: idx) else { return nil }
+                    // Fast-path: 100% lossless native vector text when clean embedded digital text is present
+                    if let nativeVectorText = OcrPreprocessEngine.extractCleanNativePdfPageText(page) {
+                        return nativeVectorText
+                    }
+                    // Fallback: high-DPI (`2600px`, ~300 DPI) upright rasterization + adaptive preprocessing + Vision OCR
+                    guard let cgImg = PdfZoneProcessor.renderUprightPageCGImage(
+                        page,
+                        maxEdge: PdfZoneProcessor.defaultOcrRenderMaxEdge
+                    ),
+                    let pre = try? OcrPreprocessEngine.normalizeCGImageForOcr(cgImg),
+                    let extracted = try? OcrPreprocessEngine.extractFromPreprocessedCGImage(pre.cgImage) else {
                         return nil
                     }
-                    return try? recognizeCGImage(cgImg, orientation: .up)
+                    return extracted.orderedText
                 }
                 if let clean = pageText?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
                     pageTexts.append(clean)
@@ -103,27 +152,8 @@ public final class OfflineAiEngine: @unchecked Sendable {
         }
 
         let recognizedText: String = try autoreleasepool {
-            guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-                  let rawCG = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                throw VaultError.invalidArgument("图片数据无效")
-            }
-            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-            let rawOrientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
-            let cgOrientation = CGImagePropertyOrientation(rawValue: rawOrientation) ?? .up
-
-            // If image is an ultra-long vertical screenshot, normalize upright & slice vertically to preserve glyph clarity
-            let swapDims = (5...8).contains(Int(rawOrientation))
-            let orientedW = swapDims ? rawCG.height : rawCG.width
-            let orientedH = swapDims ? rawCG.width : rawCG.height
-            if orientedH > 3600 && orientedH > orientedW * 2 {
-                if let (normBytes, _) = try? ImageTranscoder.normalizeForOcr(imageData),
-                   let normSrc = CGImageSourceCreateWithData(normBytes as CFData, nil),
-                   let uprightCG = CGImageSourceCreateImageAtIndex(normSrc, 0, nil) {
-                    return try recognizeTallCGImageInTiles(uprightCG)
-                }
-            }
-
-            return try recognizeCGImage(rawCG, orientation: cgOrientation)
+            let extracted = try OcrPreprocessEngine.extractFromImageData(imageData)
+            return extracted.orderedText
         }
 
         let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
@@ -135,119 +165,6 @@ public final class OfflineAiEngine: @unchecked Sendable {
         throw VaultError.ioError("当前设备不支持")
         #endif
     }
-
-    #if canImport(Vision)
-    private func recognizeTallCGImageInTiles(_ uprightCG: CGImage) throws -> String {
-        let totalW = uprightCG.width
-        let totalH = uprightCG.height
-        let tileH = 2600
-        let overlap = 140
-        let step = max(400, tileH - overlap)
-
-        var allLines: [String] = []
-        var y = 0
-        while y < totalH {
-            let curH = min(tileH, totalH - y)
-            let cropRect = CGRect(x: 0, y: y, width: totalW, height: curH)
-            if let tileCG = uprightCG.cropping(to: cropRect) {
-                let chunk = (try? recognizeCGImage(tileCG, orientation: .up)) ?? ""
-                let chunkLines = chunk
-                    .components(separatedBy: "\n")
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                for line in chunkLines {
-                    let recentTail = allLines.suffix(3)
-                    if !recentTail.contains(line) {
-                        allLines.append(line)
-                    }
-                }
-            }
-            if y + curH >= totalH { break }
-            y += step
-        }
-        return allLines.joined(separator: "\n")
-    }
-
-    private func recognizeCGImage(_ cgImage: CGImage, orientation: CGImagePropertyOrientation) throws -> String {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-        request.automaticallyDetectsLanguage = true
-
-        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-        try handler.perform([request])
-
-        guard let observations = request.results, !observations.isEmpty else {
-            return ""
-        }
-
-        struct TextBox {
-            let text: String
-            let minX: CGFloat
-            let midY: CGFloat
-            let height: CGFloat
-        }
-
-        var boxes: [TextBox] = []
-        boxes.reserveCapacity(observations.count)
-        for obs in observations {
-            guard let top = obs.topCandidates(1).first else { continue }
-            let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let bb = obs.boundingBox
-            boxes.append(
-                TextBox(
-                    text: trimmed,
-                    minX: bb.minX,
-                    midY: bb.midY,
-                    height: max(0.002, bb.height)
-                )
-            )
-        }
-        guard !boxes.isEmpty else { return "" }
-
-        // Vision boundingBox uses bottom-left origin (y=1 at top, y=0 at bottom).
-        boxes.sort { a, b in
-            if abs(a.midY - b.midY) > min(a.height, b.height) * 0.55 {
-                return a.midY > b.midY
-            }
-            return a.minX < b.minX
-        }
-
-        var groupedRows: [[TextBox]] = []
-        for box in boxes {
-            if let lastIdx = groupedRows.indices.last {
-                let row = groupedRows[lastIdx]
-                let avgMidY = row.reduce(CGFloat(0)) { $0 + $1.midY } / CGFloat(row.count)
-                let avgH = row.reduce(CGFloat(0)) { $0 + $1.height } / CGFloat(row.count)
-                if abs(box.midY - avgMidY) <= min(box.height, avgH) * 0.55 {
-                    groupedRows[lastIdx].append(box)
-                    continue
-                }
-            }
-            groupedRows.append([box])
-        }
-
-        var lines: [String] = []
-        lines.reserveCapacity(groupedRows.count)
-        for var row in groupedRows {
-            row.sort { $0.minX < $1.minX }
-            var lineText = ""
-            for item in row {
-                if lineText.isEmpty {
-                    lineText = item.text
-                } else {
-                    lineText = Self.joinAdjacentTokens(lineText, item.text)
-                }
-            }
-            if !lineText.isEmpty {
-                lines.append(lineText)
-            }
-        }
-        return lines.joined(separator: "\n")
-    }
-    #endif
 
     // MARK: - 2. On-Device Multilingual Offline ASR + Speaker Diarization (Speech Framework + Accelerate)
 
