@@ -727,9 +727,9 @@ public enum OcrPreprocessEngine {
             return 255.0
         }
 
-        let lowPt = min(175.0, hist256Percentile(0.015))
-        let highPt = max(lowPt + 24.0, hist256Percentile(0.88))
-        let invSpan = 1.0 / max(24.0, highPt - lowPt)
+        let lowPt: Float = min(110.0, hist256Percentile(0.006))
+        let highPt: Float = max(228.0, max(lowPt + 30.0, hist256Percentile(0.92)))
+        let invSpan: Float = 1.0 / max(24.0, highPt - lowPt)
 
         var stretched = [Float](repeating: 252.0, count: totalPx)
         for i in 0..<totalPx {
@@ -1111,9 +1111,8 @@ public enum OcrPreprocessEngine {
                     )
                     let obsList = try performVisionTextRecognition(on: prepSlice.cgImage)
                     for obs in obsList {
-                        guard let top = obs.topCandidates(1).first else { continue }
-                        let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { continue }
+                        guard let picked = pickBestVisionCandidate(from: obs) else { continue }
+                        let trimmed = picked.text
 
                         let quad = prepSlice.mapVisionQuadToUprightPixels(
                             topLeft: obs.topLeft,
@@ -1141,7 +1140,7 @@ public enum OcrPreprocessEngine {
                                 y2: y2,
                                 corners: quad,
                                 text: trimmed,
-                                score: Double(top.confidence),
+                                score: picked.confidence,
                                 edgeDist: edgeDist,
                                 sliceIndex: sliceIdx
                             )
@@ -1222,26 +1221,50 @@ public enum OcrPreprocessEngine {
 
     // MARK: - 5. Skew-Projected Row Grouping, CJK-Aware Gap Joining & Recursive XY-Cut Multi-Column Reading Order
 
+    /// Orders normalized `[0..1]` `OcrLayoutBox` items into XY-cut leaf column blocks `[[[OcrLayoutBox]]]`
+    /// (each leaf block is an ordered list of visual rows within a single column or spanning band).
+    public static func orderLayoutColumnBlocksXYCut(
+        _ rawBoxes: [OcrLayoutBox],
+        ruledGrid: OcrRuledGrid = OcrRuledGrid()
+    ) -> [[[OcrLayoutBox]]] {
+        let nonEmpty = rawBoxes.filter { !$0.text.isEmpty }
+        guard !nonEmpty.isEmpty else { return [] }
+        return recursiveOrderLayoutColumnBlocksXYCut(nonEmpty, ruledGrid: ruledGrid, depth: 0)
+    }
+
     /// Orders normalized `[0..1]` `OcrLayoutBox` items into reading-order visual rows using recursive vertical-gutter XY-cut
     /// while keeping ruled and borderless multi-column table spans intact.
     public static func orderLayoutRowsXYCut(
         _ rawBoxes: [OcrLayoutBox],
         ruledGrid: OcrRuledGrid = OcrRuledGrid()
     ) -> [[OcrLayoutBox]] {
-        let nonEmpty = rawBoxes.filter { !$0.text.isEmpty }
-        guard !nonEmpty.isEmpty else { return [] }
-        return recursiveOrderLayoutRowsXYCut(nonEmpty, ruledGrid: ruledGrid, depth: 0)
+        orderLayoutColumnBlocksXYCut(rawBoxes, ruledGrid: ruledGrid).flatMap { $0 }
     }
 
-    /// Convenience reading-order sorter returning `(orderedBoxes, joinedPlainText)`.
+    /// Convenience reading-order sorter returning `(orderedBoxes, smartReflowedAndProofreadPlainText)`.
     public static func sortLayoutBoxesReadingOrder(
         _ rawBoxes: [OcrLayoutBox],
         ruledGrid: OcrRuledGrid = OcrRuledGrid()
     ) -> (boxes: [OcrLayoutBox], text: String) {
-        let rows = orderLayoutRowsXYCut(rawBoxes, ruledGrid: ruledGrid)
-        let flat = rows.flatMap { $0 }
-        let lines = rows.map { joinLayoutRowSegments($0) }.filter { !$0.isEmpty }
-        return (flat, lines.joined(separator: "\n"))
+        let columnBlocks = orderLayoutColumnBlocksXYCut(rawBoxes, ruledGrid: ruledGrid)
+        let flat = columnBlocks.flatMap { $0.flatMap { $0 } }
+        var paragraphs: [String] = []
+        for block in columnBlocks {
+            var vRows: [OcrSmartFormatter.VisualRow] = []
+            vRows.reserveCapacity(block.count)
+            for row in block {
+                let joined = joinLayoutRowSegments(row)
+                if let vr = OcrSmartFormatter.VisualRow.fromLayoutRow(row, joinedText: joined) {
+                    vRows.append(vr)
+                }
+            }
+            let reflowed = OcrSmartFormatter.reflowVisualRows(vRows)
+            for p in reflowed where !p.isEmpty {
+                paragraphs.append(p)
+            }
+        }
+        let formatted = OcrSmartFormatter.proofreadText(paragraphs.joined(separator: "\n"))
+        return (flat, formatted)
     }
 
     public static func joinLayoutRowSegments(_ row: [OcrLayoutBox]) -> String {
@@ -1288,7 +1311,9 @@ public enum OcrPreprocessEngine {
     ) -> (lines: [OcrRecognizedLine], text: String) {
         let valid = lines.filter { !$0.text.isEmpty }
         guard !valid.isEmpty else { return ([], "") }
-        if valid.count == 1 { return (valid, valid[0].text) }
+        if valid.count == 1 {
+            return (valid, OcrSmartFormatter.proofreadText(valid[0].text))
+        }
 
         let theta = estimateSkewThetaFromCorners(valid.map(\.corners))
         let safeW = max(1.0, imageWidth)
@@ -1306,59 +1331,68 @@ public enum OcrPreprocessEngine {
             return (idx, ln, pBox)
         }
 
-        var taggedRows = recursiveOrderIndexedRowsXYCut(indexed, depth: 0)
+        let columnBlocks = recursiveOrderIndexedColumnBlocksXYCut(indexed, depth: 0)
 
         var orderedLines: [OcrRecognizedLine] = []
         orderedLines.reserveCapacity(valid.count)
-        var textRows: [String] = []
-        textRows.reserveCapacity(taggedRows.count)
+        var paragraphs: [String] = []
 
-        for idx in taggedRows.indices {
-            taggedRows[idx].sort { $0.2.x < $1.2.x }
-            let row = taggedRows[idx]
-            for item in row {
-                orderedLines.append(item.1)
+        for block in columnBlocks {
+            var blockVisualRows: [OcrSmartFormatter.VisualRow] = []
+            blockVisualRows.reserveCapacity(block.count)
+            for rawRow in block {
+                let row = rawRow.sorted { $0.2.x < $1.2.x }
+                for item in row {
+                    orderedLines.append(item.1)
+                }
+                let rowBoxes = row.map(\.2)
+                let joined = joinLayoutRowSegments(rowBoxes)
+                if let vr = OcrSmartFormatter.VisualRow.fromLayoutRow(rowBoxes, joinedText: joined) {
+                    blockVisualRows.append(vr)
+                }
             }
-            let rowBoxes = row.map(\.2)
-            let joined = joinLayoutRowSegments(rowBoxes)
-            if !joined.isEmpty {
-                textRows.append(joined)
+            let reflowed = OcrSmartFormatter.reflowVisualRows(blockVisualRows)
+            for p in reflowed where !p.isEmpty {
+                paragraphs.append(p)
             }
         }
 
-        return (orderedLines, textRows.joined(separator: "\n"))
+        let formattedText = OcrSmartFormatter.proofreadText(paragraphs.joined(separator: "\n"))
+        return (orderedLines, formattedText)
     }
 
-    private static func recursiveOrderLayoutRowsXYCut(
+    private static func recursiveOrderLayoutColumnBlocksXYCut(
         _ boxes: [OcrLayoutBox],
         ruledGrid: OcrRuledGrid,
         depth: Int
-    ) -> [[OcrLayoutBox]] {
+    ) -> [[[OcrLayoutBox]]] {
         let tagged: [(Int, OcrRecognizedLine, OcrLayoutBox)] = boxes.enumerated().map { idx, b in
             (idx, OcrRecognizedLine(text: b.text, score: 1.0, layoutBox: b), b)
         }
-        let orderedRows = recursiveOrderIndexedRowsXYCut(tagged, ruledGrid: ruledGrid, depth: depth)
-        return orderedRows.map { row in row.map(\.2) }
+        let orderedBlocks = recursiveOrderIndexedColumnBlocksXYCut(tagged, ruledGrid: ruledGrid, depth: depth)
+        return orderedBlocks.map { block in
+            block.map { row in row.map(\.2) }
+        }
     }
 
-    private static func recursiveOrderIndexedRowsXYCut(
+    private static func recursiveOrderIndexedColumnBlocksXYCut(
         _ items: [(Int, OcrRecognizedLine, OcrLayoutBox)],
         ruledGrid: OcrRuledGrid = OcrRuledGrid(),
         depth: Int
-    ) -> [[(Int, OcrRecognizedLine, OcrLayoutBox)]] {
+    ) -> [[[(Int, OcrRecognizedLine, OcrLayoutBox)]]] {
         guard items.count > 1 else {
-            return items.isEmpty ? [] : [items]
+            return items.isEmpty ? [] : [[items]]
         }
         let fullRows = groupIndexedVisualRows(items, horizontalLinesY: ruledGrid.horizontalLinesY)
         if depth >= 6 || fullRows.count <= 1 {
-            return fullRows
+            return [fullRows]
         }
 
         let boxes = items.map(\.2)
         let minX = boxes.map(\.x).min() ?? 0.0
         let maxX = boxes.map(\.maxX).max() ?? 1.0
         let spanW = maxX - minX
-        guard spanW >= 0.16 else { return fullRows }
+        guard spanW >= 0.16 else { return [fullRows] }
 
         let sortedHeights = boxes.map(\.height).sorted()
         let medianH = max(0.004, sortedHeights[sortedHeights.count / 2])
@@ -1383,8 +1417,8 @@ public enum OcrPreprocessEngine {
         if let splitRow = bestHorizSplitRow {
             let topItems = fullRows[0..<splitRow].flatMap { $0 }
             let bottomItems = fullRows[splitRow..<fullRows.count].flatMap { $0 }
-            return recursiveOrderIndexedRowsXYCut(topItems, ruledGrid: ruledGrid, depth: depth + 1)
-                + recursiveOrderIndexedRowsXYCut(bottomItems, ruledGrid: ruledGrid, depth: depth + 1)
+            return recursiveOrderIndexedColumnBlocksXYCut(topItems, ruledGrid: ruledGrid, depth: depth + 1)
+                + recursiveOrderIndexedColumnBlocksXYCut(bottomItems, ruledGrid: ruledGrid, depth: depth + 1)
         }
 
         // Step B: If a full-width spanning title/header/footer row bridges across a multi-column gutter used by other rows,
@@ -1403,7 +1437,7 @@ public enum OcrPreprocessEngine {
                     }
                 }
                 if rowSpansGutter.contains(true) && rowSpansGutter.contains(false) {
-                    var result: [[(Int, OcrRecognizedLine, OcrLayoutBox)]] = []
+                    var result: [[[(Int, OcrRecognizedLine, OcrLayoutBox)]]] = []
                     var runStart = 0
                     while runStart < fullRows.count {
                         let isSpanning = rowSpansGutter[runStart]
@@ -1413,9 +1447,9 @@ public enum OcrPreprocessEngine {
                         }
                         let bandItems = fullRows[runStart..<runEnd].flatMap { $0 }
                         if isSpanning {
-                            result.append(contentsOf: Array(fullRows[runStart..<runEnd]))
+                            result.append(Array(fullRows[runStart..<runEnd]))
                         } else {
-                            result.append(contentsOf: recursiveOrderIndexedRowsXYCut(
+                            result.append(contentsOf: recursiveOrderIndexedColumnBlocksXYCut(
                                 bandItems,
                                 ruledGrid: ruledGrid,
                                 depth: depth + 1
@@ -1448,12 +1482,12 @@ public enum OcrPreprocessEngine {
                 maxX: maxX,
                 ruledGrid: ruledGrid
             ) {
-                return recursiveOrderIndexedRowsXYCut(leftItems, ruledGrid: ruledGrid, depth: depth + 1)
-                    + recursiveOrderIndexedRowsXYCut(rightItems, ruledGrid: ruledGrid, depth: depth + 1)
+                return recursiveOrderIndexedColumnBlocksXYCut(leftItems, ruledGrid: ruledGrid, depth: depth + 1)
+                    + recursiveOrderIndexedColumnBlocksXYCut(rightItems, ruledGrid: ruledGrid, depth: depth + 1)
             }
         }
 
-        return fullRows
+        return [fullRows]
     }
 
     private static func findBestVerticalGutter(
@@ -1669,8 +1703,9 @@ public enum OcrPreprocessEngine {
         struct VisualGroup {
             var yTop: Double
             var yBottom: Double
-            var sumTop: Double
-            var sumBottom: Double
+            var weightedTopSum: Double
+            var weightedBottomSum: Double
+            var weightSum: Double
             var members: [(Int, OcrRecognizedLine, OcrLayoutBox)]
         }
 
@@ -1680,6 +1715,8 @@ public enum OcrPreprocessEngine {
             let yTop = box.y
             let yBottom = box.maxY
             let height = max(1e-6, yBottom - yTop)
+            let entryWeight = max(1e-8, height * height)
+            let entryIsSmallPunct = OcrSmartFormatter.isSmallPunctuationBoxText(box.text)
 
             var bestIdx = -1
             var bestRatio = 0.0
@@ -1688,35 +1725,60 @@ public enum OcrPreprocessEngine {
                 let gBottom = groups[idx].yBottom
                 let gHeight = max(1e-6, gBottom - gTop)
                 let minH = min(gHeight, height)
-                if max(gHeight, height) > 3.0 * minH {
-                    continue
-                }
+                let majorH = max(gHeight, height)
                 let gMid = 0.5 * (gTop + gBottom)
                 if hasRuledLineBetween(gMid, box.midY) {
                     continue
                 }
-                let overlap = max(0.0, min(gBottom, yBottom) - max(gTop, yTop))
-                let ratio = overlap / minH
-                if ratio > 0.50 && ratio > bestRatio {
-                    bestRatio = ratio
-                    bestIdx = idx
+
+                if majorH <= 3.0 * minH {
+                    let overlap = max(0.0, min(gBottom, yBottom) - max(gTop, yTop))
+                    let ratio = overlap / minH
+                    if ratio > 0.50 && ratio > bestRatio {
+                        bestRatio = ratio
+                        bestIdx = idx
+                    }
+                } else if minH >= 0.18 * majorH {
+                    // Allow detached small inline punctuation boxes (`。`, `“`, `”`, `，`, etc.) to merge onto their host line
+                    let groupIsSmallPunctOnly = groups[idx].members.count <= 2
+                        && groups[idx].members.allSatisfy { OcrSmartFormatter.isSmallPunctuationBoxText($0.2.text) }
+                    let eligiblePunctPair = (height < gHeight && entryIsSmallPunct)
+                        || (gHeight < height && groupIsSmallPunctOnly)
+                    if eligiblePunctPair {
+                        let hostTop = (gHeight >= height) ? gTop : yTop
+                        let hostBottom = (gHeight >= height) ? gBottom : yBottom
+                        let hostH = max(gHeight, height)
+                        let minorTop = (gHeight >= height) ? yTop : gTop
+                        let minorBottom = (gHeight >= height) ? yBottom : gBottom
+                        let overlap = max(
+                            0.0,
+                            min(hostBottom + 0.12 * hostH, minorBottom) - max(hostTop - 0.12 * hostH, minorTop)
+                        )
+                        let ratio = overlap / minH
+                        if ratio >= 0.55 && ratio > bestRatio {
+                            bestRatio = ratio
+                            bestIdx = idx
+                        }
+                    }
                 }
             }
 
             if bestIdx >= 0 {
                 groups[bestIdx].members.append(entry)
-                groups[bestIdx].sumTop += yTop
-                groups[bestIdx].sumBottom += yBottom
-                let n = Double(groups[bestIdx].members.count)
-                groups[bestIdx].yTop = groups[bestIdx].sumTop / n
-                groups[bestIdx].yBottom = groups[bestIdx].sumBottom / n
+                groups[bestIdx].weightedTopSum += yTop * entryWeight
+                groups[bestIdx].weightedBottomSum += yBottom * entryWeight
+                groups[bestIdx].weightSum += entryWeight
+                let wSum = max(1e-12, groups[bestIdx].weightSum)
+                groups[bestIdx].yTop = groups[bestIdx].weightedTopSum / wSum
+                groups[bestIdx].yBottom = groups[bestIdx].weightedBottomSum / wSum
             } else {
                 groups.append(
                     VisualGroup(
                         yTop: yTop,
                         yBottom: yBottom,
-                        sumTop: yTop,
-                        sumBottom: yBottom,
+                        weightedTopSum: yTop * entryWeight,
+                        weightedBottomSum: yBottom * entryWeight,
+                        weightSum: entryWeight,
                         members: [entry]
                     )
                 )
@@ -2079,6 +2141,38 @@ public enum OcrPreprocessEngine {
         return 0.0
     }
 
+    private static func pickBestVisionCandidate(
+        from obs: VNRecognizedTextObservation
+    ) -> (text: String, confidence: Double)? {
+        let candidates = obs.topCandidates(3)
+        guard let primary = candidates.first else { return nil }
+        let primaryText = primary.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryConf = Double(primary.confidence)
+        if candidates.count == 1 {
+            return primaryText.isEmpty ? nil : (primaryText, primaryConf)
+        }
+
+        var bestText = primaryText
+        var bestConf = primaryConf
+        var bestScore = primaryText.isEmpty
+            ? -Double.infinity
+            : OcrSmartFormatter.scoreVisionCandidate(text: primaryText, confidence: primaryConf)
+
+        for cand in candidates.dropFirst() {
+            let candConf = Double(cand.confidence)
+            guard primaryConf - candConf <= 0.08 else { continue }
+            let candText = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candText.isEmpty else { continue }
+            let score = OcrSmartFormatter.scoreVisionCandidate(text: candText, confidence: candConf)
+            if score > bestScore + 1e-6 {
+                bestScore = score
+                bestText = candText
+                bestConf = candConf
+            }
+        }
+        return bestText.isEmpty ? nil : (bestText, bestConf)
+    }
+
     private static func mapVisionObservationsToLines(
         _ observations: [VNRecognizedTextObservation],
         prepared: OcrPreparedSlice
@@ -2086,9 +2180,8 @@ public enum OcrPreprocessEngine {
         var out: [OcrRecognizedLine] = []
         out.reserveCapacity(observations.count)
         for obs in observations {
-            guard let top = obs.topCandidates(1).first else { continue }
-            let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+            guard let picked = pickBestVisionCandidate(from: obs) else { continue }
+            let trimmed = picked.text
             let box = prepared.mapVisionBoxToOriginalNormalized(text: trimmed, visionBoundingBox: obs.boundingBox)
             let quad = prepared.mapVisionQuadToUprightPixels(
                 topLeft: obs.topLeft,
@@ -2096,7 +2189,7 @@ public enum OcrPreprocessEngine {
                 bottomRight: obs.bottomRight,
                 bottomLeft: obs.bottomLeft
             )
-            out.append(OcrRecognizedLine(text: trimmed, score: Double(top.confidence), layoutBox: box, corners: quad))
+            out.append(OcrRecognizedLine(text: trimmed, score: picked.confidence, layoutBox: box, corners: quad))
         }
         return out
     }
