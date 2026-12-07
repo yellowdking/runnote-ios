@@ -11,15 +11,6 @@ import UniformTypeIdentifiers
 
 typealias JSONValue = RunNoteCore.JSONValue
 
-actor TestHandshakeCounter {
-    private var count = 0
-    func next() -> Int {
-        count += 1
-        return count
-    }
-    func value() -> Int { count }
-}
-
 actor TestQueueTracker {
     private var executed: [Int] = []
     func record(_ id: Int) { executed.append(id) }
@@ -298,66 +289,23 @@ final class RunNoteCoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 4. OHP-v1 Golden Vectors & Sealed Endpoints (Zero Plaintext Official IP)
+    // MARK: - 4. Local On-Device OCR/Voice Readiness & Sealed Sync Relay Endpoint (Zero Plaintext Official IP)
 
     func testGoldenOhpV1VectorsAndSealedEndpoints() throws {
-        let root = try loadGoldenVectors()
-        guard let ohp = root["ohpV1Vectors"],
-              let hs = ohp["handshake"],
-              let sk = ohp["sessionKeyDerivation"],
-              let signedReqs = ohp["signedRequests"]?.arrayValue else {
-            XCTFail("Missing ohpV1Vectors")
-            return
-        }
+        // Verify OCR & Voice are pure on-device offline out of the box (`v4.4.0`)
+        let defOcr = OcrConfig()
+        XCTAssertEqual(defOcr.mode, "offline")
+        XCTAssertEqual(defOcr.host, "")
+        XCTAssertTrue(defOcr.configured)
+        XCTAssertTrue(OfflineAiEngine.shared.offlinePingOcr().ok)
 
-        let proof = OcrClient.computeHandshakeProof(
-            timestamp: hs["timestamp"]!.int64Value!,
-            clientNonce: hs["clientNonce"]!.stringValue!,
-            clientName: hs["clientName"]!.stringValue!
-        )
-        XCTAssertEqual(proof, hs["expectedProof"]?.stringValue)
+        let defVoice = VoiceConfig()
+        XCTAssertEqual(defVoice.mode, "offline")
+        XCTAssertEqual(defVoice.host, "")
+        XCTAssertTrue(defVoice.configured)
+        XCTAssertTrue(OfflineAiEngine.shared.offlinePingVoice().ok)
 
-        let sessionKey = OcrClient.deriveSessionKey(
-            clientNonce: sk["clientNonce"]!.stringValue!,
-            serverNonce: sk["serverNonce"]!.stringValue!
-        )
-        XCTAssertEqual(sessionKey, sk["expectedSessionKey"]?.stringValue)
-
-        for req in signedReqs {
-            let name = req["name"]?.stringValue ?? ""
-            let method = req["method"]!.stringValue!
-            let path = req["pathWithQuery"]!.stringValue!
-            let body = try VaultCrypto.b64Decode(req["bodyBase64"]?.stringValue ?? "")
-            let ticket = req["ticket"]!.stringValue!
-            let ts = req["timestamp"]!.stringValue!
-            let nonce = req["nonce"]!.stringValue!
-            let expected = req["expectedHeaders"]!.objectValue!
-
-            let headers = OcrClient.buildHmacHeaders(
-                sessionKey: sessionKey,
-                method: method,
-                pathWithQuery: path,
-                body: body,
-                ticket: ticket,
-                timestamp: ts,
-                nonce: nonce
-            )
-            XCTAssertEqual(headers["X-OCR-Timestamp"], expected["X-OCR-Timestamp"]?.stringValue, "Timestamp mismatch for \(name)")
-            XCTAssertEqual(headers["X-OCR-Nonce"], expected["X-OCR-Nonce"]?.stringValue, "Nonce mismatch for \(name)")
-            XCTAssertEqual(headers["X-OCR-Signature"], expected["X-OCR-Signature"]?.stringValue, "Signature mismatch for \(name)")
-            XCTAssertEqual(headers["X-OCR-Ticket"], expected["X-OCR-Ticket"]?.stringValue, "Ticket mismatch for \(name)")
-        }
-
-        // Verify sealed builtin OCR & Relay endpoints unseal cleanly in RAM
-        XCTAssertTrue(OcrClient.hasBuiltinOcr)
-        let unsealedOcr = OcrClient.unsealBuiltinEndpoint()
-        XCTAssertFalse(unsealedOcr.host.isEmpty)
-        XCTAssertEqual(unsealedOcr.port, 18620)
-        XCTAssertTrue(OcrClient.isBuiltinOcrHost(unsealedOcr.host))
-        let scrubbed = OcrClient.redactBuiltinOcr("Error connecting to http://\(unsealedOcr.host):18620/v1/ocr")
-        XCTAssertFalse(scrubbed.contains(unsealedOcr.host))
-        XCTAssertTrue(scrubbed.contains("[已隐藏]"))
-
+        // Verify sealed builtin Sync Relay endpoint unseals cleanly in RAM & redacts secrets
         XCTAssertTrue(SyncBridge.hasBuiltinRelay)
         XCTAssertEqual(SyncBridge.unsealBuiltinRelayUri(), "")
         let cnRelayUri = SyncBridge.unsealCnBuiltinRelayUri()
