@@ -414,7 +414,7 @@ final class OfficeLegacyDocTests: XCTestCase {
             id: "sync-trash-v342",
             type: "text",
             title: "跨端回收站同步",
-            updatedAt: "2026-06-01T10:00:00Z",
+            updatedAt: "2026-12-06T03:00:00Z",
             content: ["markdown": .string("初始正文"), "html": .string("<p>初始正文</p>"), "embeds": .array([])]
         )
         _ = try vault.applyIncomingSyncNote(incomingNote: baseSynced, senderId: "peer-1", incomingRev: 1)
