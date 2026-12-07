@@ -122,6 +122,8 @@ public struct TextNoteEditorView: View {
     @State private var activeFileImportKind: ActiveFileImportKind?
     @State private var showUnifiedFileImporter: Bool = false
     @State private var ocrBusy: Bool = false
+    @State private var ocrBusyAssetIds: Set<String> = []
+    @State private var livePinchPctBySegmentId: [UUID: Double] = [:]
     @State private var ocrDraft: OcrDraftPayload?
     @State private var activeDraftAssetIds: [String] = []
     @State private var alreadyAutoIndexedDraftText: String = ""
@@ -289,7 +291,7 @@ public struct TextNoteEditorView: View {
                                 InlineEditableImageCard(
                                     assetId: aid,
                                     vault: viewModel.vault,
-                                    ocrBusy: ocrBusy,
+                                    ocrBusy: ocrBusy && (ocrBusyAssetIds.isEmpty || ocrBusyAssetIds.contains(aid)),
                                     widthPercent: wPct,
                                     wrapMode: wrapMode,
                                     availableWidth: refW,
@@ -302,8 +304,8 @@ public struct TextNoteEditorView: View {
                                     onTapDelete: { removeImageSegment(segmentId: segId) },
                                     onResizeChange: { w in updateImageSegmentLayout(segmentId: segId, nextWidth: w) },
                                     onWrapChange: { wr in updateImageSegmentLayout(segmentId: segId, nextWrap: wr) },
-                                    onMoveUp: { moveImageSegment(segmentId: segId, direction: -1) },
-                                    onMoveDown: { moveImageSegment(segmentId: segId, direction: 1) }
+                                    onMoveUp: { moveImageSegment(segmentId: segId, direction: -1, immediateSave: false) },
+                                    onMoveDown: { moveImageSegment(segmentId: segId, direction: 1, immediateSave: false) }
                                 )
                             case .singleVoice(_, let segId, let vid):
                                 let clip = voiceClips.first(where: { $0.id == vid }) ?? VoiceClipData(id: vid, title: "语音片段")
@@ -381,14 +383,23 @@ public struct TextNoteEditorView: View {
                                     )
                                 }
                             case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
-                                let frac = CGFloat(min(65, max(20, wPct))) / 100.0
+                                let activePct = livePinchPctBySegmentId[imgId] ?? Double(min(65, max(20, wPct)))
+                                let frac = CGFloat(min(65.0, max(20.0, activePct)) / 100.0)
                                 let fullW = max(240, refW ?? (UIScreen.main.bounds.width - 36))
+                                let isAssetOcrBusy = ocrBusy && (ocrBusyAssetIds.isEmpty || ocrBusyAssetIds.contains(aid))
+                                let livePinchHook: (Double?) -> Void = { livePct in
+                                    if let livePct {
+                                        livePinchPctBySegmentId[imgId] = livePct
+                                    } else {
+                                        livePinchPctBySegmentId.removeValue(forKey: imgId)
+                                    }
+                                }
                                 HStack(alignment: .top, spacing: 12) {
                                     if wrapMode == "left" {
                                         InlineEditableImageCard(
                                             assetId: aid,
                                             vault: viewModel.vault,
-                                            ocrBusy: ocrBusy,
+                                            ocrBusy: isAssetOcrBusy,
                                             widthPercent: wPct,
                                             wrapMode: wrapMode,
                                             fillContainerWidth: true,
@@ -401,11 +412,12 @@ public struct TextNoteEditorView: View {
                                             onTapRectify: { openRectifierForAsset(aid) },
                                             onTapDelete: { removeImageSegment(segmentId: imgId) },
                                             onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
+                                            onLivePinchPctChange: livePinchHook,
                                             onWrapChange: { wr in updateImageSegmentLayout(segmentId: imgId, nextWrap: wr) },
-                                            onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1) },
-                                            onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1) }
+                                            onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1, immediateSave: false) },
+                                            onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1, immediateSave: false) }
                                         )
-                                        .frame(width: fullW * frac)
+                                        .frame(width: max(72, fullW * frac))
 
                                         InlineSegmentTextView(
                                             text: segmentTextBinding(for: txtId),
@@ -446,7 +458,7 @@ public struct TextNoteEditorView: View {
                                         InlineEditableImageCard(
                                             assetId: aid,
                                             vault: viewModel.vault,
-                                            ocrBusy: ocrBusy,
+                                            ocrBusy: isAssetOcrBusy,
                                             widthPercent: wPct,
                                             wrapMode: wrapMode,
                                             fillContainerWidth: true,
@@ -459,11 +471,12 @@ public struct TextNoteEditorView: View {
                                             onTapRectify: { openRectifierForAsset(aid) },
                                             onTapDelete: { removeImageSegment(segmentId: imgId) },
                                             onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
+                                            onLivePinchPctChange: livePinchHook,
                                             onWrapChange: { wr in updateImageSegmentLayout(segmentId: imgId, nextWrap: wr) },
-                                            onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1) },
-                                            onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1) }
+                                            onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1, immediateSave: false) },
+                                            onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1, immediateSave: false) }
                                         )
-                                        .frame(width: fullW * frac)
+                                        .frame(width: max(72, fullW * frac))
                                     }
                                 }
                             }
@@ -518,6 +531,7 @@ public struct TextNoteEditorView: View {
                             docAttachments: docAttachments,
                             videoAttachments: videoAttachments,
                             readOnly: false,
+                            ocrBusyAssetIds: ocrBusy ? (ocrBusyAssetIds.isEmpty ? Set(embeds.map(\.assetId)) : ocrBusyAssetIds) : [],
                             onUpdateDoc: { updated in
                                 if let idx = docAttachments.firstIndex(where: { $0.id == updated.id }) {
                                     docAttachments[idx] = updated
@@ -542,6 +556,12 @@ public struct TextNoteEditorView: View {
                             },
                             onResizeAsset: { aid, nextW in
                                 updateImageWidthByAssetId(aid, nextWidth: nextW)
+                            },
+                            onWrapAsset: { aid, nextWrap in
+                                updateImageWrapByAssetId(aid, nextWrap: nextWrap)
+                            },
+                            onLongPressOcrAsset: { aid in
+                                runOcr(assetIds: [aid])
                             },
                             vault: viewModel.vault,
                             onPreviewAsset: { previewAssetId = $0 },
@@ -1874,24 +1894,71 @@ public struct TextNoteEditorView: View {
     }
 
     private func updateImageSegmentLayout(segmentId: UUID, nextWidth: Int? = nil, nextWrap: String? = nil) {
-        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+        guard var idx = editSegments.firstIndex(where: { $0.id == segmentId }),
               case .image(let id, let aid, let alt, let curW, let curWrap) = editSegments[idx] else {
             return
         }
-        let resolvedWrap = nextWrap ?? curWrap
+        let rawWrap = nextWrap ?? curWrap
+        let resolvedWrap = (rawWrap == "left" || rawWrap == "right") ? rawWrap : "none"
         let maxAllowed = (resolvedWrap == "left" || resolvedWrap == "right") ? 65 : 100
         let resolvedWidth: Int
         if let nw = nextWidth {
             resolvedWidth = min(maxAllowed, max(20, nw))
-        } else if let nwr = nextWrap, nwr != "none", curWrap == "none", curW > 65 {
+        } else if (resolvedWrap == "left" || resolvedWrap == "right") && curW > 65 {
             resolvedWidth = 45
         } else {
             resolvedWidth = min(maxAllowed, max(20, curW))
         }
-        guard resolvedWidth != curW || resolvedWrap != curWrap else { return }
+
+        var structureChanged = false
+        if resolvedWrap == "left" || resolvedWrap == "right" {
+            if idx + 1 >= editSegments.count {
+                editSegments.append(.text(id: UUID(), content: ""))
+                structureChanged = true
+            } else if case .text(let nextTxtId, let nextTxtContent) = editSegments[idx + 1] {
+                if resolvedWrap != curWrap && nextTxtContent.hasPrefix("\n") {
+                    let trimmedLead = String(nextTxtContent.drop(while: { $0 == "\n" }))
+                    editSegments[idx + 1] = .text(id: nextTxtId, content: trimmedLead)
+                    structureChanged = true
+                }
+            } else {
+                editSegments.insert(.text(id: UUID(), content: ""), at: idx + 1)
+                structureChanged = true
+            }
+        } else if nextWrap != nil {
+            if idx == 0 {
+                editSegments.insert(.text(id: UUID(), content: ""), at: 0)
+                idx += 1
+                structureChanged = true
+            }
+            if idx + 1 >= editSegments.count {
+                editSegments.append(.text(id: UUID(), content: ""))
+                structureChanged = true
+            } else if case .text = editSegments[idx + 1] {
+                // Clean block separation already present
+            } else {
+                editSegments.insert(.text(id: UUID(), content: ""), at: idx + 1)
+                structureChanged = true
+            }
+        }
+
+        guard structureChanged || resolvedWidth != curW || resolvedWrap != curWrap else { return }
         editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
         markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
         scheduleAutoSave()
+    }
+
+    private func updateImageWrapByAssetId(_ assetId: String, nextWrap: String) {
+        let matchingIds: [UUID] = editSegments.compactMap { seg in
+            if case .image(let id, let aid, _, _, _) = seg,
+               aid.caseInsensitiveCompare(assetId) == .orderedSame {
+                return id
+            }
+            return nil
+        }
+        for segId in matchingIds {
+            updateImageSegmentLayout(segmentId: segId, nextWrap: nextWrap)
+        }
     }
 
     private func updateImageWidthByAssetId(_ assetId: String, nextWidth: Int) {
@@ -1913,11 +1980,12 @@ public struct TextNoteEditorView: View {
         }
     }
 
-    private func moveImageSegment(segmentId: UUID, direction: Int) {
+    private func moveImageSegment(segmentId: UUID, direction: Int, immediateSave: Bool = true) {
         guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
               case .image = editSegments[idx] else {
             return
         }
+        var didMove = false
         if direction < 0 && idx - 1 >= 0 {
             if case .text(let prevId, let prevText) = editSegments[idx - 1], !prevText.isEmpty {
                 var lines = prevText.components(separatedBy: "\n")
@@ -1929,9 +1997,19 @@ public struct TextNoteEditorView: View {
                 } else {
                     editSegments.insert(.text(id: UUID(), content: movedLine), at: idx + 1)
                 }
+                didMove = true
             } else if idx >= 2 {
-                let item = editSegments.remove(at: idx)
-                editSegments.insert(item, at: idx - 2)
+                if case .text(_, let sepText) = editSegments[idx - 1], sepText.isEmpty {
+                    let imgItem = editSegments.remove(at: idx)
+                    let sepItem = editSegments.remove(at: idx - 1)
+                    let targetPos = max(0, idx - 2)
+                    editSegments.insert(sepItem, at: targetPos)
+                    editSegments.insert(imgItem, at: targetPos)
+                } else {
+                    let item = editSegments.remove(at: idx)
+                    editSegments.insert(item, at: idx - 2)
+                }
+                didMove = true
             }
         } else if direction > 0 && idx + 1 < editSegments.count {
             if case .text(let nextId, let nextText) = editSegments[idx + 1], !nextText.isEmpty {
@@ -1944,14 +2022,29 @@ public struct TextNoteEditorView: View {
                 } else {
                     editSegments.insert(.text(id: UUID(), content: movedLine), at: idx)
                 }
+                didMove = true
             } else if idx + 2 < editSegments.count {
-                let item = editSegments.remove(at: idx)
-                editSegments.insert(item, at: min(editSegments.count, idx + 2))
+                if case .text(_, let sepText) = editSegments[idx + 1], sepText.isEmpty {
+                    let sepItem = editSegments.remove(at: idx + 1)
+                    let imgItem = editSegments.remove(at: idx)
+                    let targetPos = min(editSegments.count, idx + 1)
+                    editSegments.insert(imgItem, at: targetPos)
+                    editSegments.insert(sepItem, at: targetPos)
+                } else {
+                    let item = editSegments.remove(at: idx)
+                    editSegments.insert(item, at: min(editSegments.count, idx + 2))
+                }
+                didMove = true
             }
         }
+        guard didMove else { return }
         markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
-        isDirty = true
-        flushSaveImmediately()
+        if immediateSave {
+            isDirty = true
+            flushSaveImmediately()
+        } else {
+            scheduleAutoSave()
+        }
     }
 
     private func removeImageSegment(segmentId: UUID) {
@@ -2514,6 +2607,7 @@ public struct TextNoteEditorView: View {
         }
 
         let ocrCfg = viewModel.config.ocr
+        ocrBusyAssetIds = Set(resolvedAssetIds)
         ocrBusy = true
         Task {
             let isLong = OcrClient.isLongScreenshot(rectifiedJpeg)
@@ -2526,6 +2620,7 @@ public struct TextNoteEditorView: View {
             )
             let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
             ocrBusy = false
+            ocrBusyAssetIds.removeAll()
             if res.ok && !clean.isEmpty {
                 if shouldAutoPersistOcr {
                     saveOcrToIndex(text: clean, assetIds: resolvedAssetIds)
@@ -2579,6 +2674,7 @@ public struct TextNoteEditorView: View {
     private func runOcr(assetIds: [String]) {
         let ocrCfg = viewModel.config.ocr
         guard !assetIds.isEmpty, !ocrBusy else { return }
+        ocrBusyAssetIds = Set(assetIds)
         ocrBusy = true
         let vault = viewModel.vault
         Task {
@@ -2610,6 +2706,7 @@ public struct TextNoteEditorView: View {
                 }
             }
             ocrBusy = false
+            ocrBusyAssetIds.removeAll()
             if !collected.isEmpty {
                 activeDraftAssetIds = assetIds
                 alreadyAutoIndexedDraftText = ""
@@ -2629,6 +2726,7 @@ public struct TextNoteEditorView: View {
 
     private func runTableOcr(assetIds: [String]) {
         guard !assetIds.isEmpty, !ocrBusy else { return }
+        ocrBusyAssetIds = Set(assetIds)
         ocrBusy = true
         let vault = viewModel.vault
         Task {
@@ -2642,6 +2740,7 @@ public struct TextNoteEditorView: View {
             let outcome = await OcrLayoutStudioHelper.recognizeTablesAndFormulas(sources: sources)
             await MainActor.run {
                 ocrBusy = false
+                ocrBusyAssetIds.removeAll()
                 if outcome.ok && !outcome.markdown.isEmpty {
                     activeDraftAssetIds = assetIds
                     alreadyAutoIndexedDraftText = ""
