@@ -602,6 +602,8 @@ public struct WebCanvasEditorScreen: View {
     @State private var backlinks: [NoteRelationItem] = []
     @State private var canvasOcrBusy: Bool = false
     @State private var canvasOcrDraft: OcrDraftPayload?
+    @State private var sketchUndoSnapshot: [String: JSONValue]?
+    @State private var sketchBeautifyBusy: Bool = false
     @State private var titleDebounceTask: Task<Void, Never>?
 
     public init(note: Note, showBackButton: Bool = true, onToggleSidebar: (() -> Void)? = nil) {
@@ -623,6 +625,13 @@ public struct WebCanvasEditorScreen: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.bgSurface)
+            .overlay(alignment: .topTrailing) {
+                if controller.currentNote.type == "sketch" && !controller.readOnly {
+                    sketchSmartFloatingPills
+                        .padding(.top, 10)
+                        .padding(.trailing, 12)
+                }
+            }
 
             BacklinksFooterBar(backlinks: backlinks) { targetNoteId in
                 Task {
@@ -1062,6 +1071,142 @@ public struct WebCanvasEditorScreen: View {
         .background(palette.bgApp)
     }
 
+    @ViewBuilder
+    private var sketchSmartFloatingPills: some View {
+        HStack(spacing: 6) {
+            if sketchUndoSnapshot != nil {
+                Button {
+                    undoSketchBeautify()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(palette.bgInset, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                runSketchBeautify()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.on.circle")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("图形规整")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(palette.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.accentSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(sketchBeautifyBusy)
+
+            Button {
+                runSketchHandwritingOcr()
+            } label: {
+                HStack(spacing: 4) {
+                    if canvasOcrBusy {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                            .frame(width: 12, height: 12)
+                    } else {
+                        Image(systemName: "character.textbox")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    Text("手写转文字")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(palette.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.bgInset, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(canvasOcrBusy)
+        }
+        .padding(5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
+    }
+
+    private func runSketchBeautify() {
+        guard !sketchBeautifyBusy else { return }
+        sketchBeautifyBusy = true
+        Task { @MainActor in
+            await controller.flushNow()
+            let original = controller.currentNote.content
+            let result = SketchSmartEngine.beautifySketchContent(original)
+            sketchBeautifyBusy = false
+            guard result.convertedCount > 0 else {
+                viewModel.showToast("无需规整")
+                return
+            }
+            sketchUndoSnapshot = original
+            var updated = controller.currentNote
+            updated.content = result.content
+            controller.currentNote = updated
+            if viewModel.saveNote(updated) != nil {
+                if let latest = try? viewModel.vault.getNote(noteId: updated.id) {
+                    controller.currentNote = latest
+                }
+                controller.saveStatus = "已保存"
+            }
+            controller.mountNoteIfReady()
+            viewModel.showToast("已规整 \(result.convertedCount) 处")
+        }
+    }
+
+    private func undoSketchBeautify() {
+        guard let prev = sketchUndoSnapshot else { return }
+        sketchUndoSnapshot = nil
+        var updated = controller.currentNote
+        updated.content = prev
+        controller.currentNote = updated
+        if viewModel.saveNote(updated, skipAutoHistory: true) != nil {
+            if let latest = try? viewModel.vault.getNote(noteId: updated.id) {
+                controller.currentNote = latest
+            }
+            controller.saveStatus = "已保存"
+        }
+        controller.mountNoteIfReady()
+        viewModel.showToast("已撤回")
+    }
+
+    private func runSketchHandwritingOcr() {
+        guard !canvasOcrBusy else { return }
+        canvasOcrBusy = true
+        Task { @MainActor in
+            await controller.flushNow()
+            let contentSnapshot = controller.currentNote.content
+            let renderedPng = SketchSmartEngine.renderSketchToPngData(contentSnapshot)
+            let directText = await Task.detached(priority: .userInitiated) {
+                (try? SketchSmartEngine.recognizeSketchHandwriting(contentSnapshot)) ?? ""
+            }.value
+            let cleanDirect = directText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanDirect.isEmpty {
+                let pngForSheet = renderedPng ?? Data()
+                let src = OcrSourceItem(data: pngForSheet, mime: "image/png", isLongScreenshot: false)
+                canvasOcrBusy = false
+                canvasOcrDraft = OcrDraftPayload(
+                    assetIds: [],
+                    initialFormat: "text",
+                    initialText: cleanDirect,
+                    perItemInitialTexts: [cleanDirect],
+                    sources: pngForSheet.isEmpty ? [] : [src]
+                )
+                return
+            }
+            canvasOcrBusy = false
+            runCanvasOcr()
+        }
+    }
+
     private func refreshBacklinks() {
         guard viewModel.vaultStatus.unlocked else {
             backlinks = []
@@ -1095,7 +1240,7 @@ public struct WebCanvasEditorScreen: View {
             let isLong = OcrClient.isLongScreenshot(pngData)
             let src = OcrSourceItem(data: pngData, mime: "image/png", isLongScreenshot: isLong)
             let res = await OcrClient.recognize(
-                imageBytes: pngData,
+                imageBytes: imgDataShim(pngData),
                 mime: "image/png",
                 config: ocrCfg,
                 format: "text"
