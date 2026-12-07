@@ -788,3 +788,36 @@ struct PerspectiveCropSheet: View {
         }
     }
 }
+
+// MARK: - Layout-Aware Table & Formula OCR Helper (`识表`)
+
+enum OcrLayoutStudioHelper {
+    static func recognizeTablesAndFormulas(
+        sources: [OcrSourceItem]
+    ) async -> (ok: Bool, markdown: String, error: String) {
+        guard !sources.isEmpty else {
+            return (false, "", "图片数据无效")
+        }
+        return await Task.detached(priority: .userInitiated) {
+            var blocks: [String] = []
+            var lastErr = ""
+            for src in sources {
+                do {
+                    let layout = try OfflineAiEngine.shared.recognizeImageLayoutData(src.data)
+                    let out = layout.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !out.isEmpty {
+                        blocks.append(out)
+                    } else if !layout.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        blocks.append(layout.plainText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                } catch {
+                    lastErr = error.localizedDescription
+                }
+            }
+            if !blocks.isEmpty {
+                return (true, blocks.joined(separator: "\n\n"), "")
+            }
+            return (false, "", lastErr.isEmpty ? "未识别到表格或文字" : lastErr)
+        }.value
+    }
+}
