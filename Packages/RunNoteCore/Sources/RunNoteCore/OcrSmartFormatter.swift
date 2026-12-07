@@ -1126,7 +1126,32 @@ public enum OcrSmartFormatter {
             return false
         }
 
-        // Pass A: Misread `o` / `O` / `0` from hollow Chinese period `。` at CJK sentence / quote end
+        // Pass A: Parentheses `(...)`, `（...)`, `(...）` around CJK content FIRST so downstream `。`/`，` checks see `）`
+        var openStack: [(idx: Int, isFullwidth: Bool)] = []
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            if ch == "(" || ch == "（" {
+                openStack.append((i, ch == "（"))
+            } else if (ch == ")" || ch == "）"), let top = openStack.popLast() {
+                let closeFull = (ch == "）")
+                let isLeadingListMarker: Bool = {
+                    guard top.idx == 0 && !top.isFullwidth && !closeFull else { return false }
+                    let innerSlice = chars[(top.idx + 1)..<i]
+                    guard !innerSlice.isEmpty && innerSlice.count <= 3 else { return false }
+                    return innerSlice.allSatisfy { ($0.isASCII && $0.isNumber) || chineseNumeralSet.contains($0) }
+                }()
+                if isLeadingListMarker {
+                    continue
+                }
+                let innerHasHanzi = ((top.idx + 1)..<i).contains { isHanzi(chars[$0]) }
+                if top.isFullwidth != closeFull || innerHasHanzi {
+                    chars[top.idx] = "（"
+                    chars[i] = "）"
+                }
+            }
+        }
+
+        // Pass B: Misread `o` / `O` / `0` from hollow Chinese period `。` at CJK sentence / quote end
         for i in 0..<chars.count {
             let ch = chars[i]
             // Case 1: `[汉字][oO][”’）)]` -> `<汉字>。”`
@@ -1152,7 +1177,7 @@ public enum OcrSmartFormatter {
             }
         }
 
-        // Pass B: Period `.`/`．`, Comma `,`, Semicolon `;`, Colon `:`, Question `?`, Exclamation `!`
+        // Pass C: Period `.`/`．`, Comma `,`, Semicolon `;`, Colon `:`, Question `?`, Exclamation `!`
         for i in 0..<chars.count {
             let ch = chars[i]
             let prev: Character? = i > 0 ? chars[i - 1] : nil
@@ -1169,15 +1194,16 @@ public enum OcrSmartFormatter {
                     chars[i] = "。"
                 }
             case ",":
+                let prevIsDigit = prev.map { $0.isASCII && $0.isNumber } ?? false
                 let nextIsDigit = next.map { $0.isASCII && $0.isNumber } ?? false
-                if nextIsDigit && (prev?.isASCII == true && prev?.isNumber == true) {
+                if prevIsDigit && nextIsDigit {
                     // Preserve `1,000` numeric thousands separator
                     continue
                 }
                 let rightHasCjk = (next == nil)
                     || (next.map { isHanzi($0) || cjkOpeningQuoteOrBracket.contains($0) } ?? false)
                     || ((next == " " || next == "\t") && (next2.map { isHanzi($0) || cjkOpeningQuoteOrBracket.contains($0) } ?? false))
-                if (hasPrecedingCjkContext(at: i) && !nextIsDigit) || (prev != nil && rightHasCjk && next != nil) {
+                if hasPrecedingCjkContext(at: i) || (prev != nil && rightHasCjk && next != nil) {
                     chars[i] = "，"
                 }
             case ";":
@@ -1215,31 +1241,6 @@ public enum OcrSmartFormatter {
                 }
             default:
                 break
-            }
-        }
-
-        // Pass C: Parentheses `(...)`, `（...)`, `(...）` around CJK content (skipping line-leading `(1)` list prefix & math `√(a + b)`)
-        var openStack: [(idx: Int, isFullwidth: Bool)] = []
-        for i in 0..<chars.count {
-            let ch = chars[i]
-            if ch == "(" || ch == "（" {
-                openStack.append((i, ch == "（"))
-            } else if (ch == ")" || ch == "）"), let top = openStack.popLast() {
-                let closeFull = (ch == "）")
-                let isLeadingListMarker: Bool = {
-                    guard top.idx == 0 && !top.isFullwidth && !closeFull else { return false }
-                    let innerSlice = chars[(top.idx + 1)..<i]
-                    guard !innerSlice.isEmpty && innerSlice.count <= 3 else { return false }
-                    return innerSlice.allSatisfy { ($0.isASCII && $0.isNumber) || chineseNumeralSet.contains($0) }
-                }()
-                if isLeadingListMarker {
-                    continue
-                }
-                let innerHasHanzi = ((top.idx + 1)..<i).contains { isHanzi(chars[$0]) }
-                if top.isFullwidth != closeFull || innerHasHanzi {
-                    chars[top.idx] = "（"
-                    chars[i] = "）"
-                }
             }
         }
 
