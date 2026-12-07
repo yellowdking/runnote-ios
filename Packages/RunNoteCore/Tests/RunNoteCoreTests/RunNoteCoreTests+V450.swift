@@ -499,7 +499,7 @@ extension RunNoteCoreTests {
     // MARK: - 6. Digital Vector PDF Fast-Path, Scanned Raster PDF `2600px` Fallback, 90° Auto-Orient & `v4.5.0` Invariants
 
     func testV450VectorAndScannedPdfFastPathAutoOrientAndVersionInvariants() throws {
-        // 6a. Verify `VERSION == 4.6.0`, `project.yml` == `4.6.0` / `40600`, and `defaultOcrRenderMaxEdge == 2600`
+        // 6a. Verify `VERSION == 4.7.0`, `project.yml` == `4.7.0` / `40700`, and `defaultOcrRenderMaxEdge == 2600`
         let thisFile = URL(fileURLWithPath: #filePath)
         let repoRoot = thisFile
             .deletingLastPathComponent()
@@ -509,10 +509,10 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "4.6.0")
+        XCTAssertEqual(verStr, "4.7.0")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"4.6.0\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"40600\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"4.7.0\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"40700\""))
         XCTAssertEqual(PdfZoneProcessor.defaultOcrRenderMaxEdge, 2600)
 
         // 6b. PUA / replacement-char garbled font validation check
