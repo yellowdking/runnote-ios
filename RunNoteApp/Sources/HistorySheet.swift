@@ -298,6 +298,7 @@ private struct HistoryVersionPreviewSheet: View {
                     embeds: embeds,
                     voiceClips: parseTextVoiceClips(record.note.content),
                     docAttachments: parseTextDocAttachments(record.note.content),
+                    videoAttachments: parseTextVideoAttachments(record.note.content),
                     readOnly: true,
                     vault: viewModel.vault,
                     onPreviewAsset: { previewAssetId = $0 },

@@ -204,6 +204,7 @@ public struct NotePresenterSheet: View {
                     embeds: embeds,
                     voiceClips: parseTextVoiceClips(note.content),
                     docAttachments: parseTextDocAttachments(note.content),
+                    videoAttachments: parseTextVideoAttachments(note.content),
                     readOnly: true,
                     vault: viewModel.vault,
                     onPreviewAsset: { previewAssetId = $0 },
