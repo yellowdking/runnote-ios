@@ -167,7 +167,7 @@ struct OcrResultEditorSheet: View {
 
     init(
         draft: OcrDraftPayload,
-        ocrConfig: OcrConfig,
+        ocrConfig: OcrConfig = OcrConfig(),
         voiceConfig: VoiceConfig = VoiceConfig(),
         primaryActionTitle: String = "插入正文",
         onReplaceAsset: ((_ oldAssetId: String, _ newBytes: Data, _ mime: String) -> String?)? = nil,
