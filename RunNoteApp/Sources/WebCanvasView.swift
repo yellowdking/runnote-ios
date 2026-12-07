@@ -427,9 +427,6 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
                   let dataUrl = dict["dataUrl"] as? String else {
                 return ["ok": false, "error": "无效图片"]
             }
-            guard vm.config.ocr.configured else {
-                return ["ok": false, "error": "请先配置识别服务"]
-            }
             guard let commaIdx = dataUrl.firstIndex(of: ","),
                   let imgData = Data(base64Encoded: String(dataUrl[dataUrl.index(after: commaIdx)...])) else {
                 return ["ok": false, "error": "图片解码失败"]
@@ -1220,10 +1217,6 @@ public struct WebCanvasEditorScreen: View {
 
     private func runCanvasOcr() {
         let ocrCfg = viewModel.config.ocr
-        guard ocrCfg.configured else {
-            viewModel.showToast("请先在设置中填写识别服务地址")
-            return
-        }
         guard !canvasOcrBusy else { return }
         canvasOcrBusy = true
         Task {
