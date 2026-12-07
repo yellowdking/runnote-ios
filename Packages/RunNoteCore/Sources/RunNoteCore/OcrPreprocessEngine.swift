@@ -249,8 +249,59 @@ public enum OcrPreprocessEngine {
 
     // MARK: - 1. Lossless Direct `CGImageSource` Decoding, Dark-Mode Inversion & Shadow Contrast Enhancement
 
+    /// Computes a fast downsampled (`<= 256px`) grayscale gradient text-edge energy score (`mean(|dx| + |dy|)`)
+    /// so multi-frame animated GIFs automatically select a sharp text-bearing frame instead of a blank/fade-in frame 0.
+    public static func computeCGImageTextEdgeEnergy(_ cgImage: CGImage) -> Double {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW >= 2, srcH >= 2 else { return 0.0 }
+
+        let maxDim = 256
+        let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+        let dstW = max(2, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(2, Int((Double(srcH) * scale).rounded()))
+
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        var gray = [UInt8](repeating: 128, count: dstW * dstH)
+        let drewOk: Bool = gray.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: dstW,
+                      height: dstH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: dstW,
+                      space: graySpace,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.setFillColor(gray: 0.5, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            ctx.interpolationQuality = .medium
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            return true
+        }
+        guard drewOk else { return 0.0 }
+
+        var totalGrad: Int64 = 0
+        for y in 0..<(dstH - 1) {
+            let rowOff = y * dstW
+            let nextRowOff = (y + 1) * dstW
+            for x in 0..<(dstW - 1) {
+                let center = Int(gray[rowOff + x])
+                let dx = abs(Int(gray[rowOff + x + 1]) - center)
+                let dy = abs(Int(gray[nextRowOff + x]) - center)
+                totalGrad += Int64(dx + dy)
+            }
+        }
+        let pairCount = max(1, (dstW - 1) * (dstH - 1))
+        return Double(totalGrad) / Double(pairCount)
+    }
+
     /// Decodes raw image bytes directly into an EXIF-oriented `sRGB` `CGImage` without any intermediate JPEG re-encoding,
-    /// applying transparent light-ink inversion, dark-mode UI auto-inversion, and shadowed document contrast normalization.
+    /// selecting the sharpest sampled frame for multi-frame animated GIFs and applying transparent light-ink inversion,
+    /// dark-mode UI auto-inversion, and shadowed document contrast normalization.
     public static func decodeAndNormalizeImage(
         _ imageData: Data,
         enhanceLowContrast: Bool = true
@@ -260,16 +311,46 @@ public enum OcrPreprocessEngine {
         }
         return try autoreleasepool {
             let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-            guard let source = CGImageSourceCreateWithData(imageData as CFData, srcOpts as CFDictionary),
-                  let rawCG = CGImageSourceCreateImageAtIndex(source, 0, srcOpts as CFDictionary),
-                  rawCG.width > 0,
-                  rawCG.height > 0 else {
+            guard let source = CGImageSourceCreateWithData(imageData as CFData, srcOpts as CFDictionary) else {
                 throw VaultError.invalidArgument("图片数据无效")
             }
-            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let totalCount = CGImageSourceGetCount(source)
+            guard totalCount > 0,
+                  let firstCG = CGImageSourceCreateImageAtIndex(source, 0, srcOpts as CFDictionary),
+                  firstCG.width > 0,
+                  firstCG.height > 0 else {
+                throw VaultError.invalidArgument("图片数据无效")
+            }
+
+            var selectedIndex = 0
+            var selectedCG = firstCG
+            if totalCount > 1 {
+                let rawCandidates = [0, totalCount / 4, totalCount / 2, (3 * totalCount) / 4, totalCount - 1]
+                var sampleIndices: [Int] = []
+                for idx in rawCandidates where idx >= 0 && idx < totalCount && !sampleIndices.contains(idx) {
+                    sampleIndices.append(idx)
+                }
+                let minPixels = max(1, (firstCG.width * firstCG.height) / 2)
+                var bestEnergy = computeCGImageTextEdgeEnergy(firstCG)
+                for idx in sampleIndices where idx != 0 {
+                    if let candCG = CGImageSourceCreateImageAtIndex(source, idx, srcOpts as CFDictionary),
+                       candCG.width > 0,
+                       candCG.height > 0,
+                       (candCG.width * candCG.height) >= minPixels {
+                        let energy = computeCGImageTextEdgeEnergy(candCG)
+                        if energy > bestEnergy + 1e-6 {
+                            bestEnergy = energy
+                            selectedIndex = idx
+                            selectedCG = candCG
+                        }
+                    }
+                }
+            }
+
+            let props = CGImageSourceCopyPropertiesAtIndex(source, selectedIndex, nil) as? [CFString: Any]
             let exifOrientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
             return try normalizeCGImageForOcr(
-                rawCG,
+                selectedCG,
                 exifOrientation: exifOrientation,
                 enhanceLowContrast: enhanceLowContrast
             )
