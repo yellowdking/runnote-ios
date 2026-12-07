@@ -1039,7 +1039,7 @@ public enum OcrPreprocessEngine {
 
             // 4b. Fine-angle deskew (`0.8° <= |angle| <= 18.0°`)
             if enableDeskew && min(workCG.width, workCG.height) >= 80 {
-                var skewRad = estimateVisionBaselineSkewRadians(
+                var skewRad: Double = estimateVisionBaselineSkewRadians(
                     observations: obs,
                     imageWidth: Double(prep.paddedWidth),
                     imageHeight: Double(prep.paddedHeight)
@@ -1066,7 +1066,7 @@ public enum OcrPreprocessEngine {
             return OcrExtractionOutput(
                 uprightCGImage: workCG,
                 lines: ordered.lines,
-                boxes: ordered.lines.map(\.layoutBox),
+                boxes: ordered.lines.map { $0.layoutBox },
                 orderedText: ordered.text,
                 appliedCoarseRotationDegrees: appliedCoarseDeg,
                 appliedDeskewDegrees: appliedDeskewDeg
@@ -1177,7 +1177,7 @@ public enum OcrPreprocessEngine {
             return OcrExtractionOutput(
                 uprightCGImage: workCG,
                 lines: ordered.lines,
-                boxes: ordered.lines.map(\.layoutBox),
+                boxes: ordered.lines.map { $0.layoutBox },
                 orderedText: ordered.text,
                 appliedCoarseRotationDegrees: appliedCoarseDeg,
                 appliedDeskewDegrees: 0.0
@@ -1919,7 +1919,7 @@ public enum OcrPreprocessEngine {
     private static func performVisionTextRecognition(
         on cgImage: CGImage,
         orientation: CGImagePropertyOrientation = .up
-    ) throws -> [VNRecognizeTextObservation] {
+    ) throws -> [VNRecognizedTextObservation] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
@@ -1932,7 +1932,7 @@ public enum OcrPreprocessEngine {
         return request.results ?? []
     }
 
-    private static func needsCoarseOrientationProbe(_ observations: [VNRecognizeTextObservation]) -> Bool {
+    private static func needsCoarseOrientationProbe(_ observations: [VNRecognizedTextObservation]) -> Bool {
         guard !observations.isEmpty else { return true }
         var confSum = 0.0
         var validCount = 0
@@ -1960,7 +1960,7 @@ public enum OcrPreprocessEngine {
         return false
     }
 
-    private static func scoreVisionObservations(_ observations: [VNRecognizeTextObservation]) -> (score: Double, avgConf: Double) {
+    private static func scoreVisionObservations(_ observations: [VNRecognizedTextObservation]) -> (score: Double, avgConf: Double) {
         var totalScore = 0.0
         var confSum = 0.0
         var validCount = 0
@@ -1991,7 +1991,7 @@ public enum OcrPreprocessEngine {
 
     private static func probeBestClockwiseRotation(
         on workCG: CGImage,
-        baselineObservations: [VNRecognizeTextObservation]
+        baselineObservations: [VNRecognizedTextObservation]
     ) -> Int? {
         guard let probeBase = extractCenterProbeCGImage(workCG, maxSide: 1280) else {
             return nil
@@ -2034,7 +2034,7 @@ public enum OcrPreprocessEngine {
     }
 
     private static func estimateVisionBaselineSkewRadians(
-        observations: [VNRecognizeTextObservation],
+        observations: [VNRecognizedTextObservation],
         imageWidth: Double,
         imageHeight: Double
     ) -> Double {
@@ -2080,7 +2080,7 @@ public enum OcrPreprocessEngine {
     }
 
     private static func mapVisionObservationsToLines(
-        _ observations: [VNRecognizeTextObservation],
+        _ observations: [VNRecognizedTextObservation],
         prepared: OcrPreparedSlice
     ) -> [OcrRecognizedLine] {
         var out: [OcrRecognizedLine] = []
