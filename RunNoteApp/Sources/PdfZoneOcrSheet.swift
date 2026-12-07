@@ -69,7 +69,7 @@ struct PdfZoneOcrSheet: View {
 
     init(
         session: ScopedPdfDocument,
-        ocrConfig: OcrConfig,
+        ocrConfig: OcrConfig = OcrConfig(),
         onCompleted: @escaping (_ result: MultiZoneRecognizeResult, _ enabledZoneKeys: [String]) -> Void
     ) {
         self.session = session
