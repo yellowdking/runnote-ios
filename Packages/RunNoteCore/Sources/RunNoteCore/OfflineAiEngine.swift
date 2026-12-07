@@ -46,11 +46,26 @@ public final class OfflineAiEngine: @unchecked Sendable {
         #endif
     }
 
-    // MARK: - 1. On-Device Offline OCR (ImageIO + Vision)
+    // MARK: - 1. On-Device Offline OCR (ImageIO + Vision + Layout Table/Formula Engine)
 
-    public func recognizeImageData(_ imageData: Data) throws -> OcrResult {
+    public func recognizeImageLayoutData(_ imageData: Data) throws -> OcrLayoutResult {
         guard !imageData.isEmpty else {
             throw VaultError.invalidArgument("图片数据无效")
+        }
+        return try ocrQueue.sync {
+            try OcrLayoutEngine.recognizeLayout(imageData: imageData)
+        }
+    }
+
+    public func recognizeImageData(_ imageData: Data, format: String = "text") throws -> OcrResult {
+        guard !imageData.isEmpty else {
+            throw VaultError.invalidArgument("图片数据无效")
+        }
+        let cleanFmt = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanFmt == "markdown" || cleanFmt == "md" || cleanFmt == "table" {
+            let layout = try recognizeImageLayoutData(imageData)
+            let chosen = layout.markdown.isEmpty ? layout.plainText : layout.markdown
+            return OcrResult(ok: true, text: chosen, elapsedMs: layout.elapsedMs)
         }
         return try ocrQueue.sync {
             try performRecognizeImageData(imageData)
@@ -234,23 +249,27 @@ public final class OfflineAiEngine: @unchecked Sendable {
     }
     #endif
 
-    // MARK: - 2. On-Device Offline Mandarin ASR (Speech Framework)
+    // MARK: - 2. On-Device Multilingual Offline ASR + Speaker Diarization (Speech Framework + Accelerate)
+
+    public static let supportedAsrLanguages: [(key: String, label: String)] = [
+        ("auto", "自动"),
+        ("zh-CN", "普通话"),
+        ("yue-CN", "粤语"),
+        ("en-US", "英语"),
+        ("ja-JP", "日语"),
+        ("ko-KR", "韩语"),
+    ]
 
     public func transcribeAudioData(
         _ audioData: Data,
         fileExtension: String = "m4a",
-        language: String = "zh-CN"
+        language: String = "zh-CN",
+        diarize: Bool = true
     ) async throws -> VoiceTranscribeResult {
         guard !audioData.isEmpty else {
             return VoiceTranscribeResult(ok: false, error: "录音数据为空", code: "EMPTY")
         }
         try Task.checkCancellation()
-
-        #if canImport(Speech)
-        let authStatus = await Self.resolveSpeechAuthorization()
-        guard authStatus == .authorized else {
-            return VoiceTranscribeResult(ok: false, error: "请在系统设置开启语音识别权限", code: "SPEECH_AUTH_DENIED")
-        }
 
         let safeExt = Self.sanitizeFileExtension(fileExtension)
         let tempURL = FileManager.default.temporaryDirectory
@@ -259,14 +278,112 @@ public final class OfflineAiEngine: @unchecked Sendable {
             try? FileManager.default.removeItem(at: tempURL)
         }
         try audioData.write(to: tempURL, options: .atomic)
+        return try await transcribeMediaURL(tempURL, language: language, diarize: diarize)
+    }
 
-        let localeId = Self.resolveSpeechLocaleIdentifier(language)
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId))
-            ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) else {
+    public func transcribeMediaURL(
+        _ mediaURL: URL,
+        language: String = "auto",
+        diarize: Bool = true
+    ) async throws -> VoiceTranscribeResult {
+        try Task.checkCancellation()
+
+        #if canImport(Speech)
+        let authStatus = await Self.resolveSpeechAuthorization()
+        guard authStatus == .authorized else {
+            return VoiceTranscribeResult(ok: false, error: "请在系统设置开启语音识别权限", code: "SPEECH_AUTH_DENIED")
+        }
+
+        let candidateLocales = Self.resolveCandidateSpeechLocales(language)
+        var recognizers: [SFSpeechRecognizer] = []
+        var seenLocaleIds = Set<String>()
+        for locId in candidateLocales {
+            if let rec = SFSpeechRecognizer(locale: Locale(identifier: locId)),
+               rec.isAvailable,
+               seenLocaleIds.insert(rec.locale.identifier).inserted {
+                recognizers.append(rec)
+            }
+        }
+        if recognizers.isEmpty {
+            for fallbackId in ["zh-CN", "en-US"] {
+                if let rec = SFSpeechRecognizer(locale: Locale(identifier: fallbackId)),
+                   seenLocaleIds.insert(rec.locale.identifier).inserted {
+                    recognizers.append(rec)
+                }
+            }
+        }
+        guard !recognizers.isEmpty else {
             return VoiceTranscribeResult(ok: false, error: "语音识别不可用", code: "UNAVAILABLE")
         }
 
-        let request = SFSpeechURLRecognitionRequest(url: tempURL)
+        var chosenTranscription: SFTranscription?
+        for (idx, recognizer) in recognizers.enumerated() {
+            try Task.checkCancellation()
+            do {
+                let candidate = try await Self.runSingleRecognizer(recognizer, url: mediaURL)
+                let trimmed = candidate.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty || !candidate.segments.isEmpty {
+                    chosenTranscription = candidate
+                    break
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if idx == recognizers.count - 1 {
+                    return VoiceTranscribeResult(ok: false, error: "未识别到语音内容", code: "ASR_FAILED")
+                }
+            }
+        }
+
+        guard let transcription = chosenTranscription else {
+            return VoiceTranscribeResult(ok: false, error: "未识别到语音内容", code: "EMPTY_SPEECH")
+        }
+
+        let fullText = transcription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTokens: [(substring: String, timestamp: TimeInterval, duration: TimeInterval)] =
+            transcription.segments.map { ($0.substring, $0.timestamp, $0.duration) }
+        var grouped = Self.groupSpeechSegments(rawTokens, fallbackText: fullText)
+        let maxEndMs = grouped.last?.endMs ?? 0
+        let durationSec = Double(maxEndMs) / 1000.0
+
+        if fullText.isEmpty && grouped.isEmpty {
+            return VoiceTranscribeResult(ok: false, error: "未识别到语音内容", code: "EMPTY_SPEECH")
+        }
+
+        let baseText = fullText.isEmpty
+            ? grouped.map(\.text).joined(separator: " ")
+            : fullText
+
+        if diarize && !grouped.isEmpty {
+            #if canImport(AVFoundation)
+            if let mono16k = try? OfflineVoicePlusEngine.decodeAudioURLToMono16k(mediaURL), !mono16k.isEmpty {
+                grouped = OfflineVoicePlusEngine.assignSpeakersToSegments(
+                    segments: grouped,
+                    samples: mono16k,
+                    sampleRate: OfflineVoicePlusEngine.targetSampleRate
+                )
+            }
+            #endif
+        }
+
+        let resolvedText = diarize
+            ? OfflineVoicePlusEngine.formatTranscriptWithSpeakers(grouped, fallbackText: baseText)
+            : baseText
+
+        return VoiceTranscribeResult(
+            ok: true,
+            text: resolvedText,
+            segments: grouped,
+            durationSec: durationSec
+        )
+        #else
+        return VoiceTranscribeResult(ok: false, error: "当前设备不支持", code: "UNSUPPORTED")
+        #endif
+    }
+
+    #if canImport(Speech)
+    private static func runSingleRecognizer(_ recognizer: SFSpeechRecognizer, url: URL) async throws -> SFTranscription {
+        let request = SFSpeechURLRecognitionRequest(url: url)
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
         if recognizer.supportsOnDeviceRecognition {
@@ -314,65 +431,36 @@ public final class OfflineAiEngine: @unchecked Sendable {
         }
 
         let stateBox = RecognitionStateBox()
-
-        do {
-            let transcription: SFTranscription = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let recTask = recognizer.recognitionTask(with: request) { result, error in
-                        if let best = result?.bestTranscription {
-                            stateBox.updateLatest(best)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let recTask = recognizer.recognitionTask(with: request) { result, error in
+                    if let best = result?.bestTranscription {
+                        stateBox.updateLatest(best)
+                    }
+                    if let result, result.isFinal {
+                        if stateBox.claimResume() {
+                            continuation.resume(returning: result.bestTranscription)
                         }
-                        if let result, result.isFinal {
-                            if stateBox.claimResume() {
-                                continuation.resume(returning: result.bestTranscription)
-                            }
-                            return
-                        }
-                        if let error {
-                            if stateBox.claimResume() {
-                                if let partial = stateBox.takeLatest(),
-                                   !partial.formattedString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    continuation.resume(returning: partial)
-                                } else {
-                                    continuation.resume(throwing: error)
-                                }
+                        return
+                    }
+                    if let error {
+                        if stateBox.claimResume() {
+                            if let partial = stateBox.takeLatest(),
+                               !partial.formattedString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                continuation.resume(returning: partial)
+                            } else {
+                                continuation.resume(throwing: error)
                             }
                         }
                     }
-                    stateBox.setTask(recTask)
                 }
-            } onCancel: {
-                stateBox.cancel()
+                stateBox.setTask(recTask)
             }
-
-            let fullText = transcription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawTokens: [(substring: String, timestamp: TimeInterval, duration: TimeInterval)] =
-                transcription.segments.map { ($0.substring, $0.timestamp, $0.duration) }
-            let grouped = Self.groupSpeechSegments(rawTokens, fallbackText: fullText)
-            let maxEndMs = grouped.last?.endMs ?? 0
-            let durationSec = Double(maxEndMs) / 1000.0
-
-            if fullText.isEmpty && grouped.isEmpty {
-                return VoiceTranscribeResult(ok: false, error: "未识别到语音内容", code: "EMPTY_SPEECH")
-            }
-            let resolvedText = fullText.isEmpty
-                ? grouped.map(\.text).joined(separator: " ")
-                : fullText
-            return VoiceTranscribeResult(
-                ok: true,
-                text: resolvedText,
-                segments: grouped,
-                durationSec: durationSec
-            )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return VoiceTranscribeResult(ok: false, error: "未识别到语音内容", code: "ASR_FAILED")
+        } onCancel: {
+            stateBox.cancel()
         }
-        #else
-        return VoiceTranscribeResult(ok: false, error: "当前设备不支持", code: "UNSUPPORTED")
-        #endif
     }
+    #endif
 
     #if canImport(Speech)
     private static func resolveSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
@@ -558,6 +646,142 @@ public final class OfflineAiEngine: @unchecked Sendable {
         }
     }
 
+    // MARK: - 4. Local Read-Aloud Sentence & Language Segmentation (`v4.3.0`)
+
+    public struct ReadAloudUtteranceItem: Sendable, Equatable {
+        public var text: String
+        public var bcp47Language: String
+
+        public init(text: String, bcp47Language: String) {
+            self.text = text
+            self.bcp47Language = bcp47Language
+        }
+    }
+
+    public func buildReadAloudUtterances(for note: Note) -> [ReadAloudUtteranceItem] {
+        var chunks: [String] = []
+        let cleanTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty {
+            chunks.append(cleanTitle)
+        }
+
+        switch note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "voice":
+            let vData = parseVoiceNoteContent(note.content)
+            if !vData.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chunks.append(vData.transcript)
+            }
+            if !vData.summaryNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chunks.append(vData.summaryNote)
+            }
+        case "text":
+            let sanitized = NoteCodec.sanitizeTextNoteContent(note.content)
+            let md = sanitized["markdown"]?.stringValue ?? ""
+            let html = sanitized["html"]?.stringValue ?? ""
+            let rawMd = !md.isEmpty ? md : NoteCodec.htmlToMarkdown(html)
+            let cleanedBody = Self.cleanMarkdownForSpeech(rawMd)
+            if !cleanedBody.isEmpty {
+                chunks.append(cleanedBody)
+            }
+            for vc in parseTextVoiceClips(sanitized) where !vc.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chunks.append(vc.transcript)
+            }
+            for vid in parseTextVideoAttachments(sanitized) where !vid.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chunks.append(vid.transcript)
+            }
+        default:
+            let (searchText, excerpt) = NoteCodec.extractSearchAndExcerpt(note)
+            let body = !searchText.isEmpty ? searchText : excerpt
+            if !body.isEmpty {
+                chunks.append(body)
+            }
+        }
+
+        return splitReadAloudUtterances(chunks.joined(separator: "\n"))
+    }
+
+    public func splitReadAloudUtterances(_ rawText: String) -> [ReadAloudUtteranceItem] {
+        let cleaned = Self.cleanMarkdownForSpeech(rawText)
+        guard !cleaned.isEmpty else { return [] }
+
+        let sentenceEnders = Set<Character>("。！？；.!?;:\n")
+        var sentences: [String] = []
+        var buf = ""
+
+        for ch in cleaned {
+            if ch == "\n" {
+                let s = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { sentences.append(s) }
+                buf = ""
+                continue
+            }
+            buf.append(ch)
+            if sentenceEnders.contains(ch) || buf.count >= 140 {
+                let s = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { sentences.append(s) }
+                buf = ""
+            }
+        }
+        let tail = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            sentences.append(tail)
+        }
+
+        return sentences.map { sentence in
+            let langShort = detectSourceLanguage(sentence, targetLang: "")
+            let bcp47: String
+            switch langShort {
+            case "en": bcp47 = "en-US"
+            case "ja": bcp47 = "ja-JP"
+            case "ko": bcp47 = "ko-KR"
+            default: bcp47 = "zh-CN"
+            }
+            return ReadAloudUtteranceItem(text: sentence, bcp47Language: bcp47)
+        }
+    }
+
+    internal static func cleanMarkdownForSpeech(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        // Strip inline media blocks `![...](asset|voice|doc|video://...)`
+        text = text.replacingOccurrences(
+            of: "!\\[[^\\]]*\\]\\((?:asset|voice|doc|video)://[^\\)]+\\)",
+            with: " ",
+            options: .regularExpression
+        )
+        // Unwrap wiki-links `[[id|Title]]` -> `Title`, `[[Title]]` -> `Title`
+        text = text.replacingOccurrences(
+            of: "\\[\\[(?:[^\\[\\]\\|]+\\|)?([^\\[\\]]+)\\]\\]",
+            with: "$1",
+            options: .regularExpression
+        )
+        // Strip GFM table delimiter lines `| --- | --- |`
+        var keptLines: [String] = []
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") { continue }
+            if NoteCodec.parseGfmTableAlignments(trimmed) != nil { continue }
+            var ln = trimmed
+            while ln.hasPrefix("#") { ln.removeFirst() }
+            if ln.hasPrefix("- [ ] ") || ln.lowercased().hasPrefix("- [x] ") {
+                ln = String(ln.dropFirst(6))
+            } else if ln.hasPrefix("- ") || ln.hasPrefix("* ") || ln.hasPrefix("> ") {
+                ln = String(ln.dropFirst(2))
+            }
+            ln = ln
+                .replacingOccurrences(of: "$$", with: " ")
+                .replacingOccurrences(of: "$", with: " ")
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "==", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .replacingOccurrences(of: "|", with: "，")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ln.isEmpty {
+                keptLines.append(ln)
+            }
+        }
+        return keptLines.joined(separator: "\n")
+    }
+
     // MARK: - Internal String & Script Utilities
 
     private struct ScriptCounts {
@@ -604,21 +828,47 @@ public final class OfflineAiEngine: @unchecked Sendable {
         return lower
     }
 
+    internal static func resolveCandidateSpeechLocales(_ raw: String) -> [String] {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "auto" || lower.isEmpty {
+            var order: [String] = []
+            if let sysFirst = Locale.preferredLanguages.first {
+                let mappedSys = resolveSpeechLocaleIdentifier(sysFirst)
+                if !mappedSys.isEmpty { order.append(mappedSys) }
+            }
+            for item in ["zh-CN", "en-US", "yue-CN", "zh-HK", "ja-JP", "ko-KR"] where !order.contains(item) {
+                order.append(item)
+            }
+            return order
+        }
+        if lower == "yue" || lower == "yue-cn" || lower == "yue_cn" || lower == "zh-hk" || lower == "zh_hk" {
+            return ["yue-CN", "zh-HK", "zh-TW"]
+        }
+        let primary = resolveSpeechLocaleIdentifier(raw)
+        return [primary, "zh-CN", "en-US"]
+    }
+
     private static func resolveSpeechLocaleIdentifier(_ raw: String) -> String {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.isEmpty || lower == "zh" || lower == "zh-cn" || lower == "zh_cn" || lower == "zh-hans" {
+        if lower.isEmpty || lower == "zh" || lower == "zh-cn" || lower == "zh_cn" || lower.hasPrefix("zh-hans") {
             return "zh-CN"
         }
-        if lower == "zh-tw" || lower == "zh_tw" || lower == "zh-hk" || lower == "zh-hant" {
+        if lower == "yue" || lower == "yue-cn" || lower == "yue_cn" {
+            return "yue-CN"
+        }
+        if lower == "zh-hk" || lower == "zh_hk" {
+            return "zh-HK"
+        }
+        if lower == "zh-tw" || lower == "zh_tw" || lower.hasPrefix("zh-hant") {
             return "zh-TW"
         }
-        if lower == "en" || lower == "en-us" || lower == "en_us" {
+        if lower == "en" || lower.hasPrefix("en-") || lower.hasPrefix("en_") {
             return "en-US"
         }
-        if lower == "ja" || lower == "ja-jp" || lower == "ja_jp" {
+        if lower == "ja" || lower.hasPrefix("ja-") || lower.hasPrefix("ja_") {
             return "ja-JP"
         }
-        if lower == "ko" || lower == "ko-kr" || lower == "ko_kr" {
+        if lower == "ko" || lower.hasPrefix("ko-") || lower.hasPrefix("ko_") {
             return "ko-KR"
         }
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)

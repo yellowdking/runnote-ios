@@ -883,6 +883,249 @@ public struct LinkedDiagramEmbed: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+// MARK: - Transcript Segment (with Speaker Diarization Label) & Inline Video Attachment Models (`v4.3.0`)
+
+public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(startMs)-\(endMs)-\(speaker)-\(text.prefix(12))" }
+    public var startMs: Int64
+    public var endMs: Int64
+    public var text: String
+    public var speaker: String
+
+    public init(startMs: Int64 = 0, endMs: Int64 = 0, text: String = "", speaker: String = "") {
+        self.startMs = max(0, startMs)
+        self.endMs = max(self.startMs, endMs)
+        self.text = text
+        self.speaker = speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case startMs, endMs, text, speaker
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let st = max(0, (try? c.decodeIfPresent(Int64.self, forKey: .startMs)) ?? 0)
+        let ed = max(st, (try? c.decodeIfPresent(Int64.self, forKey: .endMs)) ?? st)
+        self.startMs = st
+        self.endMs = ed
+        self.text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+        self.speaker = ((try? c.decodeIfPresent(String.self, forKey: .speaker)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(startMs, forKey: .startMs)
+        try c.encode(endMs, forKey: .endMs)
+        try c.encode(text, forKey: .text)
+        if !speaker.isEmpty {
+            try c.encode(speaker, forKey: .speaker)
+        }
+    }
+
+    public static func fromJSONValue(_ val: JSONValue) -> TranscriptSegment? {
+        guard let obj = val.objectValue else { return nil }
+        let txt = (obj["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !txt.isEmpty else { return nil }
+        let st = Int64(obj["startMs"]?.doubleValue ?? Double(obj["startMs"]?.intValue ?? 0))
+        let ed = Int64(obj["endMs"]?.doubleValue ?? Double(obj["endMs"]?.intValue ?? Int(st)))
+        let spk = (obj["speaker"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return TranscriptSegment(startMs: max(0, st), endMs: max(st, ed), text: txt, speaker: spk)
+    }
+
+    public func toJSONValue() -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "startMs": .int(startMs),
+            "endMs": .int(endMs),
+            "text": .string(text),
+        ]
+        let cleanSpk = speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSpk.isEmpty {
+            obj["speaker"] = .string(cleanSpk)
+        }
+        return .object(obj)
+    }
+}
+
+public struct VideoMarker: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var timeMs: Int64
+    public var text: String
+
+    public init(id: String = "", timeMs: Int64 = 0, text: String = "") {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = cleanId.isEmpty ? "vmk-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))" : cleanId
+        self.timeMs = max(0, timeMs)
+        self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, timeMs, text
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = ((try? c.decodeIfPresent(String.self, forKey: .id)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = rawId.isEmpty ? "vmk-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))" : rawId
+        self.timeMs = max(0, (try? c.decodeIfPresent(Int64.self, forKey: .timeMs)) ?? 0)
+        self.text = ((try? c.decodeIfPresent(String.self, forKey: .text)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func fromJSONValue(_ val: JSONValue) -> VideoMarker? {
+        guard let obj = val.objectValue else { return nil }
+        let txt = (obj["text"]?.stringValue ?? obj["label"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !txt.isEmpty else { return nil }
+        let rawId = (obj["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ts = Int64(obj["timeMs"]?.doubleValue ?? obj["timestampMs"]?.doubleValue ?? Double(obj["timeMs"]?.intValue ?? 0))
+        return VideoMarker(id: rawId, timeMs: max(0, ts), text: txt)
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object([
+            "id": .string(id),
+            "timeMs": .int(max(0, timeMs)),
+            "text": .string(text),
+        ])
+    }
+}
+
+public struct VideoAttachmentItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var assetId: String
+    public var posterAssetId: String
+    public var fileName: String
+    public var mime: String
+    public var durationMs: Int64
+    public var sizeBytes: Int64
+    public var markers: [VideoMarker]
+    public var transcript: String
+    public var segments: [TranscriptSegment]
+
+    public init(
+        id: String,
+        assetId: String = "",
+        posterAssetId: String = "",
+        fileName: String = "视频.mp4",
+        mime: String = "video/mp4",
+        durationMs: Int64 = 0,
+        sizeBytes: Int64 = 0,
+        markers: [VideoMarker] = [],
+        transcript: String = "",
+        segments: [TranscriptSegment] = []
+    ) {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = cleanId.isEmpty ? "vid-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))" : cleanId
+        self.assetId = assetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.posterAssetId = posterAssetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fileName = cleanName.isEmpty ? "视频.mp4" : cleanName
+        let cleanMime = mime.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.mime = cleanMime.isEmpty ? "video/mp4" : cleanMime
+        self.durationMs = max(0, durationMs)
+        self.sizeBytes = max(0, sizeBytes)
+        self.markers = markers.sorted { $0.timeMs < $1.timeMs }
+        self.transcript = transcript
+        self.segments = segments
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, assetId, posterAssetId, fileName, mime, durationMs, sizeBytes, markers, transcript, segments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        let aid = (try? c.decodeIfPresent(String.self, forKey: .assetId)) ?? ""
+        let pid = (try? c.decodeIfPresent(String.self, forKey: .posterAssetId)) ?? ""
+        let fname = (try? c.decodeIfPresent(String.self, forKey: .fileName)) ?? "视频.mp4"
+        let mm = (try? c.decodeIfPresent(String.self, forKey: .mime)) ?? "video/mp4"
+        let dur = (try? c.decodeIfPresent(Int64.self, forKey: .durationMs)) ?? 0
+        let sz = (try? c.decodeIfPresent(Int64.self, forKey: .sizeBytes)) ?? 0
+        let mks = (try? c.decodeIfPresent([VideoMarker].self, forKey: .markers)) ?? []
+        let tx = (try? c.decodeIfPresent(String.self, forKey: .transcript)) ?? ""
+        let segs = (try? c.decodeIfPresent([TranscriptSegment].self, forKey: .segments)) ?? []
+        self.init(
+            id: rawId,
+            assetId: aid,
+            posterAssetId: pid,
+            fileName: fname,
+            mime: mm,
+            durationMs: dur,
+            sizeBytes: sz,
+            markers: mks,
+            transcript: tx,
+            segments: segs
+        )
+    }
+
+    public static func fromJSONValue(_ val: JSONValue) -> VideoAttachmentItem? {
+        guard let obj = val.objectValue else { return nil }
+        let id = (obj["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let aid = (obj["assetId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !id.isEmpty, NoteCodec.isValidSafeId(id), NoteCodec.isValidAssetId(aid) else { return nil }
+        let rawPoster = (obj["posterAssetId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let posterAid = NoteCodec.isValidAssetId(rawPoster) ? rawPoster : ""
+        let rawName = (obj["fileName"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawMime = (obj["mime"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let dur = Int64(obj["durationMs"]?.doubleValue ?? Double(obj["durationMs"]?.intValue ?? 0))
+        let sz = obj["sizeBytes"]?.int64Value ?? 0
+        let mks = (obj["markers"]?.arrayValue ?? []).compactMap { VideoMarker.fromJSONValue($0) }.sorted { $0.timeMs < $1.timeMs }
+        let tx = obj["transcript"]?.stringValue ?? ""
+        let segs = (obj["segments"]?.arrayValue ?? []).compactMap { TranscriptSegment.fromJSONValue($0) }
+        return VideoAttachmentItem(
+            id: id,
+            assetId: aid,
+            posterAssetId: posterAid,
+            fileName: rawName.isEmpty ? "视频.mp4" : rawName,
+            mime: rawMime.isEmpty ? "video/mp4" : rawMime,
+            durationMs: max(0, dur),
+            sizeBytes: max(0, sz),
+            markers: mks,
+            transcript: tx,
+            segments: segs
+        )
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object(encodeVideoAttachmentJson(self))
+    }
+}
+
+public func parseTextVideoAttachments(_ content: [String: JSONValue]) -> [VideoAttachmentItem] {
+    guard let arr = content["videoAttachments"]?.arrayValue else { return [] }
+    return arr.compactMap { VideoAttachmentItem.fromJSONValue($0) }
+}
+
+public func encodeVideoAttachmentJson(_ item: VideoAttachmentItem) -> [String: JSONValue] {
+    var obj: [String: JSONValue] = [
+        "id": .string(item.id),
+        "assetId": .string(item.assetId.lowercased()),
+        "fileName": .string(item.fileName),
+        "mime": .string(item.mime),
+        "durationMs": .int(max(0, item.durationMs)),
+        "sizeBytes": .int(max(0, item.sizeBytes)),
+    ]
+    let cleanPoster = item.posterAssetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if NoteCodec.isValidAssetId(cleanPoster) {
+        obj["posterAssetId"] = .string(cleanPoster)
+    }
+    let sortedMarkers = item.markers.sorted { $0.timeMs < $1.timeMs }
+    if !sortedMarkers.isEmpty {
+        obj["markers"] = .array(sortedMarkers.map { $0.toJSONValue() })
+    }
+    if !item.transcript.isEmpty {
+        obj["transcript"] = .string(item.transcript)
+    }
+    if !item.segments.isEmpty {
+        obj["segments"] = .array(item.segments.map { $0.toJSONValue() })
+    }
+    return obj
+}
+
 // MARK: - Internal Vault Manifest (Dual KDF: Argon2id + PBKDF2-SHA256)
 
 internal struct KdfParams: Codable, Sendable, Equatable {
