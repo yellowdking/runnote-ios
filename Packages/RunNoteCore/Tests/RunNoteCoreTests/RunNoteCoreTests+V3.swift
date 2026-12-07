@@ -91,7 +91,7 @@ extension RunNoteCoreTests {
         XCTAssertTrue(NoteCodec.extractTextEmbeds(content: realDiagramContent, markdown: "正文").isEmpty)
 
         // 10b. P0 `LanScanner.parseHttpBanner` Unicode case-folding `String.Index` safety (`İ` 2B -> combining-dot 3B)
-        let trickyHtml = tb64("SFRUUC8xLjEgMjAwIE9LDQpYLUJhbm5lcjogxLDEsMSwxLDEsMSwNCg0KPGh0bWw+PGhlYWQ+PFRJVExFIGxhbmc9InRyIj5PcGVuV3J0IOe9keWFs8SxLDE8L1RJVExFPjwvaGVhZD48L2h0bWw+")
+        let trickyHtml = tb64("SFRUUC8xLjEgMjAwIE9LDQpYLUJhbm5lcjogxLDEsMSwxLDEsMSwDQoNCjxodG1sPjxoZWFkPjxUSVRMRSBsYW5nPSJ0ciI+T3BlbldydCDnvZHlhbMgxLAxPC9USVRMRT48L2hlYWQ+PC9odG1sPg==")
         let parsedBanner = LanScanner.parseHttpBanner(trickyHtml)
         XCTAssertEqual(parsedBanner.title, "OpenWrt 网关 İ1")
         XCTAssertEqual(parsedBanner.vendor, "OpenWrt")
