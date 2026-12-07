@@ -436,6 +436,31 @@ public enum NoteCodec {
         return min(maxPct, max(20, clampedStart + delta))
     }
 
+    public static func computePinchLinearImageResizeDouble(
+        startPct: Double,
+        magnification: Double,
+        wrapMode: String = "none"
+    ) -> Double {
+        let maxPct: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
+        let clampedStart = min(maxPct, max(20.0, startPct.isFinite ? startPct : 100.0))
+        let safeMag = (magnification.isFinite && magnification > 0.0) ? magnification : 1.0
+        return min(maxPct, max(20.0, clampedStart * safeMag))
+    }
+
+    public static func computePinchLinearImageResizePercent(
+        startPct: Double,
+        magnification: Double,
+        wrapMode: String = "none"
+    ) -> Int {
+        Int(
+            computePinchLinearImageResizeDouble(
+                startPct: startPct,
+                magnification: magnification,
+                wrapMode: wrapMode
+            ).rounded()
+        )
+    }
+
     public static func formatImageAltMeta(_ baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none") -> String {
         let firstPart = String(baseAlt.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
             .replacingOccurrences(of: "]", with: "")
