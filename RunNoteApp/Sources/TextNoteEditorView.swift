@@ -2374,7 +2374,7 @@ public struct TextNoteEditorView: View {
             }
 
             let ocrCfg = viewModel.config.ocr
-            if saved.mime.lowercased() != "image/gif" && ocrCfg.autoIndex && ocrCfg.configured {
+            if saved.mime.lowercased() != "image/gif" && ocrCfg.autoIndex {
                 let noteId = currentNote.id
                 let vault = viewModel.vault
                 Task.detached(priority: .utility) {
@@ -2491,15 +2491,6 @@ public struct TextNoteEditorView: View {
         }
 
         let ocrCfg = viewModel.config.ocr
-        guard ocrCfg.configured else {
-            if case .cameraCapture = request.mode, secondaryToggleOn {
-                viewModel.showToast("已插入矫正图片")
-            } else {
-                viewModel.showToast("请先在设置中填写识别服务地址")
-            }
-            return
-        }
-
         ocrBusy = true
         Task {
             let isLong = OcrClient.isLongScreenshot(rectifiedJpeg)
@@ -2564,10 +2555,6 @@ public struct TextNoteEditorView: View {
 
     private func runOcr(assetIds: [String]) {
         let ocrCfg = viewModel.config.ocr
-        guard ocrCfg.configured else {
-            viewModel.showToast("请先在设置中填写识别服务地址")
-            return
-        }
         guard !assetIds.isEmpty, !ocrBusy else { return }
         ocrBusy = true
         let vault = viewModel.vault
@@ -2652,10 +2639,6 @@ public struct TextNoteEditorView: View {
 
     private func handleImportedOcrFile(url: URL) {
         let ocrCfg = viewModel.config.ocr
-        guard ocrCfg.configured else {
-            viewModel.showToast("请先在设置中填写识别服务地址")
-            return
-        }
         guard !ocrBusy else { return }
 
         // Route `.pdf` files directly into memory-mapped `ScopedPdfDocument` -> `PdfZoneOcrSheet`
@@ -2793,4 +2776,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
