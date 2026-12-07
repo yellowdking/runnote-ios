@@ -362,52 +362,80 @@ public enum OcrLayoutEngine {
 
         let grid = ruledGrid ?? OcrRuledGrid()
         let mergedSuperscriptBoxes = coalesceGeometricSuperscripts(nonEmpty)
-        let visualRows = OcrPreprocessEngine.orderLayoutRowsXYCut(mergedSuperscriptBoxes, ruledGrid: grid)
+        let columnBlocks = OcrPreprocessEngine.orderLayoutColumnBlocksXYCut(mergedSuperscriptBoxes, ruledGrid: grid)
 
-        // Merge intra-cell adjacent word tokens while keeping distinct table cells separate
-        let cellRows: [[OcrLayoutBox]] = visualRows.map { row in
-            mergeAdjacentTokensInRow(row, verticalLinesX: grid.verticalLinesX)
-        }
-
-        // Plain text output preserving CJK-aware intra-line joining and column gaps
-        let plainLines = cellRows.map { row in
-            OcrPreprocessEngine.joinLayoutRowSegments(row).trimmingCharacters(in: .whitespacesAndNewlines)
-        }.filter { !$0.isEmpty }
-        let plainText = plainLines.joined(separator: "\n")
-
-        // Identify contiguous multi-column table row spans
+        var plainParagraphs: [String] = []
         var mdBlocks: [String] = []
         var extractedTableMds: [String] = []
         var extractedTableHtmls: [String] = []
         var extractedFormulas: [String] = []
 
-        var rIdx = 0
-        while rIdx < cellRows.count {
-            if let tableSpan = tryExtractTableBlock(
-                rows: cellRows,
-                startRow: rIdx,
-                grid: grid
-            ) {
-                extractedTableMds.append(tableSpan.markdown)
-                extractedTableHtmls.append(tableSpan.html)
-                extractedFormulas.append(contentsOf: tableSpan.formulas)
-                mdBlocks.append(tableSpan.markdown)
-                rIdx = tableSpan.nextRowIndex
-                continue
+        for blockRows in columnBlocks {
+            // Merge intra-cell adjacent word tokens while keeping distinct table cells separate
+            let cellRows: [[OcrLayoutBox]] = blockRows.map { row in
+                mergeAdjacentTokensInRow(row, verticalLinesX: grid.verticalLinesX)
             }
 
-            let row = cellRows[rIdx]
-            let joinedRow = joinTokensNaturally(row.map(\.text))
-            let mathNormalized = normalizeLineWithMath(joinedRow)
-            if !mathNormalized.formulas.isEmpty {
-                extractedFormulas.append(contentsOf: mathNormalized.formulas)
+            // Per-column plain text reflow + proofreading
+            var plainVisualRows: [OcrSmartFormatter.VisualRow] = []
+            plainVisualRows.reserveCapacity(cellRows.count)
+            for row in cellRows {
+                let joined = OcrPreprocessEngine.joinLayoutRowSegments(row)
+                if let vr = OcrSmartFormatter.VisualRow.fromLayoutRow(row, joinedText: joined) {
+                    plainVisualRows.append(vr)
+                }
             }
-            if !mathNormalized.line.isEmpty {
-                mdBlocks.append(mathNormalized.line)
+            for p in OcrSmartFormatter.reflowVisualRows(plainVisualRows) where !p.isEmpty {
+                plainParagraphs.append(p)
             }
-            rIdx += 1
+
+            // Identify contiguous multi-column table row spans & reflow non-table prose per column
+            var pendingProseRows: [OcrSmartFormatter.VisualRow] = []
+            func flushPendingProse() {
+                guard !pendingProseRows.isEmpty else { return }
+                let reflowedProse = OcrSmartFormatter.reflowVisualRows(pendingProseRows)
+                pendingProseRows.removeAll(keepingCapacity: true)
+                for rawPara in reflowedProse {
+                    let mathNormalized = normalizeLineWithMath(rawPara)
+                    if !mathNormalized.formulas.isEmpty {
+                        extractedFormulas.append(contentsOf: mathNormalized.formulas)
+                    }
+                    let polished = OcrSmartFormatter.proofreadText(mathNormalized.line)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !polished.isEmpty {
+                        mdBlocks.append(polished)
+                    }
+                }
+            }
+
+            var rIdx = 0
+            while rIdx < cellRows.count {
+                if let tableSpan = tryExtractTableBlock(
+                    rows: cellRows,
+                    startRow: rIdx,
+                    grid: grid
+                ) {
+                    flushPendingProse()
+                    extractedTableMds.append(tableSpan.markdown)
+                    extractedTableHtmls.append(tableSpan.html)
+                    extractedFormulas.append(contentsOf: tableSpan.formulas)
+                    mdBlocks.append(tableSpan.markdown)
+                    rIdx = tableSpan.nextRowIndex
+                    continue
+                }
+
+                let row = cellRows[rIdx]
+                let joinedRow = joinTokensNaturally(row.map(\.text))
+                if let vr = OcrSmartFormatter.VisualRow.fromLayoutRow(row, joinedText: joinedRow) {
+                    pendingProseRows.append(vr)
+                }
+                rIdx += 1
+            }
+            flushPendingProse()
         }
 
+        let plainText = OcrSmartFormatter.proofreadText(plainParagraphs.joined(separator: "\n"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let finalMd = mdBlocks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return OcrLayoutResult(
             plainText: plainText,
@@ -592,7 +620,7 @@ public enum OcrLayoutEngine {
         guard activeCols.count >= 2 else { return nil }
 
         let prunedGrid: [[String]] = gridCells.map { row in
-            activeCols.map { row[$0] }
+            activeCols.map { OcrSmartFormatter.proofreadTableCell(row[$0]) }
         }
         let finalColCount = activeCols.count
 
