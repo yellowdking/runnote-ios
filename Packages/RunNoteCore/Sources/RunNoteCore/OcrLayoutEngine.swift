@@ -117,7 +117,10 @@ public enum OcrLayoutEngine {
             for idx in 0..<maxPages {
                 autoreleasepool {
                     guard let page = doc.page(at: idx),
-                          let cgImg = PdfZoneProcessor.renderUprightPageCGImage(page, maxEdge: 2200),
+                          let cgImg = PdfZoneProcessor.renderUprightPageCGImage(
+                              page,
+                              maxEdge: PdfZoneProcessor.defaultOcrRenderMaxEdge
+                          ),
                           let pageRes = try? recognizeCGImageLayout(cgImg, orientation: .up) else {
                         return
                     }
@@ -143,17 +146,12 @@ public enum OcrLayoutEngine {
             )
         }
 
-        // Normalize upright first so CGImage grid detector and Vision share identical top-left orientation
-        let normBytes = (try? ImageTranscoder.normalizeForOcr(imageData).0) ?? imageData
-        guard let src = CGImageSourceCreateWithData(normBytes as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            throw VaultError.invalidArgument("图片数据无效")
+        // Decode upright losslessly, run adaptive preprocessing, orientation/deskew & 2048/256 overlapped slicing
+        let extracted: OcrExtractionOutput = try autoreleasepool {
+            try OcrPreprocessEngine.extractFromImageData(imageData)
         }
-        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        let rawOrient = (props?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
-        let orient = CGImagePropertyOrientation(rawValue: rawOrient) ?? .up
-
-        var res = try recognizeCGImageLayout(cgImage, orientation: orient)
+        let grid = detectRuledGrid(in: extracted.uprightCGImage)
+        var res = reconstructLayout(from: extracted.boxes, ruledGrid: grid)
         res.elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
         return res
     }
@@ -164,27 +162,15 @@ public enum OcrLayoutEngine {
     ) throws -> OcrLayoutResult {
         #if canImport(Vision)
         let startNs = DispatchTime.now().uptimeNanoseconds
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-        request.automaticallyDetectsLanguage = true
-
-        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-        try handler.perform([request])
-
-        let observations = request.results ?? []
-        var boxes: [OcrLayoutBox] = []
-        boxes.reserveCapacity(observations.count)
-        for obs in observations {
-            guard let top = obs.topCandidates(1).first else { continue }
-            let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            boxes.append(OcrLayoutBox.fromVisionBoundingBox(text: trimmed, boundingBox: obs.boundingBox))
+        let extracted: OcrExtractionOutput = try autoreleasepool {
+            let pre = try OcrPreprocessEngine.normalizeCGImageForOcr(
+                cgImage,
+                exifOrientation: Int(orientation.rawValue)
+            )
+            return try OcrPreprocessEngine.extractFromPreprocessedCGImage(pre.cgImage)
         }
-
-        let grid = (orientation == .up) ? detectRuledGrid(in: cgImage) : OcrRuledGrid()
-        var layout = reconstructLayout(from: boxes, ruledGrid: grid)
+        let grid = detectRuledGrid(in: extracted.uprightCGImage)
+        var layout = reconstructLayout(from: extracted.boxes, ruledGrid: grid)
         layout.elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
         return layout
         #else
@@ -376,16 +362,16 @@ public enum OcrLayoutEngine {
 
         let grid = ruledGrid ?? OcrRuledGrid()
         let mergedSuperscriptBoxes = coalesceGeometricSuperscripts(nonEmpty)
-        let visualRows = groupIntoVisualRows(mergedSuperscriptBoxes, horizontalLinesY: grid.horizontalLinesY)
+        let visualRows = OcrPreprocessEngine.orderLayoutRowsXYCut(mergedSuperscriptBoxes, ruledGrid: grid)
 
         // Merge intra-cell adjacent word tokens while keeping distinct table cells separate
         let cellRows: [[OcrLayoutBox]] = visualRows.map { row in
             mergeAdjacentTokensInRow(row, verticalLinesX: grid.verticalLinesX)
         }
 
-        // Plain text output
+        // Plain text output preserving CJK-aware intra-line joining and column gaps
         let plainLines = cellRows.map { row in
-            row.map(\.text).joined(separator: "   ").trimmingCharacters(in: .whitespacesAndNewlines)
+            OcrPreprocessEngine.joinLayoutRowSegments(row).trimmingCharacters(in: .whitespacesAndNewlines)
         }.filter { !$0.isEmpty }
         let plainText = plainLines.joined(separator: "\n")
 
@@ -477,41 +463,6 @@ public enum OcrLayoutEngine {
             result.append(cur)
         }
         return result
-    }
-
-    private static func groupIntoVisualRows(
-        _ boxes: [OcrLayoutBox],
-        horizontalLinesY: [Double]
-    ) -> [[OcrLayoutBox]] {
-        let sorted = boxes.sorted { a, b in
-            if abs(a.midY - b.midY) > min(a.height, b.height) * 0.58 {
-                return a.midY < b.midY
-            }
-            return a.x < b.x
-        }
-
-        func hasRuledLineBetween(_ y1: Double, _ y2: Double) -> Bool {
-            let lo = min(y1, y2)
-            let hi = max(y1, y2)
-            guard hi - lo > 0.004 else { return false }
-            return horizontalLinesY.contains { $0 > lo + 0.002 && $0 < hi - 0.002 }
-        }
-
-        var rows: [[OcrLayoutBox]] = []
-        for box in sorted {
-            if let lastIdx = rows.indices.last {
-                let row = rows[lastIdx]
-                let avgMidY = row.reduce(0.0) { $0 + $1.midY } / Double(row.count)
-                let avgH = row.reduce(0.0) { $0 + $1.height } / Double(row.count)
-                let sameBand = abs(box.midY - avgMidY) <= max(box.height, avgH) * 0.58
-                if sameBand && !hasRuledLineBetween(avgMidY, box.midY) {
-                    rows[lastIdx].append(box)
-                    continue
-                }
-            }
-            rows.append([box])
-        }
-        return rows.map { $0.sorted { $0.x < $1.x } }
     }
 
     private static func mergeAdjacentTokensInRow(
