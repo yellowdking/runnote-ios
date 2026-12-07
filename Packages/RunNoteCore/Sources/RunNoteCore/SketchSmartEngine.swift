@@ -419,7 +419,7 @@ public enum SketchSmartEngine {
         var ocrText = ""
         if let pngData = renderSketchToPngData(content) {
             ocrText = (try? OfflineAiEngine.shared.recognizeImageData(pngData))?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                .text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
 
         if !collectedTextShapes.isEmpty {

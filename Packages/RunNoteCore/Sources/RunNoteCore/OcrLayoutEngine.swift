@@ -1105,7 +1105,8 @@ public enum OcrLayoutEngine {
             let inline = "$\(latex)$"
             return (inline, [inline])
         }
-        return normalizeLineWithMath(trimmed)
+        let res = normalizeLineWithMath(trimmed)
+        return (text: res.line, formulas: res.formulas)
     }
 
     // MARK: - Token Joiner
