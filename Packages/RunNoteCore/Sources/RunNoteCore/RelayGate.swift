@@ -1,6 +1,7 @@
+import CryptoKit
 import Foundation
 
-/// Unified relay mode normalization, default-block policy, passcode verification, and concise status labels (`v3.5.0`).
+/// Unified relay mode normalization, default-block policy, passcode verification, and concise status labels.
 public enum RelayGate {
     public static let modeOffline = "offline"
     public static let modeBuiltin = "builtin"
@@ -13,6 +14,8 @@ public enum RelayGate {
         modeBuiltinCn,
         modeCustom,
     ]
+
+    private static let cnRelayPassSha256 = "3653351a69ff17d6cc59561cc83999e5e727b8d65a900def8baf079d3a64328a"
 
     public static func normalizeMode(_ raw: String) -> String {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -40,7 +43,22 @@ public enum RelayGate {
     }
 
     public static func verifyPasscode(_ input: String) -> Bool {
-        OcrClient.verifyCnRelayPasscode(input)
+        let cand = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cand.isEmpty else { return false }
+        let digest = SHA256.hash(data: Data("runnote:cn-relay:\(cand)".utf8))
+        let chars = Array("0123456789abcdef".utf8)
+        var hexBytes = [UInt8](repeating: 0, count: 64)
+        for (i, b) in digest.enumerated() {
+            hexBytes[i * 2] = chars[Int(b >> 4)]
+            hexBytes[i * 2 + 1] = chars[Int(b & 0x0F)]
+        }
+        let expected = Array(cnRelayPassSha256.utf8)
+        guard hexBytes.count == expected.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(hexBytes, expected) {
+            diff |= (a ^ b)
+        }
+        return diff == 0
     }
 
     public static func statusLabel(mode: String, customEndpoint: String = "") -> String {
