@@ -1240,7 +1240,7 @@ public struct WebCanvasEditorScreen: View {
             let isLong = OcrClient.isLongScreenshot(pngData)
             let src = OcrSourceItem(data: pngData, mime: "image/png", isLongScreenshot: isLong)
             let res = await OcrClient.recognize(
-                imageBytes: imgDataShim(pngData),
+                imageBytes: pngData,
                 mime: "image/png",
                 config: ocrCfg,
                 format: "text"
