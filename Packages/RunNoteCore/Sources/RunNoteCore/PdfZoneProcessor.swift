@@ -126,6 +126,7 @@ public struct MultiZoneRecognizeResult: Sendable, Equatable, Codable {
 public enum PdfZoneProcessor {
     public static let maxPagesPerBatch: Int = 10
     public static let maxBatchBytes: Int = 9_961_472 // 9.5 MiB
+    public static let defaultOcrRenderMaxEdge: CGFloat = 2600
 
     public struct BatchSegment: Sendable, Equatable {
         public let firstOrigPage: Int
@@ -297,8 +298,10 @@ public enum PdfZoneProcessor {
         guard let cgDoc = openCGPDFDocumentSafely(url: url) else {
             return MultiZoneRecognizeResult(ok: false, error: "读取文件失败", code: "INVALID_PDF")
         }
+        let pdfDoc = PDFDocument(url: url)
         let out = await recognizeCGPDFDocumentLocally(
             cgDoc: cgDoc,
+            pdfDoc: pdfDoc,
             zones: zones,
             includeMarkdown: true,
             onProgress: onProgress
@@ -308,6 +311,7 @@ public enum PdfZoneProcessor {
 
     internal static func recognizeCGPDFDocumentLocally(
         cgDoc: CGPDFDocument,
+        pdfDoc: PDFDocument? = nil,
         zones: PdfZonesConfig,
         includeMarkdown: Bool = true,
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
@@ -353,11 +357,17 @@ public enum PdfZoneProcessor {
                 )
             }
 
-            // Render upright `CGImage` via CoreGraphics (`CGPDFPage`) and encode JPEG zone crops inside an `autoreleasepool`
-            // so full-page bitmaps are immediately reclaimed before running Vision recognition!
-            let pageCrops: (mCrop: Data?, hCrop: Data?, fCrop: Data?)? = autoreleasepool {
-                guard let cgPage = cgDoc.page(at: origPage),
-                      let pageCG = renderUprightCGPDFPage(cgPage, maxEdge: 2200) else {
+            // Check lossless vector PDF text fast-path for `"text"`-format zones, and render high-DPI (`2600px`) lossless `CGImage` crops
+            // inside an `autoreleasepool` only for zones requiring Vision / Markdown layout OCR!
+            let preparedZones: (
+                nativeMain: String?,
+                nativeHdr: String?,
+                nativeFtr: String?,
+                mCropCG: CGImage?,
+                hCropCG: CGImage?,
+                fCropCG: CGImage?
+            )? = autoreleasepool {
+                guard let cgPage = cgDoc.page(at: origPage) else {
                     return nil
                 }
                 let pageSize = uprightCGPDFPageSize(for: cgPage)
@@ -369,13 +379,61 @@ public enum PdfZoneProcessor {
                     return shouldMirror ? r.mirroredHorizontally() : r
                 }
 
-                let mCrop = effectiveRect(cleanMain).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
-                let hCrop = effectiveRect(cleanHeader).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
-                let fCrop = effectiveRect(cleanFooter).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
-                return (mCrop, hCrop, fCrop)
+                let effMain = effectiveRect(cleanMain)
+                let effHeader = effectiveRect(cleanHeader)
+                let effFooter = effectiveRect(cleanFooter)
+
+                var nativeMain: String?
+                var nativeHdr: String?
+                var nativeFtr: String?
+
+                if let pdfPage = pdfDoc?.page(at: origPage - 1) {
+                    if !includeMarkdown, let mRect = effMain,
+                       let extracted = OcrPreprocessEngine.extractCleanNativePdfZoneText(pdfPage, zone: mRect),
+                       !extracted.isEmpty {
+                        nativeMain = extracted
+                    }
+                    if let hRect = effHeader,
+                       let extracted = OcrPreprocessEngine.extractCleanNativePdfZoneText(pdfPage, zone: hRect),
+                       !extracted.isEmpty {
+                        nativeHdr = extracted
+                    }
+                    if let fRect = effFooter,
+                       let extracted = OcrPreprocessEngine.extractCleanNativePdfZoneText(pdfPage, zone: fRect),
+                       !extracted.isEmpty {
+                        nativeFtr = extracted
+                    }
+                }
+
+                let needsMainRaster = (effMain != nil && nativeMain == nil)
+                let needsHdrRaster = (effHeader != nil && nativeHdr == nil)
+                let needsFtrRaster = (effFooter != nil && nativeFtr == nil)
+
+                var mCropCG: CGImage?
+                var hCropCG: CGImage?
+                var fCropCG: CGImage?
+
+                if needsMainRaster || needsHdrRaster || needsFtrRaster {
+                    guard let pageCG = renderUprightCGPDFPage(cgPage, maxEdge: defaultOcrRenderMaxEdge) else {
+                        if nativeMain == nil && nativeHdr == nil && nativeFtr == nil {
+                            return nil
+                        }
+                        return (nativeMain, nativeHdr, nativeFtr, nil, nil, nil)
+                    }
+                    if needsMainRaster, let r = effMain {
+                        mCropCG = cropPageCGImage(pageCG, rect: r)
+                    }
+                    if needsHdrRaster, let r = effHeader {
+                        hCropCG = cropPageCGImage(pageCG, rect: r)
+                    }
+                    if needsFtrRaster, let r = effFooter {
+                        fCropCG = cropPageCGImage(pageCG, rect: r)
+                    }
+                }
+                return (nativeMain, nativeHdr, nativeFtr, mCropCG, hCropCG, fCropCG)
             }
 
-            guard let crops = pageCrops else {
+            guard let crops = preparedZones else {
                 completed += 1
                 onProgress?(completed, totalSelected)
                 continue
@@ -387,11 +445,14 @@ public enum PdfZoneProcessor {
             var taggedHdr = ""
             var taggedFtr = ""
 
-            if let cropData = crops.mCrop {
+            if let vecMain = crops.nativeMain {
+                let clean = vecMain.trimmingCharacters(in: .whitespacesAndNewlines)
+                pageMain = ZoneTextPair(text: clean, markdown: clean)
+            } else if let cropCG = crops.mCropCG {
                 let mainFmt = includeMarkdown ? "markdown" : "text"
                 do {
                     let mdRes = try await Task.detached(priority: .userInitiated) {
-                        try OfflineAiEngine.shared.recognizeImageData(cropData, format: mainFmt)
+                        try OfflineAiEngine.shared.recognizeCGImageDirect(cropCG, format: mainFmt)
                     }.value
                     if mdRes.ok {
                         let mdClean = mdRes.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,9 +476,15 @@ public enum PdfZoneProcessor {
                 }
             }
 
-            if let cropData = crops.hCrop {
+            if let vecHdr = crops.nativeHdr {
+                let clean = collapseInlineLines(vecHdr)
+                if !clean.isEmpty {
+                    rawHdr = clean
+                    taggedHdr = "[P\(origPage)] \(clean)"
+                }
+            } else if let cropCG = crops.hCropCG {
                 if let hRes = try? await Task.detached(priority: .userInitiated, operation: {
-                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                    try OfflineAiEngine.shared.recognizeCGImageDirect(cropCG, format: "text")
                 }).value, hRes.ok {
                     let clean = collapseInlineLines(hRes.text)
                     if !clean.isEmpty {
@@ -427,9 +494,15 @@ public enum PdfZoneProcessor {
                 }
             }
 
-            if let cropData = crops.fCrop {
+            if let vecFtr = crops.nativeFtr {
+                let clean = collapseInlineLines(vecFtr)
+                if !clean.isEmpty && !isBarePageNumber(clean) {
+                    rawFtr = clean
+                    taggedFtr = "[P\(origPage)] \(clean)"
+                }
+            } else if let cropCG = crops.fCropCG {
                 if let fRes = try? await Task.detached(priority: .userInitiated, operation: {
-                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                    try OfflineAiEngine.shared.recognizeCGImageDirect(cropCG, format: "text")
                 }).value, fRes.ok {
                     let clean = collapseInlineLines(fRes.text)
                     if !clean.isEmpty && !isBarePageNumber(clean) {
@@ -760,7 +833,7 @@ public enum PdfZoneProcessor {
         return ctx.makeImage()
     }
 
-    internal static func cropPageCGImageToJpeg(_ pageCG: CGImage, rect: NormalizedRect) -> Data? {
+    internal static func cropPageCGImage(_ pageCG: CGImage, rect: NormalizedRect) -> CGImage? {
         let c = rect.clamped()
         let W = Double(pageCG.width)
         let H = Double(pageCG.height)
@@ -770,8 +843,14 @@ public enum PdfZoneProcessor {
             width: max(1.0, (c.width * W).rounded()),
             height: max(1.0, (c.height * H).rounded())
         ).intersection(CGRect(x: 0, y: 0, width: W, height: H))
-        guard cropRect.width >= 2, cropRect.height >= 2,
-              let cropped = pageCG.cropping(to: cropRect) else {
+        guard cropRect.width >= 2, cropRect.height >= 2 else {
+            return nil
+        }
+        return pageCG.cropping(to: cropRect)
+    }
+
+    internal static func cropPageCGImageToJpeg(_ pageCG: CGImage, rect: NormalizedRect) -> Data? {
+        guard let cropped = cropPageCGImage(pageCG, rect: rect) else {
             return nil
         }
         return encodeCGImageJpeg(cropped, quality: 0.88)
