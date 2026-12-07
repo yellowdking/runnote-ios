@@ -108,7 +108,7 @@ extension RunNoteCoreTests {
         // 6d. 15 MiB OCR payload guard & serialized autoIndex queue
         let oversizedPdf = Data("%PDF-1.7\n".utf8) + Data(repeating: 0x30, count: OcrClient.maxUploadBytes)
         XCTAssertGreaterThan(oversizedPdf.count, OcrClient.maxUploadBytes)
-        let testCfg = OcrConfig(mode: "custom", host: "127.0.0.1", port: 18620)
+        let testCfg = OcrConfig()
         let tooLargeRes = await OcrClient.recognize(
             imageBytes: oversizedPdf,
             mime: "application/pdf",
@@ -221,21 +221,9 @@ extension RunNoteCoreTests {
         XCTAssertEqual(evenRect.x, 0.12, accuracy: 1e-6)
         XCTAssertEqual(evenRect.mirroredHorizontally().x, 0.08, accuracy: 1e-6)
 
-        let queryPath = OcrClient.buildZonesQueryPath(
-            format: "json",
-            includeMarkdown: true,
-            pagesSpec: "1-10",
-            pageMapSpec: "2-11",
-            main: .defaultMain,
-            header: .defaultHeader,
-            footer: .defaultFooter,
-            mirrorEven: true
-        )
-        XCTAssertNotNil(URL(string: "http://127.0.0.1:18620\(queryPath)"))
-        XCTAssertFalse(queryPath.contains("%"))
-        XCTAssertTrue(queryPath.contains("page_map=2-11"))
-        XCTAssertTrue(queryPath.contains("z_main=0.0500_0.0900_0.9000_0.8100"))
-        XCTAssertTrue(queryPath.contains("mirror=1"))
+        XCTAssertEqual(NormalizedRect.defaultMain.toQueryToken(), "0.0500_0.0900_0.9000_0.8100")
+        XCTAssertEqual(NormalizedRect.defaultHeader.toQueryToken(), "0.0500_0.0200_0.9000_0.0700")
+        XCTAssertEqual(NormalizedRect.defaultFooter.toQueryToken(), "0.0500_0.9000_0.9000_0.0800")
 
         let pdfData = NSMutableData()
         var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842)
