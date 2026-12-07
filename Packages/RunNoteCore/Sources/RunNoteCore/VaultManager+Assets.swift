@@ -247,6 +247,9 @@ extension VaultManager {
                 let nid = nf.deletingPathExtension().lastPathComponent
                 guard let note = try? readEncryptedNote(nf, noteId: nid, key: key) else { return 0 }
                 collect(.object(note.content))
+                for regAid in NoteBlockRegistry.shared.extractAssetIds(for: note) where known.contains(regAid) {
+                    referenced.insert(regAid)
+                }
                 for rawAid in note.syncMeta.ocrAssetIds {
                     let aid = rawAid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     if known.contains(aid) {
@@ -276,6 +279,7 @@ extension VaultManager {
             let safeMinAge = max(0.0, minAgeSec)
             var removed = 0
             var cacheChanged = false
+            var visualCacheChanged = false
             for (aid, url) in assetMap where !referenced.contains(aid) {
                 if safeMinAge > 0 {
                     let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
@@ -287,13 +291,20 @@ extension VaultManager {
                 if (try? fm.removeItem(at: url)) != nil {
                     removed += 1
                     nonDocAssetIds.remove(aid)
+                    nonImageAssetIds.remove(aid)
                     if docTextCache.removeValue(forKey: aid) != nil {
                         cacheChanged = true
+                    }
+                    if visualTagsCache.removeValue(forKey: aid) != nil {
+                        visualCacheChanged = true
                     }
                 }
             }
             if cacheChanged {
                 try? persistDocTextCache()
+            }
+            if visualCacheChanged {
+                try? persistVisualTagsCache()
             }
             return removed
         }

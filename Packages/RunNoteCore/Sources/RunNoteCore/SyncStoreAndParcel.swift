@@ -755,6 +755,9 @@ internal enum NoteParcelCodec {
         case "audio/ogg": return ".ogg"
         case "audio/mpeg", "audio/mp3": return ".mp3"
         case "audio/wav", "audio/x-wav": return ".wav"
+        case "video/mp4": return ".mp4"
+        case "video/quicktime": return ".mov"
+        case "video/x-m4v", "video/m4v": return ".m4v"
         case "application/vnd.openxmlformats-officedocument.wordprocessingml.document": return ".docx"
         case "application/msword": return ".doc"
         case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": return ".xlsx"
@@ -784,6 +787,9 @@ internal enum NoteParcelCodec {
         case "ogg": return "audio/ogg"
         case "mp3": return "audio/mpeg"
         case "wav": return "audio/wav"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "m4v": return "video/x-m4v"
         case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         case "doc": return "application/msword"
         case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -833,6 +839,9 @@ internal enum NoteParcelCodec {
             }
         }
 
+        for regAid in NoteBlockRegistry.shared.extractAssetIds(for: note) {
+            appendId(regAid)
+        }
         walk(.object(note.content))
         return ordered
     }
