@@ -716,35 +716,110 @@ struct InlineVaultImageView: View {
     let assetId: String
     let vault: VaultManager
     var widthPercent: Int = 100
+    var wrapMode: String = "none"
+    var fillContainerWidth: Bool = false
     var availableWidth: CGFloat? = nil
+    var onResizeChange: ((Int) -> Void)? = nil
     let onTap: () -> Void
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
     @State private var localMeasuredWidth: CGFloat = 0
+    @GestureState private var activePinchScale: CGFloat? = nil
+    @State private var isPinching: Bool = false
+    @State private var pinchStartPct: Double = 100.0
+    @State private var livePinchPct: Double = 100.0
+    @State private var suppressTapUntil: Date = .distantPast
 
     var body: some View {
+        let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
         let refWidth = max(240, availableWidth ?? (localMeasuredWidth > 0 ? localMeasuredWidth : (UIScreen.main.bounds.width - 36)))
-        let clampedPct = CGFloat(min(100, max(20, widthPercent))) / 100.0
+        let effectivePct: Double = isPinching
+            ? livePinchPct
+            : Double(min(maxAllowed, max(20, widthPercent)))
+        let targetWidth: CGFloat? = fillContainerWidth
+            ? nil
+            : max(72, refWidth * CGFloat(effectivePct / 100.0))
 
-        Group {
+        ZStack {
             if let uiImage {
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 680)
-                    .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                    )
-                    .onTapGesture(perform: onTap)
+                    .frame(maxWidth: .infinity)
             } else {
                 RoundedRectangle(cornerRadius: RunNoteRadii.card)
                     .fill(palette.bgInset)
                     .frame(height: 110)
             }
+
+            if isPinching {
+                Text("\(Int(livePinchPct.rounded()))%")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+                    .allowsHitTesting(false)
+            }
         }
-        .frame(maxWidth: widthPercent >= 99 ? .infinity : max(72, refWidth * clampedPct), alignment: .leading)
+        .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                .strokeBorder(isPinching ? palette.accent : palette.borderSubtle, lineWidth: isPinching ? 1.5 : 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !isPinching && Date() >= suppressTapUntil else { return }
+            onTap()
+        }
+        .simultaneousGesture(
+            MagnificationGesture(minimumScaleDelta: 0.01)
+                .updating($activePinchScale) { val, state, _ in
+                    guard onResizeChange != nil else { return }
+                    state = val
+                }
+                .onChanged { val in
+                    guard let onResizeChange else { return }
+                    if !isPinching {
+                        let maxAllowedD: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
+                        isPinching = true
+                        pinchStartPct = min(maxAllowedD, max(20.0, Double(widthPercent)))
+                        livePinchPct = pinchStartPct
+                    }
+                    let nextDouble = NoteCodec.computePinchLinearImageResizeDouble(
+                        startPct: pinchStartPct,
+                        magnification: Double(val),
+                        wrapMode: wrapMode
+                    )
+                    livePinchPct = nextDouble
+                    let nextRounded = Int(nextDouble.rounded())
+                    if nextRounded != widthPercent {
+                        onResizeChange(nextRounded)
+                    }
+                }
+                .onEnded { val in
+                    guard let onResizeChange else { return }
+                    let finalPct = NoteCodec.computePinchLinearImageResizePercent(
+                        startPct: pinchStartPct,
+                        magnification: Double(val),
+                        wrapMode: wrapMode
+                    )
+                    livePinchPct = Double(finalPct)
+                    isPinching = false
+                    suppressTapUntil = Date().addingTimeInterval(0.25)
+                    onResizeChange(finalPct)
+                },
+            including: onResizeChange != nil ? .all : .subviews
+        )
+        .onChange(of: activePinchScale == nil) { isIdle in
+            if isIdle && isPinching {
+                isPinching = false
+                suppressTapUntil = Date().addingTimeInterval(0.25)
+                onResizeChange?(Int(livePinchPct.rounded()))
+            }
+        }
+        .frame(width: targetWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .measureContainerWidth(into: $localMeasuredWidth)
         .task(id: assetId) {
@@ -794,15 +869,21 @@ struct InlineEditableImageCard: View {
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
     @State private var isAnimatedGif: Bool = false
-    @State private var isResizing: Bool = false
-    @State private var dragStartPct: Int = 100
-    @State private var dragStartFullWidth: CGFloat = 340
+    @GestureState private var activePinchScale: CGFloat? = nil
+    @State private var isPinching: Bool = false
+    @State private var pinchStartPct: Double = 100.0
+    @State private var livePinchPct: Double = 100.0
+    @State private var suppressTapUntil: Date = .distantPast
 
     var body: some View {
+        let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
         let fullRefWidth = max(240, availableWidth ?? (UIScreen.main.bounds.width - 36))
+        let effectivePct: Double = isPinching
+            ? livePinchPct
+            : Double(min(maxAllowed, max(20, widthPercent)))
         let targetWidth: CGFloat? = fillContainerWidth
             ? nil
-            : (widthPercent >= 99 ? nil : max(72, fullRefWidth * CGFloat(min(100, max(20, widthPercent))) / 100.0))
+            : max(72, fullRefWidth * CGFloat(effectivePct / 100.0))
 
         VStack(alignment: .leading, spacing: 5) {
             ZStack {
@@ -810,7 +891,7 @@ struct InlineEditableImageCard: View {
                     Image(uiImage: uiImage)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: 680)
+                        .frame(maxWidth: .infinity)
                 } else {
                     RoundedRectangle(cornerRadius: RunNoteRadii.card)
                         .fill(palette.bgInset)
@@ -836,60 +917,17 @@ struct InlineEditableImageCard: View {
                         .padding(6)
                     }
                     Spacer()
-                    HStack {
-                        let resizeHandleView = Group {
-                            if let onResizeChange {
-                                Text("↔")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(palette.onAccent)
-                                    .frame(width: 26, height: 26)
-                                    .background(palette.accent.opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
-                                    .padding(6)
-                                    .gesture(
-                                        DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                                            .onChanged { val in
-                                                if !isResizing {
-                                                    let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
-                                                    isResizing = true
-                                                    dragStartPct = min(maxAllowed, max(20, widthPercent))
-                                                    dragStartFullWidth = fullRefWidth
-                                                }
-                                                let nextPct = NoteCodec.computeLinearImageResizePercent(
-                                                    startPct: dragStartPct,
-                                                    totalDeltaGlobalWidth: Double(val.translation.width),
-                                                    frozenFullWidth: Double(dragStartFullWidth),
-                                                    wrapMode: wrapMode
-                                                )
-                                                onResizeChange(nextPct)
-                                            }
-                                            .onEnded { _ in
-                                                isResizing = false
-                                            }
-                                    )
-                            }
-                        }
-                        let sizeBadgeView = Group {
-                            if isResizing {
-                                Text("\(widthPercent)%")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(palette.bgSurface.opacity(0.92), in: Capsule())
-                                    .padding(6)
-                            }
-                        }
+                }
 
-                        if wrapMode == "right" {
-                            resizeHandleView
-                            Spacer()
-                            sizeBadgeView
-                        } else {
-                            sizeBadgeView
-                            Spacer()
-                            resizeHandleView
-                        }
-                    }
+                if isPinching {
+                    Text("\(Int(livePinchPct.rounded()))%")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+                        .allowsHitTesting(false)
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 72)
@@ -897,10 +935,59 @@ struct InlineEditableImageCard: View {
             .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                    .strokeBorder(isResizing ? palette.accent : palette.borderSubtle, lineWidth: isResizing ? 1.5 : 1)
+                    .strokeBorder(isPinching ? palette.accent : palette.borderSubtle, lineWidth: isPinching ? 1.5 : 1)
             )
             .contentShape(Rectangle())
-            .onTapGesture(perform: onTapPreview)
+            .onTapGesture {
+                guard !isPinching && Date() >= suppressTapUntil else { return }
+                onTapPreview()
+            }
+            .simultaneousGesture(
+                MagnificationGesture(minimumScaleDelta: 0.01)
+                    .updating($activePinchScale) { val, state, _ in
+                        guard onResizeChange != nil else { return }
+                        state = val
+                    }
+                    .onChanged { val in
+                        guard let onResizeChange else { return }
+                        if !isPinching {
+                            let maxAllowedD: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
+                            isPinching = true
+                            pinchStartPct = min(maxAllowedD, max(20.0, Double(widthPercent)))
+                            livePinchPct = pinchStartPct
+                        }
+                        let nextDouble = NoteCodec.computePinchLinearImageResizeDouble(
+                            startPct: pinchStartPct,
+                            magnification: Double(val),
+                            wrapMode: wrapMode
+                        )
+                        livePinchPct = nextDouble
+                        let nextRounded = Int(nextDouble.rounded())
+                        if nextRounded != widthPercent {
+                            onResizeChange(nextRounded)
+                        }
+                    }
+                    .onEnded { val in
+                        guard let onResizeChange else { return }
+                        let finalPct = NoteCodec.computePinchLinearImageResizePercent(
+                            startPct: pinchStartPct,
+                            magnification: Double(val),
+                            wrapMode: wrapMode
+                        )
+                        livePinchPct = Double(finalPct)
+                        isPinching = false
+                        suppressTapUntil = Date().addingTimeInterval(0.25)
+                        onResizeChange(finalPct)
+                    },
+                including: onResizeChange != nil ? .all : .subviews
+            )
+            .onChange(of: activePinchScale == nil) { isIdle in
+                if isIdle && isPinching {
+                    isPinching = false
+                    suppressTapUntil = Date().addingTimeInterval(0.25)
+                    onResizeChange?(Int(livePinchPct.rounded()))
+                }
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
@@ -1140,13 +1227,24 @@ struct FullscreenAssetImageViewer: View {
                     .gesture(
                         MagnificationGesture()
                             .onChanged { val in
-                                scale = min(max(1.0, lastScale * val), 4.5)
+                                scale = min(max(0.5, lastScale * val), 4.5)
                             }
                             .onEnded { _ in
-                                lastScale = scale
-                                if scale <= 1.02 {
-                                    offset = .zero
+                                if scale < 1.0 {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        scale = 1.0
+                                        offset = .zero
+                                    }
+                                    lastScale = 1.0
                                     lastOffset = .zero
+                                } else {
+                                    lastScale = scale
+                                    if scale <= 1.02 {
+                                        withAnimation(.easeOut(duration: 0.16)) {
+                                            offset = .zero
+                                        }
+                                        lastOffset = .zero
+                                    }
                                 }
                             }
                     )
@@ -1307,6 +1405,7 @@ struct TextMarkdownPreviewPane: View {
     var onUpdateDoc: ((DocAttachmentData) -> Void)? = nil
     var onUpdateVideo: ((VideoAttachmentItem) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
+    var onResizeAsset: ((String, Int) -> Void)? = nil
     let vault: VaultManager
     let onPreviewAsset: (String) -> Void
     let onToggleTodoLine: (Int) -> Void
@@ -1350,11 +1449,22 @@ struct TextMarkdownPreviewPane: View {
                     case .singleLine(let idx, let rawLine):
                         renderLine(rawLine, index: idx)
                     case .wrappedImage(_, let aid, let wPct, let wrapMode, let text):
-                        let frac = CGFloat(min(62, max(28, wPct))) / 100.0
+                        let frac = CGFloat(min(65, max(20, wPct))) / 100.0
                         let fullW = max(240, previewWidth > 0 ? previewWidth : (UIScreen.main.bounds.width - 36))
+                        let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
+                            ? { nextW in onResizeAsset?(aid, nextW) }
+                            : nil
                         HStack(alignment: .top, spacing: 12) {
                             if wrapMode == "left" {
-                                InlineVaultImageView(assetId: aid, vault: vault, widthPercent: 100) {
+                                InlineVaultImageView(
+                                    assetId: aid,
+                                    vault: vault,
+                                    widthPercent: wPct,
+                                    wrapMode: wrapMode,
+                                    fillContainerWidth: true,
+                                    availableWidth: fullW,
+                                    onResizeChange: resizeHook
+                                ) {
                                     onPreviewAsset(aid)
                                 }
                                 .frame(width: fullW * frac)
@@ -1367,7 +1477,15 @@ struct TextMarkdownPreviewPane: View {
                                     .font(.system(size: 16))
                                     .foregroundStyle(palette.textPrimary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                InlineVaultImageView(assetId: aid, vault: vault, widthPercent: 100) {
+                                InlineVaultImageView(
+                                    assetId: aid,
+                                    vault: vault,
+                                    widthPercent: wPct,
+                                    wrapMode: wrapMode,
+                                    fillContainerWidth: true,
+                                    availableWidth: fullW,
+                                    onResizeChange: resizeHook
+                                ) {
                                     onPreviewAsset(aid)
                                 }
                                 .frame(width: fullW * frac)
@@ -1654,11 +1772,16 @@ struct TextMarkdownPreviewPane: View {
             }
 
             ForEach(Array( (extractImageMetas(in: trimmed) ?? []).enumerated() ), id: \.offset) { _, meta in
+                let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
+                    ? { nextW in onResizeAsset?(meta.assetId, nextW) }
+                    : nil
                 InlineVaultImageView(
                     assetId: meta.assetId,
                     vault: vault,
                     widthPercent: meta.widthPercent,
-                    availableWidth: previewWidth > 0 ? previewWidth : nil
+                    wrapMode: meta.wrapMode,
+                    availableWidth: previewWidth > 0 ? previewWidth : nil,
+                    onResizeChange: resizeHook
                 ) {
                     onPreviewAsset(meta.assetId)
                 }
