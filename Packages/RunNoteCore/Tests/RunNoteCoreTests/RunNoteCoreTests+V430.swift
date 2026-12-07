@@ -100,7 +100,7 @@ extension RunNoteCoreTests {
         XCTAssertEqual(decodedClip.transcriptSegments.map(\.speaker), ["说话人 1", "说话人 2", "说话人 1", "说话人 2"])
 
         // Verify multilingual ASR language registry & read-aloud sentence splitter
-        let langCodes = Set(OfflineAiEngine.supportedAsrLanguages.map(\.code))
+        let langCodes = Set(OfflineAiEngine.supportedAsrLanguages.map(\.key))
         for expected in ["auto", "zh-CN", "yue-CN", "en-US", "ja-JP", "ko-KR"] {
             XCTAssertTrue(langCodes.contains(expected))
         }
