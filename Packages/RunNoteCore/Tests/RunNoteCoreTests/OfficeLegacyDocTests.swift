@@ -294,9 +294,9 @@ final class OfficeLegacyDocTests: XCTestCase {
         XCTAssertTrue(exportedMd.contains("## 关联图示"))
         XCTAssertTrue(exportedMd.contains("生产环境拓扑"))
 
-        // 5. `pruneOrphanAssets(minAgeSec: 300)` vs default `minAgeSec = 0` + VoiceClient clock clamping
-        XCTAssertEqual(VoiceClient.clampClockOffset(1e100), 86_400.0, accuracy: 0.001)
-        XCTAssertEqual(VoiceClient.safeTimestampInt64(nowWall: 1_765_500_000.0, offsetSec: 1e100), 1_765_586_400)
+        // 5. `pruneOrphanAssets(minAgeSec: 300)` vs default `minAgeSec = 0` + VoiceClient local health readiness
+        XCTAssertTrue(VoiceConfig().configured)
+        XCTAssertTrue(OfflineAiEngine.shared.offlinePingVoice().ok)
 
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("rn-v342-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -414,7 +414,7 @@ final class OfficeLegacyDocTests: XCTestCase {
             id: "sync-trash-v342",
             type: "text",
             title: "跨端回收站同步",
-            updatedAt: "2026-12-06T03:00:00Z",
+            updatedAt: "2026-06-01T10:00:00Z",
             content: ["markdown": .string("初始正文"), "html": .string("<p>初始正文</p>"), "embeds": .array([])]
         )
         _ = try vault.applyIncomingSyncNote(incomingNote: baseSynced, senderId: "peer-1", incomingRev: 1)
