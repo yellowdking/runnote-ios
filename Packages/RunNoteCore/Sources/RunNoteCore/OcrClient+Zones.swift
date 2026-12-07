@@ -1,6 +1,9 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import PDFKit
 
-// MARK: - v0.6.0 Capabilities & Multi-Zone Query Helpers
+// MARK: - Local On-Device Multi-Zone OCR Helpers (`v4.4.0`)
 
 extension OcrClient {
     public struct PageZoneItem: Sendable, Equatable {
@@ -51,107 +54,9 @@ extension OcrClient {
         }
     }
 
-    internal static func extractCapabilitiesFromModelsJSON(_ text: String) -> Set<String> {
-        var caps = Set<String>()
-        if let jv = try? JSONValue.parseJSONString(text),
-           let arr = jv["capabilities"]?.arrayValue {
-            for item in arr {
-                if let s = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                    caps.insert(s)
-                }
-            }
-        }
-        return caps
-    }
-
-    /// Queries `/v1/models` and caches advertised server `capabilities` (e.g. `"zones_v1"`, `"pages_v1"`, `"dual_markdown"`).
-    public static func fetchCapabilities(config: OcrConfig, timeout: TimeInterval = 8.0) async -> Set<String> {
-        let cleanMode = RelayGate.normalizeMode(config.mode)
-        if cleanMode == RelayGate.modeOffline {
-            return []
-        }
-        let (effHost, effPort): (String, Int)
-        if cleanMode == RelayGate.modeBuiltinCn {
-            (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == RelayGate.modeCustom {
-            (effHost, effPort) = (config.host, config.port)
-        } else {
-            return []
-        }
-        guard let ep = try? parseEndpoint(hostOrUrl: effHost, port: effPort), !ep.baseUrl.isEmpty else {
-            return []
-        }
-        if let cached = capabilitiesStore.getValid(baseUrl: ep.baseUrl) {
-            return cached
-        }
-        do {
-            let (respBytes, _) = try await executeOhpRequest(
-                endpoint: ep,
-                pathWithQuery: "/v1/models",
-                method: "GET",
-                body: Data(),
-                extraHeaders: ["Accept": "application/json"],
-                timeout: max(2.0, min(timeout, 12.0)),
-                forceHandshake: false
-            )
-            let caps = extractCapabilitiesFromModelsJSON(String(decoding: respBytes, as: UTF8.self))
-            capabilitiesStore.put(baseUrl: ep.baseUrl, caps: caps)
-            return caps
-        } catch {
-            return []
-        }
-    }
-
-    /// Builds an `OHP-v1` HMAC-safe query path using strictly RFC-3986 unreserved parameter values (`[A-Za-z0-9._-]`).
-    public static func buildZonesQueryPath(
-        format: String = "json",
-        includeMarkdown: Bool = true,
-        pagesSpec: String? = nil,
-        pageMapSpec: String? = nil,
-        main: NormalizedRect? = nil,
-        header: NormalizedRect? = nil,
-        footer: NormalizedRect? = nil,
-        mirrorEven: Bool = false
-    ) -> String {
-        let fmtClean: String = {
-            let f = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return ["text", "json", "markdown"].contains(f) ? f : "json"
-        }()
-        var parts: [String] = ["format=\(fmtClean)"]
-        if includeMarkdown {
-            parts.append("include_markdown=1")
-        }
-        if let pages = pagesSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !pages.isEmpty {
-            parts.append("pages=\(sanitizeUnreservedToken(pages))")
-        }
-        if let pmap = pageMapSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !pmap.isEmpty {
-            parts.append("page_map=\(sanitizeUnreservedToken(pmap))")
-        }
-        if let m = main {
-            parts.append("z_main=\(m.toQueryToken())")
-        }
-        if let h = header {
-            parts.append("z_header=\(h.toQueryToken())")
-        }
-        if let f = footer {
-            parts.append("z_footer=\(f.toQueryToken())")
-        }
-        if mirrorEven {
-            parts.append("mirror=1")
-        }
-        return "/v1/ocr?" + parts.joined(separator: "&")
-    }
-
-    private static func sanitizeUnreservedToken(_ raw: String) -> String {
-        let replaced = raw.replacingOccurrences(of: ",", with: "_")
-        var out = ""
-        out.reserveCapacity(replaced.count)
-        for ch in replaced {
-            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-") {
-                out.append(ch)
-            }
-        }
-        return out
+    /// Advertises built-in local multi-zone, multi-page, and Markdown layout OCR support.
+    public static func fetchCapabilities(config: OcrConfig = OcrConfig(), timeout: TimeInterval = 8.0) async -> Set<String> {
+        ["zones_v1", "pages_v1", "dual_markdown"]
     }
 
     internal static func parseZonesResponseJSON(_ rawText: String) -> RawZoneBatchResponse {
@@ -242,10 +147,12 @@ extension OcrClient {
         )
     }
 
+    /// Executes multi-zone recognition 100% locally via `CoreGraphics` (`CGPDFDocument`) page rendering,
+    /// zone cropping, and `OfflineAiEngine.shared.recognizeImageData(...)`.
     public static func recognizeZonesBatch(
         payloadBytes: Data,
-        mime: String,
-        config: OcrConfig,
+        mime: String = "application/pdf",
+        config: OcrConfig = OcrConfig(),
         pagesSpec: String? = nil,
         pageMapSpec: String? = nil,
         main: NormalizedRect?,
@@ -255,45 +162,6 @@ extension OcrClient {
         includeMarkdown: Bool = true,
         timeout: TimeInterval = 110.0
     ) async -> RawZoneBatchResponse {
-        let cleanMode = RelayGate.normalizeMode(config.mode)
-        if cleanMode == RelayGate.modeOffline {
-            guard !payloadBytes.isEmpty else {
-                return RawZoneBatchResponse(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
-            }
-            guard payloadBytes.count <= maxUploadBytes else {
-                return RawZoneBatchResponse(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
-            }
-            do {
-                let res = try await Task.detached(priority: .userInitiated) {
-                    try OfflineAiEngine.shared.recognizeImageData(payloadBytes)
-                }.value
-                let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let pair = ZoneTextPair(text: clean, markdown: clean)
-                return RawZoneBatchResponse(ok: true, hasServerZones: false, main: pair, merged: pair)
-            } catch let vErr as VaultError {
-                return RawZoneBatchResponse(ok: false, error: vErr.localizedDescription, code: "OFFLINE_ERR")
-            } catch {
-                return RawZoneBatchResponse(ok: false, error: "识别失败", code: "OFFLINE_ERR")
-            }
-        }
-        let (effHost, effPort): (String, Int)
-        if cleanMode == RelayGate.modeBuiltinCn {
-            (effHost, effPort) = unsealBuiltinEndpoint()
-        } else if cleanMode == RelayGate.modeCustom {
-            (effHost, effPort) = (config.host, config.port)
-        } else {
-            return RawZoneBatchResponse(ok: false, error: "连接失败", code: "RELAY_DISABLED")
-        }
-
-        let ep: ParsedEndpoint
-        do {
-            ep = try parseEndpoint(hostOrUrl: effHost, port: effPort)
-        } catch {
-            return RawZoneBatchResponse(ok: false, error: "服务地址无效", code: "INVALID_ENDPOINT")
-        }
-        guard !ep.baseUrl.isEmpty else {
-            return RawZoneBatchResponse(ok: false, error: "未配置识别服务", code: "NOT_CONFIGURED")
-        }
         guard !payloadBytes.isEmpty else {
             return RawZoneBatchResponse(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
         }
@@ -301,36 +169,118 @@ extension OcrClient {
             return RawZoneBatchResponse(ok: false, error: "文件体积过大", code: "PAYLOAD_TOO_LARGE")
         }
 
-        let pathWithQuery = buildZonesQueryPath(
-            format: "json",
-            includeMarkdown: includeMarkdown,
-            pagesSpec: pagesSpec,
-            pageMapSpec: pageMapSpec,
-            main: main,
-            header: header,
-            footer: footer,
-            mirrorEven: mirrorEven
-        )
-        let cleanMime = mime.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "application/pdf" : mime
+        let cleanMime = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ImageTranscoder.isPdfBytes(payloadBytes, mimeHint: cleanMime) {
+            guard let provider = CGDataProvider(data: payloadBytes as CFData),
+                  let cgDoc = CGPDFDocument(provider) else {
+                return RawZoneBatchResponse(ok: false, error: "读取文件失败", code: "INVALID_PDF")
+            }
+            let effMain = (main == nil && header == nil && footer == nil)
+                ? NormalizedRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+                : main
+            let zonesCfg = PdfZonesConfig(
+                main: effMain,
+                header: header,
+                footer: footer,
+                mirrorEven: mirrorEven,
+                pageRangeSpec: pagesSpec ?? ""
+            )
+            let localOut = await PdfZoneProcessor.recognizeCGPDFDocumentLocally(
+                cgDoc: cgDoc,
+                zones: zonesCfg,
+                includeMarkdown: includeMarkdown
+            )
+            guard localOut.result.ok else {
+                return RawZoneBatchResponse(
+                    ok: false,
+                    error: localOut.result.error,
+                    code: localOut.result.code
+                )
+            }
+            return RawZoneBatchResponse(
+                ok: true,
+                hasServerZones: true,
+                main: localOut.result.main,
+                headerText: localOut.result.header.text,
+                footerText: localOut.result.footer.text,
+                merged: localOut.result.merged,
+                pages: localOut.pages
+            )
+        }
+
+        // Single raster image with optional zone crops
+        if main != nil || header != nil || footer != nil {
+            let normBytes = (try? ImageTranscoder.normalizeForOcr(payloadBytes).0) ?? payloadBytes
+            guard let src = CGImageSourceCreateWithData(normBytes as CFData, nil),
+                  let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                return RawZoneBatchResponse(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
+            }
+            let mCrop = main.flatMap { PdfZoneProcessor.cropPageCGImageToJpeg(cgImg, rect: $0) }
+            let hCrop = header.flatMap { PdfZoneProcessor.cropPageCGImageToJpeg(cgImg, rect: $0) }
+            let fCrop = footer.flatMap { PdfZoneProcessor.cropPageCGImageToJpeg(cgImg, rect: $0) }
+
+            var mainPair = ZoneTextPair()
+            var hdrText = ""
+            var ftrText = ""
+
+            if let cropData = mCrop {
+                if let res = try? await Task.detached(priority: .userInitiated, operation: {
+                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: includeMarkdown ? "markdown" : "text")
+                }).value, res.ok {
+                    let mdClean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let plainClean = includeMarkdown ? NoteCodec.stripHtml(NoteCodec.markdownToHtml(mdClean)) : mdClean
+                    mainPair = ZoneTextPair(text: plainClean.isEmpty ? mdClean : plainClean, markdown: mdClean)
+                }
+            }
+            if let cropData = hCrop {
+                if let res = try? await Task.detached(priority: .userInitiated, operation: {
+                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                }).value, res.ok {
+                    hdrText = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if let cropData = fCrop {
+                if let res = try? await Task.detached(priority: .userInitiated, operation: {
+                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                }).value, res.ok {
+                    let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !PdfZoneProcessor.isBarePageNumber(clean) {
+                        ftrText = clean
+                    }
+                }
+            }
+            let seg = PdfZoneProcessor.BatchSegment(
+                firstOrigPage: 1,
+                lastOrigPage: 1,
+                main: mainPair,
+                headerText: hdrText.isEmpty ? "" : "[P1] \(hdrText)",
+                footerText: ftrText.isEmpty ? "" : "[P1] \(ftrText)"
+            )
+            let merged = PdfZoneProcessor.mergeBatchSegments([seg], processedPages: 1)
+            return RawZoneBatchResponse(
+                ok: true,
+                hasServerZones: true,
+                main: merged.main,
+                headerText: merged.header.text,
+                footerText: merged.footer.text,
+                merged: merged.merged,
+                pages: [PageZoneItem(page: 1, main: mainPair, headerText: hdrText, footerText: ftrText)]
+            )
+        }
 
         do {
-            let (respBytes, _) = try await executeOhpRequest(
-                endpoint: ep,
-                pathWithQuery: pathWithQuery,
-                method: "POST",
-                body: payloadBytes,
-                extraHeaders: ["Content-Type": cleanMime, "Accept": "application/json"],
-                timeout: max(5.0, timeout),
-                forceHandshake: false
-            )
-            let decodedText = String(decoding: respBytes, as: UTF8.self)
-            return parseZonesResponseJSON(decodedText)
-        } catch let httpErr as OhpHttpError {
-            let mapped = mapHttpError(httpErr.statusCode, body: httpErr.body)
-            return RawZoneBatchResponse(ok: false, error: mapped.error, code: mapped.code)
+            let fmt = includeMarkdown ? "markdown" : "text"
+            let res = try await Task.detached(priority: .userInitiated) {
+                try OfflineAiEngine.shared.recognizeImageData(payloadBytes, format: fmt)
+            }.value
+            let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let plain = includeMarkdown ? NoteCodec.stripHtml(NoteCodec.markdownToHtml(clean)) : clean
+            let pair = ZoneTextPair(text: plain.isEmpty ? clean : plain, markdown: clean)
+            return RawZoneBatchResponse(ok: true, hasServerZones: false, main: pair, merged: pair)
+        } catch let vErr as VaultError {
+            return RawZoneBatchResponse(ok: false, error: vErr.localizedDescription, code: "OFFLINE_ERR")
         } catch {
-            let mapped = mapNetworkError(error)
-            return RawZoneBatchResponse(ok: false, error: mapped.error, code: mapped.code)
+            return RawZoneBatchResponse(ok: false, error: "识别失败", code: "OFFLINE_ERR")
         }
     }
 }
