@@ -895,6 +895,15 @@ public struct VoiceNoteEditorView: View {
                 }
                 Button {
                     flushSaveImmediately()
+                    let snap = buildSnapshot()
+                    if !OfflineTtsPlayer.shared.startReading(note: snap) {
+                        viewModel.showToast("暂无可朗读内容")
+                    }
+                } label: {
+                    Label("朗读", systemImage: "speaker.wave.2")
+                }
+                Button {
+                    flushSaveImmediately()
                     Task { await viewModel.openHistorySheet(forNoteId: currentNote.id) }
                 } label: {
                     Label("历史版本", systemImage: "clock.arrow.circlepath")
@@ -1069,9 +1078,33 @@ struct VoiceClipCardView: View {
 
     @State private var asrBusy: Bool = false
     @State private var asrProgressText: String = ""
+    @State private var asrLang: String = "auto"
+    @State private var denoiseBusy: Bool = false
+    @State private var selectedSpeakerFilter: String = "all"
     @State private var translateBusy: Bool = false
     @State private var targetLang: String = "en"
     @State private var offlineTranslationJob: OfflineTranslationJob?
+
+    private var distinctSpeakers: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for ts in clip.transcriptSegments {
+            let spk = ts.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !spk.isEmpty && seen.insert(spk).inserted {
+                out.append(spk)
+            }
+        }
+        return out
+    }
+
+    private var filteredTranscriptSegments: [TranscriptSegment] {
+        if selectedSpeakerFilter == "all" {
+            return clip.transcriptSegments
+        }
+        return clip.transcriptSegments.filter {
+            $0.speaker.trimmingCharacters(in: .whitespacesAndNewlines) == selectedSpeakerFilter
+        }
+    }
 
     private var storedTotalMs: Int64 {
         let sum = clip.segments.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
@@ -1213,6 +1246,34 @@ struct VoiceClipCardView: View {
                             .buttonStyle(.plain)
 
                             if !clip.segments.isEmpty {
+                                Menu {
+                                    ForEach(OfflineAiEngine.supportedAsrLanguages, id: \.key) { item in
+                                        Button {
+                                            asrLang = item.key
+                                        } label: {
+                                            HStack {
+                                                Text(item.label)
+                                                if asrLang == item.key {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    let langLabel = OfflineAiEngine.supportedAsrLanguages.first(where: { $0.key == asrLang })?.label ?? "自动"
+                                    HStack(spacing: 3) {
+                                        Text(langLabel)
+                                            .font(.system(size: 12, weight: .medium))
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
+                                    .foregroundStyle(palette.textSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(palette.bgInset, in: Capsule())
+                                }
+                                .disabled(asrBusy || denoiseBusy)
+
                                 Button {
                                     runTranscribeAll()
                                 } label: {
@@ -1232,7 +1293,29 @@ struct VoiceClipCardView: View {
                                     .background(palette.bgInset, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(asrBusy)
+                                .disabled(asrBusy || denoiseBusy)
+
+                                Button {
+                                    runDenoiseAll()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if denoiseBusy {
+                                            ProgressView().scaleEffect(0.72)
+                                        } else {
+                                            Image(systemName: "waveform.badge.magnifyingglass")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(palette.accent)
+                                        }
+                                        Text("降噪")
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(palette.textPrimary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(palette.bgInset, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(denoiseBusy || asrBusy)
                             }
                         }
                     }
@@ -1430,21 +1513,50 @@ struct VoiceClipCardView: View {
                         .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.xs))
                     }
 
-                    if clip.transcriptSegments.count > 1 && !compact {
+                    if !distinctSpeakers.isEmpty && !compact {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(Array(clip.transcriptSegments.prefix(24))) { ts in
+                                let speakerTabs: [(String, String)] = [("all", "全部")] + distinctSpeakers.map { ($0, $0) }
+                                ForEach(speakerTabs, id: \.0) { key, label in
+                                    let active = (selectedSpeakerFilter == key)
+                                    Button {
+                                        selectedSpeakerFilter = key
+                                    } label: {
+                                        Text(label)
+                                            .font(.system(size: 11, weight: active ? .semibold : .regular))
+                                            .foregroundStyle(active ? palette.onAccent : palette.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(active ? palette.accent : palette.bgInset, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if (!filteredTranscriptSegments.isEmpty && (clip.transcriptSegments.count > 1 || !distinctSpeakers.isEmpty)) && !compact {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(filteredTranscriptSegments.prefix(32))) { ts in
                                     Button {
                                         if !engine.isRecording {
                                             engine.seekToGlobal(ms: ts.startMs, autoPlay: true)
                                         }
                                     } label: {
-                                        Text("\(formatAudioDurationMs(ts.startMs)) \(String(ts.text.prefix(10)))")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(palette.textSecondary)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
-                                            .background(palette.bgInset, in: Capsule())
+                                        HStack(spacing: 4) {
+                                            if !ts.speaker.isEmpty {
+                                                Text(ts.speaker)
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(palette.accent)
+                                            }
+                                            Text("\(formatAudioDurationMs(ts.startMs)) \(String(ts.text.prefix(12)))")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(palette.textSecondary)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(palette.bgInset, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -1703,6 +1815,61 @@ struct VoiceClipCardView: View {
         onUpdateClip(updated, true)
     }
 
+    private func runDenoiseAll() {
+        guard !clip.segments.isEmpty, !denoiseBusy, !asrBusy else { return }
+        engine.stopPlayback()
+        denoiseBusy = true
+        let segsSnapshot = clip.segments
+        let v = vault
+        Task {
+            var newSegments: [VoiceSegment] = []
+            var denoisedAny = false
+
+            for seg in segsSnapshot {
+                guard let (rawBytes, storedMime) = try? v.getAssetBytes(assetId: seg.assetId), !rawBytes.isEmpty else {
+                    newSegments.append(seg)
+                    continue
+                }
+                let lowMime = (storedMime.isEmpty ? seg.mime : storedMime).lowercased()
+                let ext: String = {
+                    if lowMime.contains("wav") { return "wav" }
+                    if lowMime.contains("mpeg") || lowMime.contains("mp3") { return "mp3" }
+                    if lowMime.contains("aac") { return "aac" }
+                    if lowMime.contains("ogg") { return "ogg" }
+                    return "m4a"
+                }()
+                if let cleanWav = try? OfflineVoicePlusEngine.denoiseAudioData(rawBytes, fileExtension: ext),
+                   !cleanWav.isEmpty,
+                   let saved = try? v.saveAsset(rawBytes: cleanWav, mime: "audio/wav", transcodeIfNeeded: false) {
+                    newSegments.append(
+                        VoiceSegment(
+                            assetId: saved.assetId,
+                            mime: "audio/wav",
+                            durationMs: seg.durationMs,
+                            createdAt: seg.createdAt
+                        )
+                    )
+                    denoisedAny = true
+                } else {
+                    newSegments.append(seg)
+                }
+            }
+
+            await MainActor.run {
+                denoiseBusy = false
+                if denoisedAny {
+                    var updated = clip
+                    updated.segments = newSegments
+                    updated.durationMs = newSegments.reduce(Int64(0)) { $0 + $1.durationMs }
+                    onUpdateClip(updated, true)
+                    onToast("已降噪")
+                } else {
+                    onToast("降噪失败")
+                }
+            }
+        }
+    }
+
     private func runTranscribeAll() {
         guard !clip.segments.isEmpty, !asrBusy else { return }
         if let blockedMsg = voiceRelayBlockedMessage(config: voiceConfig, customUnsetMessage: "请先在设置中配置语音服务") {
@@ -1713,11 +1880,13 @@ struct VoiceClipCardView: View {
         asrBusy = true
         let segsSnapshot = clip.segments
         let cfg = voiceConfig
+        let chosenLang = asrLang
         let v = vault
         let startNs = DispatchTime.now().uptimeNanoseconds
         Task {
             var texts: [String] = []
             var timed: [TranscriptSegment] = []
+            var allMonoSamples: [Float] = []
             var cumMs: Int64 = 0
             var lastErr = ""
 
@@ -1730,22 +1899,51 @@ struct VoiceClipCardView: View {
                     cumMs += seg.durationMs
                     continue
                 }
+                let effMime = mime.isEmpty ? seg.mime : mime
+                let ext: String = {
+                    let low = effMime.lowercased()
+                    if low.contains("wav") { return "wav" }
+                    if low.contains("mpeg") || low.contains("mp3") { return "mp3" }
+                    if low.contains("aac") { return "aac" }
+                    return "m4a"
+                }()
+                if segsSnapshot.count > 1,
+                   let segSamples = try? OfflineVoicePlusEngine.decodeAudioDataToMono16k(bytes, fileExtension: ext) {
+                    allMonoSamples.append(contentsOf: segSamples)
+                }
                 let res = await VoiceClient.transcribeBytes(
                     audioBytes: bytes,
-                    mime: mime.isEmpty ? seg.mime : mime,
+                    mime: effMime,
                     config: cfg,
-                    lang: "zh"
+                    lang: chosenLang,
+                    diarize: segsSnapshot.count == 1
                 )
                 if res.ok {
                     if !res.text.isEmpty { texts.append(res.text) }
                     for ts in res.segments {
-                        timed.append(TranscriptSegment(startMs: cumMs + ts.startMs, endMs: cumMs + ts.endMs, text: ts.text))
+                        timed.append(
+                            TranscriptSegment(
+                                startMs: cumMs + ts.startMs,
+                                endMs: cumMs + ts.endMs,
+                                text: ts.text,
+                                speaker: ts.speaker
+                            )
+                        )
                     }
                 } else if !res.error.isEmpty {
                     lastErr = res.error
                 }
                 let step = seg.durationMs > 0 ? seg.durationMs : Int64((res.durationSec * 1000.0).rounded())
                 cumMs += max(0, step)
+            }
+
+            if segsSnapshot.count > 1 && !timed.isEmpty && !allMonoSamples.isEmpty {
+                timed = OfflineVoicePlusEngine.assignSpeakersToSegments(
+                    segments: timed,
+                    samples: allMonoSamples,
+                    sampleRate: OfflineVoicePlusEngine.targetSampleRate
+                )
+                texts = [OfflineVoicePlusEngine.formatTranscriptWithSpeakers(timed, fallbackText: texts.joined(separator: "\n"))]
             }
 
             let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
@@ -1761,6 +1959,7 @@ struct VoiceClipCardView: View {
             await MainActor.run {
                 asrBusy = false
                 asrProgressText = ""
+                selectedSpeakerFilter = "all"
                 if !texts.isEmpty {
                     var updated = clip
                     updated.transcript = texts.joined(separator: "\n")
