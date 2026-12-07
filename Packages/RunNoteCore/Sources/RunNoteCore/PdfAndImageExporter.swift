@@ -693,7 +693,15 @@ public enum PdfAndImageExporter {
                     appendText("[\(formatAudioDurationMs(ann.timestampMs))] \(txt)", x: innerX, width: innerW, fontSize: 13.5, color: secondaryColor, lineSpacing: 4.0, spacingAfter: 4.0)
                 }
             }
-            let tx = vc.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tx: String = {
+                let hasSpeakers = vc.transcriptSegments.contains { !$0.speaker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if hasSpeakers {
+                    let formatted = OfflineVoicePlusEngine.formatTranscriptWithSpeakers(vc.transcriptSegments)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !formatted.isEmpty { return formatted }
+                }
+                return vc.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
             if !tx.isEmpty {
                 appendText(tx, x: innerX, width: innerW, fontSize: 14.5, color: primaryColor, lineSpacing: 5.0, spacingAfter: 6.0)
             }
@@ -751,6 +759,67 @@ public enum PdfAndImageExporter {
             cursorY += cardH + 12.0
         }
 
+        func appendVideoCard(_ vid: VideoAttachmentItem) {
+            let innerX = horizontalPaddingPt + 14.0
+            let innerW = contentWidth - 28.0
+            let startY = cursorY
+            let cardIdx = elements.count
+            elements.append(.filledRoundedRect(rect: .zero, radius: 12.0, fillRGB: insetRGB, strokeRGB: borderRGB, lineWidth: 1.0))
+            cursorY += 12.0
+
+            let rawName = vid.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let durStr = formatAudioDurationMs(vid.durationMs)
+            let sizeStr = OfficeCodec.formatDocSize(vid.sizeBytes)
+            let metaParts = [durStr, sizeStr].filter { !$0.isEmpty }.joined(separator: " · ")
+            let header = "视频 · \(rawName.isEmpty ? "视频" : rawName)\(metaParts.isEmpty ? "" : " · \(metaParts)")"
+            appendText(header, x: innerX, width: innerW, fontSize: 14.0, bold: true, color: accentColor, lineSpacing: 3.0, spacingAfter: 8.0)
+
+            if !vid.posterAssetId.isEmpty,
+               let posterImg = decodeVaultCGImage(vault: vault, assetId: vid.posterAssetId, maxPixelSize: 1280),
+               posterImg.width > 0, posterImg.height > 0 {
+                let aspect = CGFloat(posterImg.height) / CGFloat(posterImg.width)
+                let targetW = min(innerW, 360.0)
+                let targetH = min(targetW * aspect, 220.0)
+                let actualW = (targetW * aspect > 220.0) ? (220.0 / max(0.01, aspect)) : targetW
+                let posterRect = CGRect(x: innerX, y: cursorY, width: actualW, height: targetH)
+                elements.append(.image(rect: posterRect, cgImage: posterImg, cornerRadius: 8.0))
+                cursorY += targetH + 8.0
+            }
+
+            for marker in vid.markers {
+                let txt = marker.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty {
+                    appendText(
+                        "[\(formatAudioDurationMs(marker.timeMs))] \(txt)",
+                        x: innerX,
+                        width: innerW,
+                        fontSize: 13.5,
+                        color: secondaryColor,
+                        lineSpacing: 4.0,
+                        spacingAfter: 4.0
+                    )
+                }
+            }
+
+            let tx: String = {
+                let hasSpeakers = vid.segments.contains { !$0.speaker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if hasSpeakers {
+                    let formatted = OfflineVoicePlusEngine.formatTranscriptWithSpeakers(vid.segments)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !formatted.isEmpty { return formatted }
+                }
+                return vid.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
+            if !tx.isEmpty {
+                appendText(tx, x: innerX, width: innerW, fontSize: 14.0, color: primaryColor, lineSpacing: 4.8, spacingAfter: 6.0)
+            }
+
+            cursorY += 6.0
+            let cardRect = CGRect(x: horizontalPaddingPt, y: startY, width: contentWidth, height: max(46.0, cursorY - startY))
+            elements[cardIdx] = .filledRoundedRect(rect: cardRect, radius: 12.0, fillRGB: insetRGB, strokeRGB: borderRGB, lineWidth: 1.0)
+            cursorY += 12.0
+        }
+
         switch note.type {
         case "text":
             let sanitized = NoteCodec.sanitizeTextNoteContent(note.content)
@@ -760,18 +829,22 @@ public enum PdfAndImageExporter {
             let embeds = NoteCodec.extractTextEmbeds(content: sanitized, markdown: baseMd)
             let voiceClips = parseTextVoiceClips(sanitized)
             let docAttachments = parseTextDocAttachments(sanitized)
+            let videoAttachments = parseTextVideoAttachments(sanitized)
             let diagrams = NoteCodec.extractLinkedDiagrams(content: sanitized)
 
             var voiceMap: [String: VoiceClipData] = [:]
             for vc in voiceClips { voiceMap[vc.id] = vc }
             var docMap: [String: DocAttachmentData] = [:]
             for doc in docAttachments { docMap[doc.id] = doc }
+            var videoMap: [String: VideoAttachmentItem] = [:]
+            for vid in videoAttachments { videoMap[vid.id] = vid }
 
             let bodyBlocks = NoteCodec.parseBodyBlocks(
                 markdown: baseMd,
                 knownAssetIds: embeds.map(\.assetId),
                 knownVoiceIds: voiceClips.map(\.id),
-                knownDocIds: docAttachments.map(\.id)
+                knownDocIds: docAttachments.map(\.id),
+                knownVideoIds: videoAttachments.map(\.id)
             )
 
             for blk in bodyBlocks {
@@ -795,6 +868,10 @@ public enum PdfAndImageExporter {
                 case .doc(let did):
                     if let doc = docMap[did] {
                         appendDocCard(doc)
+                    }
+                case .video(let videoId):
+                    if let vid = videoMap[videoId] {
+                        appendVideoCard(vid)
                     }
                 }
             }
@@ -870,6 +947,53 @@ public enum PdfAndImageExporter {
                 elements.append(.horizontalRule(x: horizontalPaddingPt, yTop: cursorY, width: contentWidth, rgb: borderRGB))
                 cursorY += 14.0
                 i += 1
+                continue
+            }
+
+            // Display Math Block (`$$ ... $$`)
+            if trimmed.hasPrefix("$$") {
+                var mathBody = ""
+                if trimmed.count > 4 && trimmed.hasSuffix("$$") {
+                    mathBody = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    i += 1
+                } else {
+                    var mathLines: [String] = []
+                    let firstRem = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                    if !firstRem.isEmpty { mathLines.append(firstRem) }
+                    i += 1
+                    while i < lines.count {
+                        let ln = lines[i].trimmingCharacters(in: .whitespaces)
+                        if ln.hasSuffix("$$") {
+                            let tail = String(ln.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                            if !tail.isEmpty { mathLines.append(tail) }
+                            i += 1
+                            break
+                        }
+                        mathLines.append(lines[i])
+                        i += 1
+                    }
+                    mathBody = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let prettyMath = formatDisplayMathFormula(mathBody)
+                let innerW = contentWidth - 28.0
+                let mathFont = makeFont(size: 15.5, bold: false)
+                let accentFg = CGColor(colorSpace: colorSpace, components: [accentRGB.0, accentRGB.1, accentRGB.2, 1.0])!
+                let mathAttr = makeAttributedString(
+                    prettyMath.isEmpty ? " " : prettyMath,
+                    font: mathFont,
+                    color: accentFg,
+                    lineSpacing: 5.0,
+                    alignment: .center
+                )
+                let textH = measureAttributedHeight(mathAttr, width: innerW)
+                let boxH = textH + 18.0
+                let boxRect = CGRect(x: horizontalPaddingPt, y: cursorY, width: contentWidth, height: boxH)
+                elements.append(.filledRoundedRect(rect: boxRect, radius: 8.0, fillRGB: accentSoftRGB, strokeRGB: borderRGB, lineWidth: 0.8))
+                elements.append(.textFrame(
+                    rect: CGRect(x: horizontalPaddingPt + 14.0, y: cursorY + 9.0, width: innerW, height: textH),
+                    attrString: mathAttr
+                ))
+                cursorY += boxH + 10.0
                 continue
             }
 
@@ -1502,6 +1626,28 @@ public enum PdfAndImageExporter {
                     continue
                 }
             }
+            if chars[idx] == "$" && (idx == 0 || chars[idx - 1] != "\\") {
+                var closeIdx: Int?
+                var scan = idx + 1
+                while scan < chars.count {
+                    if chars[scan] == "$" && chars[scan - 1] != "\\" {
+                        closeIdx = scan
+                        break
+                    }
+                    scan += 1
+                }
+                if let cIdx = closeIdx, cIdx > idx + 1 {
+                    let rawFormula = String(chars[(idx + 1)..<cIdx]).trimmingCharacters(in: .whitespaces)
+                    if !rawFormula.isEmpty {
+                        let pretty = formatDisplayMathFormula(rawFormula)
+                        let start = utf16Len(plain)
+                        plain += pretty
+                        spans.append(SpanAttr(range: CFRange(location: start, length: utf16Len(pretty)), bold: true, code: true))
+                        idx = cIdx + 1
+                        continue
+                    }
+                }
+            }
             plain.append(chars[idx])
             idx += 1
         }
@@ -1540,6 +1686,37 @@ public enum PdfAndImageExporter {
             j += 1
         }
         return nil
+    }
+
+    private static func formatDisplayMathFormula(_ raw: String) -> String {
+        var s = raw
+        let replacements: [(String, String)] = [
+            ("\\leq", "≤"), ("\\le", "≤"),
+            ("\\geq", "≥"), ("\\ge", "≥"),
+            ("\\neq", "≠"), ("\\ne", "≠"),
+            ("\\approx", "≈"), ("\\equiv", "≡"),
+            ("\\pm", "±"), ("\\times", "×"), ("\\div", "÷"), ("\\cdot", "·"),
+            ("\\infty", "∞"), ("\\partial", "∂"), ("\\nabla", "∇"),
+            ("\\sum", "∑"), ("\\prod", "∏"), ("\\int", "∫"),
+            ("\\rightarrow", "→"), ("\\to", "→"), ("\\Rightarrow", "⇒"),
+            ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"),
+            ("\\theta", "θ"), ("\\lambda", "λ"), ("\\mu", "μ"), ("\\pi", "π"),
+            ("\\sigma", "σ"), ("\\omega", "ω"), ("\\Delta", "Δ"), ("\\Omega", "Ω"),
+        ]
+        for (k, v) in replacements {
+            s = s.replacingOccurrences(of: k, with: v)
+        }
+        s = s.replacingOccurrences(
+            of: #"\\frac\{([^{}]+)\}\{([^{}]+)\}"#,
+            with: "($1)/($2)",
+            options: .regularExpression
+        )
+        s = s.replacingOccurrences(
+            of: #"\\sqrt\{([^{}]+)\}"#,
+            with: "√($1)",
+            options: .regularExpression
+        )
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func measureAttributedHeight(_ attr: CFAttributedString, width: CGFloat) -> CGFloat {
