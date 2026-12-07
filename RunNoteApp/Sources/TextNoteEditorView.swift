@@ -540,6 +540,9 @@ public struct TextNoteEditorView: View {
                                 flushSaveImmediately()
                                 Task { await viewModel.openOrCreateWikiLink(target) }
                             },
+                            onResizeAsset: { aid, nextW in
+                                updateImageWidthByAssetId(aid, nextWidth: nextW)
+                            },
                             vault: viewModel.vault,
                             onPreviewAsset: { previewAssetId = $0 },
                             onToggleTodoLine: { lineIdx in toggleTodoAtLine(lineIdx) }
@@ -1876,18 +1879,38 @@ public struct TextNoteEditorView: View {
             return
         }
         let resolvedWrap = nextWrap ?? curWrap
+        let maxAllowed = (resolvedWrap == "left" || resolvedWrap == "right") ? 65 : 100
         let resolvedWidth: Int
         if let nw = nextWidth {
-            resolvedWidth = min(100, max(20, nw))
+            resolvedWidth = min(maxAllowed, max(20, nw))
         } else if let nwr = nextWrap, nwr != "none", curWrap == "none", curW > 65 {
             resolvedWidth = 45
         } else {
-            resolvedWidth = min(100, max(20, curW))
+            resolvedWidth = min(maxAllowed, max(20, curW))
         }
         guard resolvedWidth != curW || resolvedWrap != curWrap else { return }
         editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
         markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
         scheduleAutoSave()
+    }
+
+    private func updateImageWidthByAssetId(_ assetId: String, nextWidth: Int) {
+        var changed = false
+        for idx in editSegments.indices {
+            if case .image(let id, let aid, let alt, let curW, let curWrap) = editSegments[idx],
+               aid.caseInsensitiveCompare(assetId) == .orderedSame {
+                let maxAllowed = (curWrap == "left" || curWrap == "right") ? 65 : 100
+                let clamped = min(maxAllowed, max(20, nextWidth))
+                if clamped != curW {
+                    editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: clamped, wrapMode: curWrap)
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+            scheduleAutoSave()
+        }
     }
 
     private func moveImageSegment(segmentId: UUID, direction: Int) {
