@@ -121,7 +121,7 @@ public struct MultiZoneRecognizeResult: Sendable, Equatable, Codable {
     }
 }
 
-// MARK: - PDFKit Multi-Zone Slicer, OHP-v1 Batch Orchestrator & Cross-Page Stitcher
+// MARK: - Local CoreGraphics (`CGPDFDocument`) Multi-Zone Renderer, Recognize Orchestrator & Cross-Page Stitcher (`v4.4.0`)
 
 public enum PdfZoneProcessor {
     public static let maxPagesPerBatch: Int = 10
@@ -244,6 +244,19 @@ public enum PdfZoneProcessor {
         return CGSize(width: w, height: h)
     }
 
+    /// Returns upright visual point size `(width, height)` for a `CGPDFPage` honoring `.cropBox` and `rotationAngle`.
+    public static func uprightCGPDFPageSize(for cgPage: CGPDFPage) -> CGSize {
+        var box = cgPage.getBoxRect(.cropBox)
+        if box.isEmpty || box.width <= 0 || box.height <= 0 {
+            box = cgPage.getBoxRect(.mediaBox)
+        }
+        let rot = ((Int(cgPage.rotationAngle) % 360) + 360) % 360
+        let swap = (rot == 90 || rot == 270)
+        let w = max(1.0, swap ? box.height : box.width)
+        let h = max(1.0, swap ? box.width : box.height)
+        return CGSize(width: w, height: h)
+    }
+
     /// Slices 1-based pages from `document` into a lossless vector sub-PDF without rasterizing native text layers.
     public static func buildSubPdfData(from document: PDFDocument, oneBasedPages: [Int]) -> Data? {
         guard !oneBasedPages.isEmpty else { return nil }
@@ -267,12 +280,12 @@ public enum PdfZoneProcessor {
         return outData
     }
 
-    // MARK: - 3. End-to-End Multi-Zone PDF Recognition
+    // MARK: - 3. End-to-End Local On-Device Multi-Zone PDF Recognition
 
     public static func recognizePdfFile(
         url: URL,
         zones: PdfZonesConfig,
-        ocrConfig: OcrConfig,
+        ocrConfig: OcrConfig = OcrConfig(),
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> MultiZoneRecognizeResult {
         guard zones.main != nil || zones.header != nil || zones.footer != nil else {
@@ -281,29 +294,42 @@ public enum PdfZoneProcessor {
         if Task.isCancelled {
             return MultiZoneRecognizeResult(ok: false, error: "已取消", code: "CANCELLED")
         }
-        let cleanOcrMode = RelayGate.normalizeMode(ocrConfig.mode)
-        guard cleanOcrMode == RelayGate.modeOffline || RelayGate.isRelayActive(cleanOcrMode) else {
-            return MultiZoneRecognizeResult(ok: false, error: "连接失败", code: "RELAY_DISABLED")
-        }
-
-        guard let doc = openPdfDocumentSafely(url: url) else {
+        guard let cgDoc = openCGPDFDocumentSafely(url: url) else {
             return MultiZoneRecognizeResult(ok: false, error: "读取文件失败", code: "INVALID_PDF")
         }
-        if doc.isLocked {
-            return MultiZoneRecognizeResult(ok: false, error: "文件已加密", code: "ENCRYPTED_PDF")
+        let out = await recognizeCGPDFDocumentLocally(
+            cgDoc: cgDoc,
+            zones: zones,
+            includeMarkdown: true,
+            onProgress: onProgress
+        )
+        return out.result
+    }
+
+    internal static func recognizeCGPDFDocumentLocally(
+        cgDoc: CGPDFDocument,
+        zones: PdfZonesConfig,
+        includeMarkdown: Bool = true,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> (result: MultiZoneRecognizeResult, pages: [OcrClient.PageZoneItem]) {
+        guard zones.main != nil || zones.header != nil || zones.footer != nil else {
+            return (MultiZoneRecognizeResult(ok: false, error: "请至少选择一个识别区域", code: "INVALID_ZONES"), [])
         }
-        let totalDocPages = doc.pageCount
+        if cgDoc.isEncrypted && !cgDoc.isUnlocked {
+            return (MultiZoneRecognizeResult(ok: false, error: "文件已加密", code: "ENCRYPTED_PDF"), [])
+        }
+        let totalDocPages = cgDoc.numberOfPages
         guard totalDocPages > 0 else {
-            return MultiZoneRecognizeResult(ok: false, error: "文件无有效页面", code: "EMPTY_PDF")
+            return (MultiZoneRecognizeResult(ok: false, error: "文件无有效页面", code: "EMPTY_PDF"), [])
         }
 
         let selectedPages: [Int]
         do {
             selectedPages = try parsePageSelection(zones.pageRangeSpec, totalPages: totalDocPages)
         } catch let vErr as VaultError {
-            return MultiZoneRecognizeResult(ok: false, error: vErr.localizedDescription, code: "INVALID_PAGE_RANGE")
+            return (MultiZoneRecognizeResult(ok: false, error: vErr.localizedDescription, code: "INVALID_PAGE_RANGE"), [])
         } catch {
-            return MultiZoneRecognizeResult(ok: false, error: "页码范围无效", code: "INVALID_PAGE_RANGE")
+            return (MultiZoneRecognizeResult(ok: false, error: "页码范围无效", code: "INVALID_PAGE_RANGE"), [])
         }
 
         let totalSelected = selectedPages.count
@@ -313,131 +339,65 @@ public enum PdfZoneProcessor {
         let cleanHeader = zones.header?.clamped()
         let cleanFooter = zones.footer?.clamped()
 
-        let caps = await OcrClient.fetchCapabilities(config: ocrConfig)
-        let supportsZonesV1 = caps.contains("zones_v1")
-
         var segments: [BatchSegment] = []
+        var pageItems: [OcrClient.PageZoneItem] = []
         var completed = 0
         var lastError = ""
         var lastCode = ""
 
-        if supportsZonesV1 {
-            // Split selectedPages into contiguous-index or max-10-page chunks, subdividing if sub-PDF > 9.5 MiB
-            var idx = 0
-            while idx < selectedPages.count {
-                if Task.isCancelled {
-                    return MultiZoneRecognizeResult(ok: false, processedPages: completed, error: "已取消", code: "CANCELLED")
-                }
-                let end = min(selectedPages.count, idx + maxPagesPerBatch)
-                let candidatePages = Array(selectedPages[idx..<end])
-                let subBatches = prepareUploadBatches(doc: doc, pages: candidatePages)
-
-                for unit in subBatches {
-                    if Task.isCancelled {
-                        return MultiZoneRecognizeResult(ok: false, processedPages: completed, error: "已取消", code: "CANCELLED")
-                    }
-                    let pageMap = formatPageMap(unit.pages)
-                    let batchRes = await OcrClient.recognizeZonesBatch(
-                        payloadBytes: unit.data,
-                        mime: unit.mime,
-                        config: ocrConfig,
-                        pagesSpec: nil,
-                        pageMapSpec: pageMap,
-                        main: cleanMain,
-                        header: cleanHeader,
-                        footer: cleanFooter,
-                        mirrorEven: zones.mirrorEven,
-                        includeMarkdown: cleanMain != nil,
-                        timeout: 110.0
-                    )
-                    if !batchRes.ok {
-                        lastError = batchRes.error
-                        lastCode = batchRes.code
-                        if batchRes.code == "AUTH_FAILED" || batchRes.code == "NOT_CONFIGURED" || batchRes.code == "INVALID_ENDPOINT" || batchRes.code == "RELAY_DISABLED" {
-                            return MultiZoneRecognizeResult(
-                                ok: false,
-                                processedPages: completed,
-                                error: batchRes.error,
-                                code: batchRes.code
-                            )
-                        }
-                    } else if !batchRes.pages.isEmpty {
-                        for pItem in batchRes.pages {
-                            segments.append(
-                                BatchSegment(
-                                    firstOrigPage: pItem.page,
-                                    lastOrigPage: pItem.page,
-                                    main: pItem.main,
-                                    headerText: pItem.headerText,
-                                    footerText: pItem.footerText
-                                )
-                            )
-                        }
-                    } else if let firstP = unit.pages.first, let lastP = unit.pages.last {
-                        segments.append(
-                            BatchSegment(
-                                firstOrigPage: firstP,
-                                lastOrigPage: lastP,
-                                main: batchRes.main,
-                                headerText: batchRes.headerText,
-                                footerText: batchRes.footerText
-                            )
-                        )
-                    }
-                    completed += unit.pages.count
-                    onProgress?(min(completed, totalSelected), totalSelected)
-                }
-                idx = end
+        for origPage in selectedPages {
+            if Task.isCancelled {
+                return (
+                    MultiZoneRecognizeResult(ok: false, processedPages: completed, error: "已取消", code: "CANCELLED"),
+                    pageItems
+                )
             }
-        } else {
-            // Legacy custom v0.5.0 server fallback: local upright PDFPage render + zone crop JPEGs (inflight = 1)
-            for origPage in selectedPages {
-                if Task.isCancelled {
-                    return MultiZoneRecognizeResult(ok: false, processedPages: completed, error: "已取消", code: "CANCELLED")
+
+            // Render upright `CGImage` via CoreGraphics (`CGPDFPage`) and encode JPEG zone crops inside an `autoreleasepool`
+            // so full-page bitmaps are immediately reclaimed before running Vision recognition!
+            let pageCrops: (mCrop: Data?, hCrop: Data?, fCrop: Data?)? = autoreleasepool {
+                guard let cgPage = cgDoc.page(at: origPage),
+                      let pageCG = renderUprightCGPDFPage(cgPage, maxEdge: 2200) else {
+                    return nil
                 }
-                // Render upright `CGImage` and encode JPEG zone crops inside an `autoreleasepool` so
-                // full-page CoreGraphics bitmaps are immediately reclaimed before awaiting network OCR!
-                let pageCrops: (mCrop: Data?, hCrop: Data?, fCrop: Data?)? = autoreleasepool {
-                    guard let pdfPage = doc.page(at: origPage - 1),
-                          let pageCG = renderUprightPageCGImage(pdfPage, maxEdge: 2200) else {
-                        return nil
-                    }
-                    let pageSize = uprightPageSize(for: pdfPage)
-                    let isLandscapeFoldout = pageSize.width > pageSize.height * 1.05
-                    let shouldMirror = zones.mirrorEven && (origPage % 2 == 0) && !isLandscapeFoldout
+                let pageSize = uprightCGPDFPageSize(for: cgPage)
+                let isLandscapeFoldout = pageSize.width > pageSize.height * 1.05
+                let shouldMirror = zones.mirrorEven && (origPage % 2 == 0) && !isLandscapeFoldout
 
-                    func effectiveRect(_ r: NormalizedRect?) -> NormalizedRect? {
-                        guard let r else { return nil }
-                        return shouldMirror ? r.mirroredHorizontally() : r
-                    }
-
-                    let mCrop = effectiveRect(cleanMain).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
-                    let hCrop = effectiveRect(cleanHeader).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
-                    let fCrop = effectiveRect(cleanFooter).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
-                    return (mCrop, hCrop, fCrop)
+                func effectiveRect(_ r: NormalizedRect?) -> NormalizedRect? {
+                    guard let r else { return nil }
+                    return shouldMirror ? r.mirroredHorizontally() : r
                 }
 
-                guard let crops = pageCrops else {
-                    completed += 1
-                    onProgress?(completed, totalSelected)
-                    continue
-                }
+                let mCrop = effectiveRect(cleanMain).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
+                let hCrop = effectiveRect(cleanHeader).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
+                let fCrop = effectiveRect(cleanFooter).flatMap { cropPageCGImageToJpeg(pageCG, rect: $0) }
+                return (mCrop, hCrop, fCrop)
+            }
 
-                var pageMain = ZoneTextPair()
-                var pageHdr = ""
-                var pageFtr = ""
+            guard let crops = pageCrops else {
+                completed += 1
+                onProgress?(completed, totalSelected)
+                continue
+            }
 
-                if let cropData = crops.mCrop {
-                    let mdRes = await OcrClient.recognize(
-                        imageBytes: cropData,
-                        mime: "image/jpeg",
-                        config: ocrConfig,
-                        format: "markdown",
-                        timeout: 90.0
-                    )
+            var pageMain = ZoneTextPair()
+            var rawHdr = ""
+            var rawFtr = ""
+            var taggedHdr = ""
+            var taggedFtr = ""
+
+            if let cropData = crops.mCrop {
+                let mainFmt = includeMarkdown ? "markdown" : "text"
+                do {
+                    let mdRes = try await Task.detached(priority: .userInitiated) {
+                        try OfflineAiEngine.shared.recognizeImageData(cropData, format: mainFmt)
+                    }.value
                     if mdRes.ok {
                         let mdClean = mdRes.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let plainClean = NoteCodec.stripHtml(NoteCodec.markdownToHtml(mdClean))
+                        let plainClean = includeMarkdown
+                            ? NoteCodec.stripHtml(NoteCodec.markdownToHtml(mdClean))
+                            : mdClean
                         pageMain = ZoneTextPair(
                             text: plainClean.isEmpty ? mdClean : plainClean,
                             markdown: mdClean
@@ -446,60 +406,69 @@ public enum PdfZoneProcessor {
                         lastError = mdRes.error
                         lastCode = mdRes.code
                     }
+                } catch let vErr as VaultError {
+                    lastError = vErr.localizedDescription
+                    lastCode = "OFFLINE_ERR"
+                } catch {
+                    lastError = "识别失败"
+                    lastCode = "OFFLINE_ERR"
                 }
-
-                if let cropData = crops.hCrop {
-                    let hRes = await OcrClient.recognize(
-                        imageBytes: cropData,
-                        mime: "image/jpeg",
-                        config: ocrConfig,
-                        format: "text",
-                        timeout: 60.0
-                    )
-                    if hRes.ok {
-                        let clean = collapseInlineLines(hRes.text)
-                        if !clean.isEmpty {
-                            pageHdr = "[P\(origPage)] \(clean)"
-                        }
-                    }
-                }
-
-                if let cropData = crops.fCrop {
-                    let fRes = await OcrClient.recognize(
-                        imageBytes: cropData,
-                        mime: "image/jpeg",
-                        config: ocrConfig,
-                        format: "text",
-                        timeout: 60.0
-                    )
-                    if fRes.ok {
-                        let clean = collapseInlineLines(fRes.text)
-                        if !clean.isEmpty && !isBarePageNumber(clean) {
-                            pageFtr = "[P\(origPage)] \(clean)"
-                        }
-                    }
-                }
-
-                segments.append(
-                    BatchSegment(
-                        firstOrigPage: origPage,
-                        lastOrigPage: origPage,
-                        main: pageMain,
-                        headerText: pageHdr,
-                        footerText: pageFtr
-                    )
-                )
-                completed += 1
-                onProgress?(completed, totalSelected)
             }
+
+            if let cropData = crops.hCrop {
+                if let hRes = try? await Task.detached(priority: .userInitiated, operation: {
+                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                }).value, hRes.ok {
+                    let clean = collapseInlineLines(hRes.text)
+                    if !clean.isEmpty {
+                        rawHdr = clean
+                        taggedHdr = "[P\(origPage)] \(clean)"
+                    }
+                }
+            }
+
+            if let cropData = crops.fCrop {
+                if let fRes = try? await Task.detached(priority: .userInitiated, operation: {
+                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                }).value, fRes.ok {
+                    let clean = collapseInlineLines(fRes.text)
+                    if !clean.isEmpty && !isBarePageNumber(clean) {
+                        rawFtr = clean
+                        taggedFtr = "[P\(origPage)] \(clean)"
+                    }
+                }
+            }
+
+            segments.append(
+                BatchSegment(
+                    firstOrigPage: origPage,
+                    lastOrigPage: origPage,
+                    main: pageMain,
+                    headerText: taggedHdr,
+                    footerText: taggedFtr
+                )
+            )
+            pageItems.append(
+                OcrClient.PageZoneItem(
+                    page: origPage,
+                    main: pageMain,
+                    headerText: rawHdr,
+                    footerText: rawFtr
+                )
+            )
+            completed += 1
+            onProgress?(completed, totalSelected)
         }
 
         guard !segments.isEmpty else {
-            return MultiZoneRecognizeResult(
-                ok: false,
-                processedPages: completed,
-                error: lastError.isEmpty ? "未识别到文字" : lastError,
-                code: lastCode.isEmpty ? "EMPTY_RESULT" : lastCode
+            return (
+                MultiZoneRecognizeResult(
+                    ok: false,
+                    processedPages: completed,
+                    error: lastError.isEmpty ? "未识别到文字" : lastError,
+                    code: lastCode.isEmpty ? "EMPTY_RESULT" : lastCode
+                ),
+                pageItems
             )
         }
 
@@ -509,14 +478,17 @@ public enum PdfZoneProcessor {
             || !aggregated.header.text.isEmpty
             || !aggregated.footer.text.isEmpty
         if !hasAnyText && !lastError.isEmpty {
-            return MultiZoneRecognizeResult(
-                ok: false,
-                processedPages: completed,
-                error: lastError,
-                code: lastCode.isEmpty ? "OCR_FAILED" : lastCode
+            return (
+                MultiZoneRecognizeResult(
+                    ok: false,
+                    processedPages: completed,
+                    error: lastError,
+                    code: lastCode.isEmpty ? "OCR_FAILED" : lastCode
+                ),
+                pageItems
             )
         }
-        return aggregated
+        return (aggregated, pageItems)
     }
 
     // MARK: - 4. Cross-Batch Stitching, Header Deduplication & Bare Page-Number Filtering
@@ -708,63 +680,49 @@ public enum PdfZoneProcessor {
         return false
     }
 
-    // MARK: - Private Batch Slicing, Rendering & Parsing Helpers
+    // MARK: - CoreGraphics (`CGPDFDocument` / `CGPDFPage`) Rendering & Zone Cropping Helpers
 
-    private static func openPdfDocumentSafely(url: URL) -> PDFDocument? {
-        if let doc = PDFDocument(url: url) {
-            return doc
+    private static func openCGPDFDocumentSafely(url: URL) -> CGPDFDocument? {
+        if let cgDoc = CGPDFDocument(url as CFURL) {
+            return cgDoc
         }
-        // Only fall back to reading raw bytes into RAM if file size is known and <= 15 MiB (prevents Jetsam OOM on 200 MB corrupt files)
         let maxFallbackBytes = 15 * 1024 * 1024
         if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
            let fileSize = vals.fileSize,
            fileSize > 0 && fileSize <= maxFallbackBytes,
-           let raw = try? Data(contentsOf: url) {
-            return PDFDocument(data: raw)
+           let raw = try? Data(contentsOf: url),
+           let provider = CGDataProvider(data: raw as CFData) {
+            return CGPDFDocument(provider)
         }
         return nil
     }
 
-    private struct PreparedUploadUnit {
-        let pages: [Int]
-        let data: Data
-        let mime: String
-    }
-
-    private static func prepareUploadBatches(doc: PDFDocument, pages: [Int]) -> [PreparedUploadUnit] {
-        guard !pages.isEmpty else { return [] }
-        if let subData = buildSubPdfData(from: doc, oneBasedPages: pages),
-           subData.count <= maxBatchBytes {
-            return [PreparedUploadUnit(pages: pages, data: subData, mime: "application/pdf")]
-        }
-        if pages.count > 1 {
-            let mid = pages.count / 2
-            let left = prepareUploadBatches(doc: doc, pages: Array(pages[..<mid]))
-            let right = prepareUploadBatches(doc: doc, pages: Array(pages[mid...]))
-            return left + right
-        }
-        // Single page > 9.5 MiB: rasterize upright page to sRGB JPEG <= 2400px so it stays well under 15 MiB
-        let singlePage = pages[0]
-        if let pdfPage = doc.page(at: singlePage - 1),
-           let cg = renderUprightPageCGImage(pdfPage, maxEdge: 2400),
-           let jpg = encodeCGImageJpeg(cg, quality: 0.88) {
-            return [PreparedUploadUnit(pages: [singlePage], data: jpg, mime: "image/jpeg")]
-        }
-        if let subData = buildSubPdfData(from: doc, oneBasedPages: [singlePage]) {
-            return [PreparedUploadUnit(pages: [singlePage], data: subData, mime: "application/pdf")]
-        }
-        return []
-    }
-
     internal static func renderUprightPageCGImage(_ page: PDFPage, maxEdge: CGFloat) -> CGImage? {
-        guard let cgPage = page.pageRef,
-              let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else {
+        guard let cgPage = page.pageRef else {
             return nil
         }
-        let pts = uprightPageSize(for: page)
-        let scale = maxEdge / max(1.0, max(pts.width, pts.height))
-        let pxW = max(1, Int((pts.width * scale).rounded()))
-        let pxH = max(1, Int((pts.height * scale).rounded()))
+        return renderUprightCGPDFPage(cgPage, maxEdge: maxEdge)
+    }
+
+    internal static func renderUprightCGPDFPage(_ cgPage: CGPDFPage, maxEdge: CGFloat) -> CGImage? {
+        guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return nil
+        }
+        var box = cgPage.getBoxRect(.cropBox)
+        if box.isEmpty || box.width <= 0 || box.height <= 0 {
+            box = cgPage.getBoxRect(.mediaBox)
+        }
+        guard box.width > 0, box.height > 0 else {
+            return nil
+        }
+
+        let rot = ((Int(cgPage.rotationAngle) % 360) + 360) % 360
+        let swap = (rot == 90 || rot == 270)
+        let ptsW = max(1.0, swap ? box.height : box.width)
+        let ptsH = max(1.0, swap ? box.width : box.height)
+        let scale = maxEdge / max(1.0, max(ptsW, ptsH))
+        let pxW = max(1, Int((ptsW * scale).rounded()))
+        let pxH = max(1, Int((ptsH * scale).rounded()))
 
         guard let ctx = CGContext(
             data: nil,
@@ -782,14 +740,27 @@ public enum PdfZoneProcessor {
         ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
         ctx.interpolationQuality = .high
         ctx.saveGState()
-        ctx.scaleBy(x: CGFloat(pxW) / pts.width, y: CGFloat(pxH) / pts.height)
-        ctx.concatenate(page.transform(for: .cropBox))
+        ctx.scaleBy(x: CGFloat(pxW) / ptsW, y: CGFloat(pxH) / ptsH)
+        switch rot {
+        case 90:
+            ctx.translateBy(x: 0, y: box.width)
+            ctx.rotate(by: -.pi / 2)
+        case 180:
+            ctx.translateBy(x: box.width, y: box.height)
+            ctx.rotate(by: .pi)
+        case 270:
+            ctx.translateBy(x: box.height, y: 0)
+            ctx.rotate(by: .pi / 2)
+        default:
+            break
+        }
+        ctx.translateBy(x: -box.minX, y: -box.minY)
         ctx.drawPDFPage(cgPage)
         ctx.restoreGState()
         return ctx.makeImage()
     }
 
-    private static func cropPageCGImageToJpeg(_ pageCG: CGImage, rect: NormalizedRect) -> Data? {
+    internal static func cropPageCGImageToJpeg(_ pageCG: CGImage, rect: NormalizedRect) -> Data? {
         let c = rect.clamped()
         let W = Double(pageCG.width)
         let H = Double(pageCG.height)
