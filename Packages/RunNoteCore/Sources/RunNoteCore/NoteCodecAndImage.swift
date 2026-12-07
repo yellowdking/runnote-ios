@@ -461,6 +461,17 @@ public enum NoteCodec {
         )
     }
 
+    public static func resolveImageDragWrapMode(relativeX: Double) -> String {
+        guard relativeX.isFinite else { return "none" }
+        if relativeX < 0.34 {
+            return "left"
+        } else if relativeX > 0.66 {
+            return "right"
+        } else {
+            return "none"
+        }
+    }
+
     public static func formatImageAltMeta(_ baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none") -> String {
         let firstPart = String(baseAlt.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
             .replacingOccurrences(of: "]", with: "")
