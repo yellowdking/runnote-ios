@@ -693,38 +693,10 @@ public final class VaultManager: @unchecked Sendable {
     }
 
     @discardableResult
-    public func saveOcrConfig(host: String, port: Int = defaultOcrPort, autoIndex: Bool = true, mode: String = "builtin") throws -> OcrConfig {
+    public func saveOcrConfig(host: String = "", port: Int = defaultOcrPort, autoIndex: Bool = true, mode: String = "offline") throws -> OcrConfig {
         try synchronized {
             _ = try requireUnlocked()
-            let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effMode: String
-            if rawMode.isEmpty {
-                effMode = cleanHostInput.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
-            } else {
-                effMode = RelayGate.normalizeMode(rawMode)
-            }
-
-            let next: OcrConfig
-            if effMode != RelayGate.modeCustom {
-                if !cleanHostInput.isEmpty, let parsed = try? OcrClient.parseEndpoint(cleanHostInput, port: port) {
-                    let savedHost = OcrClient.isBuiltinOcrHost(parsed.host) ? "" : parsed.host
-                    next = OcrConfig(mode: effMode, host: savedHost, port: parsed.port, autoIndex: autoIndex)
-                } else {
-                    let safePort = (1...65535).contains(port) ? port : config.ocr.port
-                    next = OcrConfig(mode: effMode, host: config.ocr.host, port: safePort, autoIndex: autoIndex)
-                }
-            } else {
-                if cleanHostInput.isEmpty {
-                    throw VaultError.invalidArgument("请输入服务地址")
-                }
-                let parsed = try OcrClient.parseEndpoint(cleanHostInput, port: port)
-                if OcrClient.isBuiltinOcrHost(parsed.host) {
-                    next = OcrConfig(mode: RelayGate.modeBuiltin, host: "", port: parsed.port, autoIndex: autoIndex)
-                } else {
-                    next = OcrConfig(mode: RelayGate.modeCustom, host: parsed.host, port: parsed.port, autoIndex: autoIndex)
-                }
-            }
+            let next = OcrConfig(mode: RelayGate.modeOffline, host: "", port: defaultOcrPort, autoIndex: autoIndex)
             config.ocr = next
             try persistConfig()
             return next
@@ -732,38 +704,10 @@ public final class VaultManager: @unchecked Sendable {
     }
 
     @discardableResult
-    public func saveVoiceConfig(host: String, port: Int = defaultVoicePort, mode: String = "builtin") throws -> VoiceConfig {
+    public func saveVoiceConfig(host: String = "", port: Int = defaultVoicePort, mode: String = "offline") throws -> VoiceConfig {
         try synchronized {
             _ = try requireUnlocked()
-            let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let cleanHostInput = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effMode: String
-            if rawMode.isEmpty {
-                effMode = cleanHostInput.isEmpty ? RelayGate.modeBuiltin : RelayGate.modeCustom
-            } else {
-                effMode = RelayGate.normalizeMode(rawMode)
-            }
-
-            let next: VoiceConfig
-            if effMode != RelayGate.modeCustom {
-                if !cleanHostInput.isEmpty, let parsed = try? VoiceClient.parseEndpoint(cleanHostInput, port: port) {
-                    let savedHost = VoiceClient.isBuiltinVoiceHost(parsed.host) ? "" : parsed.host
-                    next = VoiceConfig(mode: effMode, host: savedHost, port: parsed.port)
-                } else {
-                    let safePort = (1...65535).contains(port) ? port : config.voice.port
-                    next = VoiceConfig(mode: effMode, host: config.voice.host, port: safePort)
-                }
-            } else {
-                if cleanHostInput.isEmpty {
-                    throw VaultError.invalidArgument("请输入服务地址")
-                }
-                let parsed = try VoiceClient.parseEndpoint(cleanHostInput, port: port)
-                if VoiceClient.isBuiltinVoiceHost(parsed.host) {
-                    next = VoiceConfig(mode: RelayGate.modeBuiltin, host: "", port: parsed.port)
-                } else {
-                    next = VoiceConfig(mode: RelayGate.modeCustom, host: parsed.host, port: parsed.port)
-                }
-            }
+            let next = VoiceConfig(mode: RelayGate.modeOffline, host: "", port: defaultVoicePort)
             config.voice = next
             try persistConfig()
             return next
