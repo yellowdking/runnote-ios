@@ -253,6 +253,23 @@ struct OcrResultEditorSheet: View {
                         switchFormat(to: nextFmt)
                     }
 
+                    if !currentSources.isEmpty {
+                        Button {
+                            runLocalTableLayoutOcr()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tablecells")
+                                Text("识表")
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .disabled(loadingFormat)
+                    }
+
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button {
                             showTranslateSheet = true
@@ -411,6 +428,29 @@ struct OcrResultEditorSheet: View {
                     text = translated
                 }
                 .environment(\.runPalette, palette)
+            }
+        }
+    }
+
+    private func runLocalTableLayoutOcr() {
+        guard !currentSources.isEmpty, !loadingFormat else { return }
+        cache["\(activeZone):\(activeFormat)"] = text
+        errorHint = ""
+        loadingFormat = true
+        let srcs = currentSources
+        let zoneSnapshot = activeZone
+        Task {
+            let outcome = await OcrLayoutStudioHelper.recognizeTablesAndFormulas(sources: srcs)
+            await MainActor.run {
+                loadingFormat = false
+                if outcome.ok && !outcome.markdown.isEmpty {
+                    cache["\(zoneSnapshot):markdown"] = outcome.markdown
+                    activeFormat = "markdown"
+                    selectedFormat = "markdown"
+                    text = outcome.markdown
+                } else {
+                    errorHint = outcome.error.isEmpty ? "未识别到表格或文字" : outcome.error
+                }
             }
         }
     }
@@ -743,6 +783,7 @@ struct InlineEditableImageCard: View {
     var canMoveDown: Bool = false
     let onTapPreview: () -> Void
     let onTapOcr: () -> Void
+    var onTapTableOcr: (() -> Void)? = nil
     let onTapRectify: () -> Void
     let onTapDelete: () -> Void
     var onResizeChange: ((Int) -> Void)? = nil
@@ -918,6 +959,20 @@ struct InlineEditableImageCard: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(ocrBusy)
+
+                    if let onTapTableOcr, !isAnimatedGif {
+                        Button(action: onTapTableOcr) {
+                            Text("识表")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(palette.bgSurface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(ocrBusy)
+                    }
 
                     if !isAnimatedGif {
                         Button(action: onTapRectify) {
@@ -1247,8 +1302,10 @@ struct TextMarkdownPreviewPane: View {
     let embeds: [TextEmbedItem]
     var voiceClips: [VoiceClipData] = []
     var docAttachments: [DocAttachmentData] = []
+    var videoAttachments: [VideoAttachmentItem] = []
     var readOnly: Bool = false
     var onUpdateDoc: ((DocAttachmentData) -> Void)? = nil
+    var onUpdateVideo: ((VideoAttachmentItem) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
     let vault: VaultManager
     let onPreviewAsset: (String) -> Void
@@ -1260,6 +1317,7 @@ struct TextMarkdownPreviewPane: View {
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
     private static let inlineVoiceRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]+)\\)")
     private static let inlineDocRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(doc://([A-Za-z0-9_-]+)\\)")
+    private static let inlineVideoRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(video://([A-Za-z0-9_-]+)\\)")
     private static let tableDelimiterCellRegex = try? NSRegularExpression(pattern: "^:?-+:?$")
 
     private enum PreviewBlock: Identifiable {
@@ -1632,6 +1690,17 @@ struct TextMarkdownPreviewPane: View {
                     )
                 }
             }
+
+            ForEach(extractVideoIds(in: trimmed), id: \.self) { vidId in
+                if let videoItem = videoAttachments.first(where: { $0.id == vidId }) {
+                    InlineVideoAttachmentCard(
+                        video: videoItem,
+                        vault: vault,
+                        readOnly: readOnly || onUpdateVideo == nil,
+                        onUpdateVideo: onUpdateVideo
+                    )
+                }
+            }
         }
     }
 
@@ -1671,6 +1740,14 @@ struct TextMarkdownPreviewPane: View {
         }
     }
 
+    private func extractVideoIds(in line: String) -> [String] {
+        guard let regex = Self.inlineVideoRegex else { return [] }
+        let ns = line as NSString
+        return regex.matches(in: line, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            m.numberOfRanges >= 3 ? ns.substring(with: m.range(at: 2)) : nil
+        }
+    }
+
     private func stripInlineImages(from line: String) -> String {
         var working = line
         if let regex = Self.inlineAssetRegex {
@@ -1684,6 +1761,10 @@ struct TextMarkdownPreviewPane: View {
         if let dRegex = Self.inlineDocRegex {
             let range = NSRange(working.startIndex..<working.endIndex, in: working)
             working = dRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+        if let vidRegex = Self.inlineVideoRegex {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = vidRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
         }
         return working.trimmingCharacters(in: .whitespaces)
     }
