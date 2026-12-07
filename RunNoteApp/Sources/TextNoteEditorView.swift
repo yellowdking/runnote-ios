@@ -33,6 +33,7 @@ public struct TextNoteEditorView: View {
         case image(id: UUID, assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
         case voice(id: UUID, voiceId: String)
         case doc(id: UUID, docId: String)
+        case video(id: UUID, videoId: String)
 
         var id: UUID {
             switch self {
@@ -40,23 +41,26 @@ public struct TextNoteEditorView: View {
             case .image(let id, _, _, _, _): return id
             case .voice(let id, _): return id
             case .doc(let id, _): return id
+            case .video(let id, _): return id
             }
         }
     }
 
-    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice|doc)://([A-Za-z0-9_-]+)\\)")
+    private static let inlinePasteAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\((asset|voice|doc|video)://([A-Za-z0-9_-]+)\\)")
 
     private static func makeEditableSegments(
         markdown: String,
         embeds: [TextEmbedItem],
         voiceClips: [VoiceClipData] = [],
-        docAttachments: [DocAttachmentData] = []
+        docAttachments: [DocAttachmentData] = [],
+        videoAttachments: [VideoAttachmentItem] = []
     ) -> [EditableSegmentItem] {
         let blocks = NoteCodec.parseBodyBlocks(
             markdown: markdown,
             knownAssetIds: embeds.map(\.assetId),
             knownVoiceIds: voiceClips.map(\.id),
-            knownDocIds: docAttachments.map(\.id)
+            knownDocIds: docAttachments.map(\.id),
+            knownVideoIds: videoAttachments.map(\.id)
         )
         return blocks.map { block in
             switch block {
@@ -68,6 +72,8 @@ public struct TextNoteEditorView: View {
                 return .voice(id: UUID(), voiceId: vid)
             case .doc(let did):
                 return .doc(id: UUID(), docId: did)
+            case .video(let videoId):
+                return .video(id: UUID(), videoId: videoId)
             }
         }
     }
@@ -83,6 +89,8 @@ public struct TextNoteEditorView: View {
                 return .voice(voiceId: vid)
             case .doc(_, let did):
                 return .doc(docId: did)
+            case .video(_, let videoId):
+                return .video(videoId: videoId)
             }
         }
     }
@@ -96,6 +104,7 @@ public struct TextNoteEditorView: View {
     @State private var embeds: [TextEmbedItem]
     @State private var voiceClips: [VoiceClipData]
     @State private var docAttachments: [DocAttachmentData]
+    @State private var videoAttachments: [VideoAttachmentItem]
     @State private var linkedDiagrams: [LinkedDiagramEmbed]
     @State private var editorMode: String = "edit" // "edit" | "preview"
     @State private var saveStatus: String = "已保存"
@@ -122,6 +131,8 @@ public struct TextNoteEditorView: View {
     @State private var showTableSheet: Bool = false
     @State private var showWikiLinkPicker: Bool = false
     @State private var backlinks: [NoteRelationItem] = []
+    @State private var relatedNotes: [NoteSummary] = []
+    @State private var showAlbumVideoPicker: Bool = false
     @State private var showVoicePickerSheet: Bool = false
     @State private var showTranslateSheet: Bool = false
     @State private var autoRecordVoiceId: String?
@@ -142,12 +153,14 @@ public struct TextNoteEditorView: View {
         case ocrFile
         case inlineAudio
         case inlineDoc
+        case inlineVideo
 
         var allowedTypes: [UTType] {
             switch self {
             case .ocrFile: return [.pdf, .image]
             case .inlineAudio: return [.audio]
             case .inlineDoc: return [.pdf, .item]
+            case .inlineVideo: return [.movie, .mpeg4Movie, .quickTimeMovie]
             }
         }
     }
@@ -174,11 +187,13 @@ public struct TextNoteEditorView: View {
         let initialEmbeds = NoteCodec.extractTextEmbeds(content: note.content, markdown: resolvedMd)
         let initialVoice = parseTextVoiceClips(note.content)
         let initialDocs = parseTextDocAttachments(note.content)
+        let initialVideos = parseTextVideoAttachments(note.content)
         let initialSegments = Self.makeEditableSegments(
             markdown: resolvedMd,
             embeds: initialEmbeds,
             voiceClips: initialVoice,
-            docAttachments: initialDocs
+            docAttachments: initialDocs,
+            videoAttachments: initialVideos
         )
         let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(initialSegments))
         self._currentNote = State(initialValue: note)
@@ -192,6 +207,7 @@ public struct TextNoteEditorView: View {
         self._embeds = State(initialValue: initialEmbeds)
         self._voiceClips = State(initialValue: initialVoice)
         self._docAttachments = State(initialValue: initialDocs)
+        self._videoAttachments = State(initialValue: initialVideos)
         self._linkedDiagrams = State(initialValue: NoteCodec.extractLinkedDiagrams(content: note.content))
     }
 
@@ -281,6 +297,7 @@ public struct TextNoteEditorView: View {
                                     canMoveDown: canMoveImage(at: segIdx, direction: 1),
                                     onTapPreview: { previewAssetId = aid },
                                     onTapOcr: { runOcr(assetIds: [aid]) },
+                                    onTapTableOcr: { runTableOcr(assetIds: [aid]) },
                                     onTapRectify: { openRectifierForAsset(aid) },
                                     onTapDelete: { removeImageSegment(segmentId: segId) },
                                     onResizeChange: { w in updateImageSegmentLayout(segmentId: segId, nextWidth: w) },
@@ -342,6 +359,27 @@ public struct TextNoteEditorView: View {
                                         onToast: { viewModel.showToast($0) }
                                     )
                                 }
+                            case .singleVideo(_, let segId, let videoId):
+                                if let videoItem = videoAttachments.first(where: { $0.id == videoId }) {
+                                    InlineVideoAttachmentCard(
+                                        video: videoItem,
+                                        vault: viewModel.vault,
+                                        readOnly: false,
+                                        onUpdateVideo: { updated in
+                                            var fixed = updated
+                                            fixed.id = videoId
+                                            if let idx = videoAttachments.firstIndex(where: { $0.id == videoId }) {
+                                                videoAttachments[idx] = fixed
+                                            } else {
+                                                videoAttachments.append(fixed)
+                                            }
+                                            isDirty = true
+                                            flushSaveImmediately()
+                                        },
+                                        onRemoveVideo: { removeVideoSegment(segmentId: segId) },
+                                        onToast: { viewModel.showToast($0) }
+                                    )
+                                }
                             case .wrappedPair(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let txtId):
                                 let frac = CGFloat(min(65, max(20, wPct))) / 100.0
                                 let fullW = max(240, refW ?? (UIScreen.main.bounds.width - 36))
@@ -359,6 +397,7 @@ public struct TextNoteEditorView: View {
                                             canMoveDown: canMoveImage(at: imgIdx, direction: 1),
                                             onTapPreview: { previewAssetId = aid },
                                             onTapOcr: { runOcr(assetIds: [aid]) },
+                                            onTapTableOcr: { runTableOcr(assetIds: [aid]) },
                                             onTapRectify: { openRectifierForAsset(aid) },
                                             onTapDelete: { removeImageSegment(segmentId: imgId) },
                                             onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
@@ -416,6 +455,7 @@ public struct TextNoteEditorView: View {
                                             canMoveDown: canMoveImage(at: imgIdx, direction: 1),
                                             onTapPreview: { previewAssetId = aid },
                                             onTapOcr: { runOcr(assetIds: [aid]) },
+                                            onTapTableOcr: { runTableOcr(assetIds: [aid]) },
                                             onTapRectify: { openRectifierForAsset(aid) },
                                             onTapDelete: { removeImageSegment(segmentId: imgId) },
                                             onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
@@ -455,6 +495,11 @@ public struct TextNoteEditorView: View {
                                 }
                             )
                         }
+
+                        if !relatedNotes.isEmpty && !viewModel.isNoteLockedEffective(currentNote.id) {
+                            relatedNotesStrip
+                                .padding(.top, 6)
+                        }
                     }
                     .measureContainerWidth(into: $editorContentWidth)
                     .padding(.horizontal, 18)
@@ -471,12 +516,22 @@ public struct TextNoteEditorView: View {
                             embeds: embeds,
                             voiceClips: voiceClips,
                             docAttachments: docAttachments,
+                            videoAttachments: videoAttachments,
                             readOnly: false,
                             onUpdateDoc: { updated in
                                 if let idx = docAttachments.firstIndex(where: { $0.id == updated.id }) {
                                     docAttachments[idx] = updated
                                 } else {
                                     docAttachments.append(updated)
+                                }
+                                isDirty = true
+                                flushSaveImmediately()
+                            },
+                            onUpdateVideo: { updated in
+                                if let idx = videoAttachments.firstIndex(where: { $0.id == updated.id }) {
+                                    videoAttachments[idx] = updated
+                                } else {
+                                    videoAttachments.append(updated)
                                 }
                                 isDirty = true
                                 flushSaveImmediately()
@@ -510,6 +565,10 @@ public struct TextNoteEditorView: View {
                                 },
                                 onRemoveDiagram: { _ in }
                             )
+                        }
+
+                        if !relatedNotes.isEmpty && !viewModel.isNoteLockedEffective(currentNote.id) {
+                            relatedNotesStrip
                         }
                     }
                     .padding(18)
@@ -611,6 +670,12 @@ public struct TextNoteEditorView: View {
                     insertVoiceClipInline(pickedClip, autoStart: false)
                 }
                 .environment(\.runPalette, palette)
+            }
+            .sheet(isPresented: $showAlbumVideoPicker) {
+                AlbumVideoPickerView { tempVideoURL in
+                    guard let tempVideoURL else { return }
+                    importInlineVideoFile(url: tempVideoURL, deleteAfterImport: true)
+                }
             }
             .sheet(isPresented: $showTranslateSheet) {
                 let fullSrc = editSegments.compactMap { seg -> String? in
@@ -797,11 +862,13 @@ public struct TextNoteEditorView: View {
             let nextEmbeds = NoteCodec.extractTextEmbeds(content: nextNote.content, markdown: resolvedMd)
             let nextVoice = parseTextVoiceClips(nextNote.content)
             let nextDocs = parseTextDocAttachments(nextNote.content)
+            let nextVideos = parseTextVideoAttachments(nextNote.content)
             let rebuiltSegs = Self.makeEditableSegments(
                 markdown: resolvedMd,
                 embeds: nextEmbeds,
                 voiceClips: nextVoice,
-                docAttachments: nextDocs
+                docAttachments: nextDocs,
+                videoAttachments: nextVideos
             )
             let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
             currentNote = nextNote
@@ -818,6 +885,7 @@ public struct TextNoteEditorView: View {
             embeds = nextEmbeds
             voiceClips = nextVoice
             docAttachments = nextDocs
+            videoAttachments = nextVideos
             linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: nextNote.content)
             saveStatus = "已保存"
         } else {
@@ -890,6 +958,8 @@ public struct TextNoteEditorView: View {
                 importInlineAudioFile(url: first)
             case .inlineDoc:
                 importInlineDocFile(url: first)
+            case .inlineVideo:
+                importInlineVideoFile(url: first, deleteAfterImport: false)
             }
         case .failure(let err):
             if (err as NSError).code != NSUserCancelledError {
@@ -1012,6 +1082,20 @@ public struct TextNoteEditorView: View {
             }
 
             Menu {
+                if !viewModel.isNoteLockedEffective(currentNote.id) {
+                    let readingThis = OfflineTtsPlayer.shared.isActive && OfflineTtsPlayer.shared.activeNoteId == currentNote.id
+                    Button {
+                        flushSaveImmediately()
+                        let snap = buildNoteSnapshot()
+                        if readingThis {
+                            OfflineTtsPlayer.shared.stop()
+                        } else if !OfflineTtsPlayer.shared.startReading(note: snap) {
+                            viewModel.showToast("暂无可朗读内容")
+                        }
+                    } label: {
+                        Label(readingThis ? "停止朗读" : "朗读", systemImage: readingThis ? "stop.circle" : "speaker.wave.2")
+                    }
+                }
                 if currentNote.noteLock?.enabled == true {
                     Button {
                         flushSaveImmediately()
@@ -1125,6 +1209,26 @@ public struct TextNoteEditorView: View {
                         .foregroundStyle(palette.textPrimary)
                     }
 
+                    Menu {
+                        Button {
+                            showAlbumVideoPicker = true
+                        } label: {
+                            Label("相册视频", systemImage: "video")
+                        }
+                        Button {
+                            presentFileImporter(.inlineVideo)
+                        } label: {
+                            Label("导入视频", systemImage: "video.badge.plus")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "video")
+                            Text("视频")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    }
+
                     Button {
                         showWikiLinkPicker = true
                     } label: {
@@ -1228,6 +1332,11 @@ public struct TextNoteEditorView: View {
                                     runOcr(assetIds: [embeds[0].assetId])
                                 } label: {
                                     Label("识图", systemImage: "photo")
+                                }
+                                Button {
+                                    runTableOcr(assetIds: [embeds[0].assetId])
+                                } label: {
+                                    Label("识表", systemImage: "tablecells.badge.ellipsis")
                                 }
                             }
                             Button {
@@ -1390,6 +1499,9 @@ public struct TextNoteEditorView: View {
         if !docAttachments.isEmpty {
             nextContent["docAttachments"] = .array(docAttachments.map { .object(encodeDocAttachmentJson($0)) })
         }
+        if !videoAttachments.isEmpty {
+            nextContent["videoAttachments"] = .array(videoAttachments.map { .object(encodeVideoAttachmentJson($0)) })
+        }
         updated.content = nextContent
         return updated
     }
@@ -1494,6 +1606,13 @@ public struct TextNoteEditorView: View {
                                 } else {
                                     appendOrMergeText("![文档](doc://\(did))")
                                 }
+                            case .video(let videoId):
+                                if videoAttachments.contains(where: { $0.id == videoId }) {
+                                    expandedItems.append(.video(id: UUID(), videoId: videoId))
+                                    didExpandAnyMedia = true
+                                } else {
+                                    appendOrMergeText("![视频](video://\(videoId))")
+                                }
                             }
                         }
 
@@ -1586,9 +1705,57 @@ public struct TextNoteEditorView: View {
     private func refreshBacklinks() {
         guard viewModel.vaultStatus.unlocked else {
             backlinks = []
+            relatedNotes = []
             return
         }
-        backlinks = (try? NoteLinkGraphEngine.relations(for: currentNote.id, in: viewModel.vault).backlinks) ?? []
+        let targetId = currentNote.id
+        backlinks = (try? NoteLinkGraphEngine.relations(for: targetId, in: viewModel.vault).backlinks) ?? []
+        if viewModel.isNoteLockedEffective(targetId) {
+            relatedNotes = []
+        } else {
+            let vault = viewModel.vault
+            Task.detached(priority: .utility) {
+                let items = vault.relatedNotes(for: targetId, limit: 4)
+                await MainActor.run {
+                    if currentNote.id == targetId && !viewModel.isNoteLockedEffective(targetId) {
+                        relatedNotes = items
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var relatedNotesStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("相关推荐")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.textSecondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(relatedNotes) { item in
+                        Button {
+                            let targetId = item.id
+                            flushSaveImmediately()
+                            Task { await viewModel.openNote(id: targetId) }
+                        } label: {
+                            HStack(spacing: 5) {
+                                NoteTypeBadgeView(type: item.type)
+                                Text(item.title.isEmpty ? "无标题" : item.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.bgInset, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
     }
 
     private func insertWikiLinkInline(noteId: String, noteTitle: String) {
@@ -1644,6 +1811,7 @@ public struct TextNoteEditorView: View {
         case singleImage(segIdx: Int, segId: UUID, assetId: String, widthPercent: Int, wrapMode: String)
         case singleVoice(segIdx: Int, segId: UUID, voiceId: String)
         case singleDoc(segIdx: Int, segId: UUID, docId: String)
+        case singleVideo(segIdx: Int, segId: UUID, videoId: String)
         case wrappedPair(imgIdx: Int, imgId: UUID, assetId: String, widthPercent: Int, wrapMode: String, txtId: UUID)
 
         var id: UUID {
@@ -1652,6 +1820,7 @@ public struct TextNoteEditorView: View {
             case .singleImage(_, let id, _, _, _): return id
             case .singleVoice(_, let id, _): return id
             case .singleDoc(_, let id, _): return id
+            case .singleVideo(_, let id, _): return id
             case .wrappedPair(_, let id, _, _, _, _): return id
             }
         }
@@ -1677,6 +1846,9 @@ public struct TextNoteEditorView: View {
                 i += 1
             case .doc(let dId, let docId):
                 rows.append(.singleDoc(segIdx: i, segId: dId, docId: docId))
+                i += 1
+            case .video(let vidSegId, let videoId):
+                rows.append(.singleVideo(segIdx: i, segId: vidSegId, videoId: videoId))
                 i += 1
             case .text(let txtId, _):
                 rows.append(.singleText(segIdx: i, segId: txtId))
@@ -2055,6 +2227,123 @@ public struct TextNoteEditorView: View {
         viewModel.showToast("已插入文档")
     }
 
+    private func insertVideoAttachmentInline(_ vid: VideoAttachmentItem) {
+        if let idx = videoAttachments.firstIndex(where: { $0.id == vid.id }) {
+            videoAttachments[idx] = vid
+        } else {
+            videoAttachments.append(vid)
+        }
+        let targetIdx: Int? = {
+            if let fid = focusedSegmentId,
+               let exact = editSegments.firstIndex(where: { $0.id == fid }),
+               case .text = editSegments[exact] {
+                return exact
+            }
+            return editSegments.lastIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            })
+        }()
+
+        let afterId = UUID()
+        if let idx = targetIdx, case .text(let segId, let rawText) = editSegments[idx] {
+            let ns = rawText as NSString
+            let clampedOffset = min(max(0, focusedCursorOffset), ns.length)
+            var before = ns.substring(to: clampedOffset)
+            if before.hasSuffix("\n") { before.removeLast() }
+            var after = ns.substring(from: clampedOffset)
+            if after.hasPrefix("\n") { after.removeFirst() }
+            editSegments[idx] = .text(id: segId, content: before)
+            editSegments.insert(.video(id: UUID(), videoId: vid.id), at: idx + 1)
+            editSegments.insert(.text(id: afterId, content: after), at: idx + 2)
+        } else {
+            editSegments.append(.video(id: UUID(), videoId: vid.id))
+            editSegments.append(.text(id: afterId, content: ""))
+        }
+        focusedSegmentId = afterId
+        focusedCursorOffset = 0
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func removeVideoSegment(segmentId: UUID) {
+        guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .video(_, let removedVideoId) = editSegments[idx] else {
+            return
+        }
+        editSegments.remove(at: idx)
+        if idx > 0 && idx < editSegments.count,
+           case .text(let prevId, let prevStr) = editSegments[idx - 1],
+           case .text(_, let nextStr) = editSegments[idx] {
+            let merged = prevStr.isEmpty ? nextStr : (nextStr.isEmpty ? prevStr : "\(prevStr)\n\(nextStr)")
+            editSegments[idx - 1] = .text(id: prevId, content: merged)
+            editSegments.remove(at: idx)
+            focusedSegmentId = prevId
+        }
+        if !editSegments.contains(where: {
+            if case .text = $0 { return true }
+            return false
+        }) {
+            let fallbackId = UUID()
+            editSegments.append(.text(id: fallbackId, content: ""))
+            focusedSegmentId = fallbackId
+        }
+        let stillUsed = editSegments.contains {
+            if case .video(_, let vidId) = $0 { return vidId == removedVideoId }
+            return false
+        }
+        if !stillUsed {
+            videoAttachments.removeAll { $0.id == removedVideoId }
+        }
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        isDirty = true
+        flushSaveImmediately()
+    }
+
+    private func importInlineVideoFile(url: URL, deleteAfterImport: Bool) {
+        Task { @MainActor in
+            let accessed = !deleteAfterImport && url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+                if deleteAfterImport { try? FileManager.default.removeItem(at: url) }
+            }
+            guard let bytes = try? Data(contentsOf: url), !bytes.isEmpty else {
+                viewModel.showToast("读取视频失败")
+                return
+            }
+            guard bytes.count <= VideoAttachmentHelper.maxVideoBytes else {
+                viewModel.showToast("视频体积过大")
+                return
+            }
+            let (mime, _, fileName) = VideoAttachmentHelper.normalizeVideoMimeAndExt(url: url)
+            let (posterJpeg, durationMs) = await VideoAttachmentHelper.extractPosterAndDuration(from: url)
+
+            guard let savedVideo = try? viewModel.vault.saveAsset(rawBytes: bytes, mime: mime, transcodeIfNeeded: false) else {
+                viewModel.showToast("保存视频失败")
+                return
+            }
+            var posterAid = ""
+            if let posterJpeg, !posterJpeg.isEmpty,
+               let savedPoster = try? viewModel.vault.saveAsset(rawBytes: posterJpeg, mime: "image/jpeg", transcodeIfNeeded: false) {
+                posterAid = savedPoster.assetId
+            }
+
+            let vidId = "vid-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))"
+            let newItem = VideoAttachmentItem(
+                id: vidId,
+                assetId: savedVideo.assetId,
+                posterAssetId: posterAid,
+                fileName: fileName,
+                mime: savedVideo.mime,
+                durationMs: durationMs,
+                sizeBytes: Int64(bytes.count)
+            )
+            insertVideoAttachmentInline(newItem)
+            viewModel.showToast("已插入视频")
+        }
+    }
+
     private func createBlankInlineDoc(kind: String) {
         guard let blank = try? OfficeCodec.createBlank(kind: kind),
               let saved = try? viewModel.vault.saveAsset(rawBytes: blank.data, mime: blank.mime, transcodeIfNeeded: false) else {
@@ -2138,11 +2427,13 @@ public struct TextNoteEditorView: View {
         let nextEmbeds = NoteCodec.extractTextEmbeds(content: updatedNote.content, markdown: resolvedMd)
         let nextVoice = parseTextVoiceClips(updatedNote.content)
         let nextDocs = parseTextDocAttachments(updatedNote.content)
+        let nextVideos = parseTextVideoAttachments(updatedNote.content)
         let rebuiltSegs = Self.makeEditableSegments(
             markdown: resolvedMd,
             embeds: nextEmbeds,
             voiceClips: nextVoice,
-            docAttachments: nextDocs
+            docAttachments: nextDocs,
+            videoAttachments: nextVideos
         )
         let canonicalMd = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(rebuiltSegs))
         markdownBody = canonicalMd
@@ -2151,6 +2442,7 @@ public struct TextNoteEditorView: View {
         embeds = nextEmbeds
         voiceClips = nextVoice
         docAttachments = nextDocs
+        videoAttachments = nextVideos
         linkedDiagrams = NoteCodec.extractLinkedDiagrams(content: updatedNote.content)
         isDirty = false
         saveStatus = "已保存"
@@ -2325,6 +2617,39 @@ public struct TextNoteEditorView: View {
         }
     }
 
+    private func runTableOcr(assetIds: [String]) {
+        guard !assetIds.isEmpty, !ocrBusy else { return }
+        ocrBusy = true
+        let vault = viewModel.vault
+        Task {
+            var sources: [OcrSourceItem] = []
+            for aid in assetIds {
+                guard let (bytes, mime) = try? vault.getAssetBytes(assetId: aid),
+                      bytes.count <= 15 * 1024 * 1024 else { continue }
+                let isLong = (mime.lowercased() != "application/pdf") && OcrClient.isLongScreenshot(bytes)
+                sources.append(OcrSourceItem(data: bytes, mime: mime, isLongScreenshot: isLong))
+            }
+            let outcome = await OcrLayoutStudioHelper.recognizeTablesAndFormulas(sources: sources)
+            await MainActor.run {
+                ocrBusy = false
+                if outcome.ok && !outcome.markdown.isEmpty {
+                    activeDraftAssetIds = assetIds
+                    alreadyAutoIndexedDraftText = ""
+                    ocrDraft = OcrDraftPayload(
+                        assetIds: assetIds,
+                        initialFormat: "markdown",
+                        initialText: outcome.markdown,
+                        perItemInitialTexts: sources.count == 1 ? [outcome.markdown] : [],
+                        sources: sources,
+                        allowRectify: assetIds.count == 1
+                    )
+                } else {
+                    viewModel.showToast(outcome.error.isEmpty ? "未识别到表格或文字" : outcome.error)
+                }
+            }
+        }
+    }
+
     private func handleImportedOcrFile(url: URL) {
         let ocrCfg = viewModel.config.ocr
         guard ocrCfg.configured else {
@@ -2468,4 +2793,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
