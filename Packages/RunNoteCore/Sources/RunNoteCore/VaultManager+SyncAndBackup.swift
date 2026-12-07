@@ -14,6 +14,10 @@ extension VaultManager {
             let normScope = FtsSearchEngine.normalizeScope(scope)
             let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if q.isEmpty {
+                let nonTrashedCount = index.values.reduce(0) { $0 + ($1.trashed ? 0 : 1) }
+                if normScope == "image_semantic" && ftsEngine.indexedCount == 0 && nonTrashedCount > 0 {
+                    rebuildFtsIndexUnlocked(persistDocCache: true)
+                }
                 let baseList = try listNotes(trashed: false).filter { entry in
                     switch normScope {
                     case "voice":
@@ -33,12 +37,29 @@ extension VaultManager {
                             return !diskNote.syncMeta.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         }
                         return false
+                    case "image_semantic":
+                        if isNoteLockedEffectiveUnlocked(entry.id) {
+                            return false
+                        }
+                        if let indexed = ftsEngine.indexedDocument(for: entry.id) {
+                            return !indexed.visualText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        }
+                        return false
                     default:
                         return true
                     }
                 }
-                return baseList.prefix(20).map {
-                    SearchResultItem(summary: $0, snippet: $0.excerpt, matchSource: "content")
+                return baseList.prefix(20).map { item in
+                    if normScope == "image_semantic",
+                       let indexed = ftsEngine.indexedDocument(for: item.id),
+                       !indexed.visualText.isEmpty {
+                        return SearchResultItem(
+                            summary: item,
+                            snippet: String(indexed.visualText.prefix(72)),
+                            matchSource: "image_semantic"
+                        )
+                    }
+                    return SearchResultItem(summary: item, snippet: item.excerpt, matchSource: "content")
                 }
             }
 
@@ -58,6 +79,7 @@ extension VaultManager {
         var docs: [FtsIndexedDocument] = []
         docs.reserveCapacity(index.count)
         var cacheDirty = false
+        var visualCacheDirty = false
 
         for (nid, summary) in index where !summary.trashed {
             guard let f = try? noteFile(nid),
@@ -74,6 +96,7 @@ extension VaultManager {
                         ocrText: lockedFallback ? "" : summary.ocrText,
                         attachmentText: "",
                         voiceText: lockedFallback ? "" : (summary.type == "voice" ? summary.searchText : ""),
+                        visualText: "",
                         excerpt: lockedFallback ? "已加锁" : summary.excerpt,
                         updatedAt: summary.updatedAt,
                         isLocked: lockedFallback
@@ -83,12 +106,16 @@ extension VaultManager {
             }
             let built = buildFtsDocumentUnlocked(note: note, summary: summary, key: key)
             if built.cacheDirtied { cacheDirty = true }
+            if built.visualCacheDirtied { visualCacheDirty = true }
             docs.append(built.doc)
         }
 
         ftsEngine.replaceAll(docs)
         if cacheDirty && persistDocCache {
             try? persistDocTextCache()
+        }
+        if visualCacheDirty && persistDocCache {
+            try? persistVisualTagsCache()
         }
     }
 
@@ -103,13 +130,16 @@ extension VaultManager {
         if built.cacheDirtied && persistDocCache {
             try? persistDocTextCache()
         }
+        if built.visualCacheDirtied && persistDocCache {
+            try? persistVisualTagsCache()
+        }
     }
 
     private func buildFtsDocumentUnlocked(
         note: Note,
         summary: NoteSummary,
         key: Data
-    ) -> (doc: FtsIndexedDocument, cacheDirtied: Bool) {
+    ) -> (doc: FtsIndexedDocument, cacheDirtied: Bool, visualCacheDirtied: Bool) {
         let normType = note.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if isNoteLockedEffectiveUnlocked(note.id, note: note) {
             let maskedDoc = FtsIndexedDocument(
@@ -121,16 +151,18 @@ extension VaultManager {
                 ocrText: "",
                 attachmentText: "",
                 voiceText: "",
+                visualText: "",
                 excerpt: "已加锁",
                 updatedAt: summary.updatedAt,
                 isLocked: true
             )
-            return (maskedDoc, false)
+            return (maskedDoc, false, false)
         }
 
         let bodyText = NoteBlockRegistry.shared.extractBodySearchTextExcludingAttachmentsAndVoice(for: note)
         let voiceText = Self.extractVoiceSearchText(for: note)
         let (attachmentText, cacheDirtied) = extractAttachmentSearchTextUnlocked(for: note, key: key)
+        let (visualText, visualCacheDirtied) = extractVisualSearchTextUnlocked(for: note, key: key)
         let effOcr = note.syncMeta.ocrText.isEmpty ? summary.ocrText : note.syncMeta.ocrText
         let (_, liveExcerpt) = NoteCodec.extractSearchAndExcerpt(note)
 
@@ -143,11 +175,163 @@ extension VaultManager {
             ocrText: effOcr,
             attachmentText: attachmentText,
             voiceText: voiceText,
+            visualText: visualText,
             excerpt: liveExcerpt,
             updatedAt: summary.updatedAt,
             isLocked: false
         )
-        return (doc, cacheDirtied)
+        return (doc, cacheDirtied, visualCacheDirtied)
+    }
+
+    private func extractVisualSearchTextUnlocked(
+        for note: Note,
+        key: Data
+    ) -> (text: String, cacheDirtied: Bool) {
+        let candidateAids = NoteParcelCodec.collectNoteAssetIds(note)
+        guard !candidateAids.isEmpty else { return ("", false) }
+
+        var parts: [String] = []
+        var seenTags = Set<String>()
+        var cacheDirty = false
+
+        func appendTags(_ raw: String) {
+            for token in raw.split(whereSeparator: { $0.isWhitespace }) {
+                let clean = String(token).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && seenTags.insert(clean).inserted {
+                    parts.append(clean)
+                }
+            }
+        }
+
+        for aid in candidateAids {
+            if let cached = visualTagsCache[aid] {
+                if !cached.isEmpty {
+                    appendTags(cached)
+                }
+                continue
+            }
+            if nonImageAssetIds.contains(aid) {
+                continue
+            }
+            guard let (rawBytes, storedMime) = try? getAssetBytesUnlocked(assetId: aid, key: key) else {
+                continue
+            }
+            let lowMime = storedMime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard lowMime.hasPrefix("image/") else {
+                nonImageAssetIds.insert(aid)
+                continue
+            }
+            let extracted = SemanticVisionEngine.extractVisualTags(from: rawBytes)
+            visualTagsCache[aid] = extracted
+            cacheDirty = true
+            if !extracted.isEmpty {
+                appendTags(extracted)
+            }
+        }
+
+        guard !parts.isEmpty else { return ("", cacheDirty) }
+        return (String(parts.joined(separator: " ").prefix(8_000)), cacheDirty)
+    }
+
+    /// Computes semantically related notes using TF-IDF + visual tags + NaturalLanguage embeddings,
+    /// strictly excluding self, already-linked notes (outgoing/backlinks/nodeLinks/linkedDiagrams), and locked notes.
+    public func relatedNotes(for noteId: String, limit: Int = 4) -> [NoteSummary] {
+        synchronized {
+            guard dek != nil, limit > 0 else { return [] }
+            let cleanId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty,
+                  let targetSummary = index[cleanId],
+                  !targetSummary.trashed,
+                  !isNoteLockedEffectiveUnlocked(cleanId) else {
+                return []
+            }
+
+            let nonTrashedCount = index.values.reduce(0) { $0 + ($1.trashed ? 0 : 1) }
+            if ftsEngine.indexedCount == 0 && nonTrashedCount > 0 {
+                rebuildFtsIndexUnlocked(persistDocCache: true)
+            }
+
+            var excluded: Set<String> = [cleanId]
+            for (nid, summary) in index {
+                if summary.trashed || isNoteLockedEffectiveUnlocked(nid) {
+                    excluded.insert(nid)
+                }
+            }
+
+            if let rels = try? NoteLinkGraphEngine.relations(for: cleanId, in: self) {
+                for item in rels.outgoing where !item.noteId.isEmpty {
+                    excluded.insert(item.noteId)
+                }
+                for item in rels.backlinks where !item.noteId.isEmpty {
+                    excluded.insert(item.noteId)
+                }
+                for list in rels.nodeLinks.values {
+                    for ref in list where !ref.noteId.isEmpty {
+                        excluded.insert(ref.noteId)
+                    }
+                }
+            }
+
+            if let key = dek,
+               let f = try? noteFile(cleanId),
+               let targetNote = try? readEncryptedNote(f, noteId: cleanId, key: key) {
+                for diag in NoteCodec.extractLinkedDiagrams(content: targetNote.content) where !diag.sourceNoteId.isEmpty {
+                    excluded.insert(diag.sourceNoteId)
+                }
+            }
+            if let key = dek {
+                for (nid, summary) in index where !summary.trashed && !excluded.contains(nid) {
+                    if let f = try? noteFile(nid),
+                       let otherNote = try? readEncryptedNote(f, noteId: nid, key: key) {
+                        for diag in NoteCodec.extractLinkedDiagrams(content: otherNote.content) where diag.sourceNoteId == cleanId {
+                            excluded.insert(nid)
+                        }
+                    }
+                }
+            }
+
+            var corpus: [SemanticVisionEngine.SemanticCorpusItem] = []
+            corpus.reserveCapacity(index.count)
+            for (nid, summary) in index where !summary.trashed && !isNoteLockedEffectiveUnlocked(nid) {
+                if let indexed = ftsEngine.indexedDocument(for: nid), !indexed.isLocked {
+                    let fullBody = [
+                        indexed.bodyText,
+                        indexed.ocrText,
+                        indexed.attachmentText,
+                        indexed.voiceText,
+                    ].filter { !$0.isEmpty }.joined(separator: "\n")
+                    corpus.append(
+                        SemanticVisionEngine.SemanticCorpusItem(
+                            noteId: nid,
+                            title: summary.title,
+                            tags: summary.tags,
+                            bodyText: fullBody,
+                            visualText: indexed.visualText,
+                            updatedAt: summary.updatedAt
+                        )
+                    )
+                } else {
+                    corpus.append(
+                        SemanticVisionEngine.SemanticCorpusItem(
+                            noteId: nid,
+                            title: summary.title,
+                            tags: summary.tags,
+                            bodyText: "\(summary.searchText)\n\(summary.ocrText)",
+                            visualText: "",
+                            updatedAt: summary.updatedAt
+                        )
+                    )
+                }
+            }
+
+            let rankedIds = SemanticVisionEngine.rankRelatedNoteIds(
+                targetId: cleanId,
+                corpus: corpus,
+                excludedIds: excluded,
+                limit: limit
+            )
+            return rankedIds.compactMap { index[$0] }
+        }
     }
 
     internal static func extractVoiceSearchText(for note: Note) -> String {
@@ -156,8 +340,9 @@ extension VaultManager {
 
         func appendClipTerms(_ clip: VoiceClipData) {
             if !clip.transcript.isEmpty { parts.append(clip.transcript) }
-            for seg in clip.transcriptSegments where !seg.text.isEmpty {
-                parts.append(seg.text)
+            for seg in clip.transcriptSegments {
+                if !seg.speaker.isEmpty { parts.append(seg.speaker) }
+                if !seg.text.isEmpty { parts.append(seg.text) }
             }
             if let tr = clip.translation?.text, !tr.isEmpty { parts.append(tr) }
             if !clip.summaryNote.isEmpty { parts.append(clip.summaryNote) }
@@ -229,6 +414,23 @@ extension VaultManager {
             }
         }
 
+        var videoParts: [String] = []
+        for vidAtt in parseTextVideoAttachments(note.content) {
+            if !vidAtt.fileName.isEmpty {
+                videoParts.append(vidAtt.fileName)
+            }
+            for m in vidAtt.markers where !m.text.isEmpty {
+                videoParts.append(m.text)
+            }
+            if !vidAtt.transcript.isEmpty {
+                videoParts.append(vidAtt.transcript)
+            }
+            for seg in vidAtt.segments {
+                if !seg.speaker.isEmpty { videoParts.append(seg.speaker) }
+                if !seg.text.isEmpty { videoParts.append(seg.text) }
+            }
+        }
+
         for docAtt in parseTextDocAttachments(note.content) {
             registerCandidate(
                 assetId: docAtt.assetId,
@@ -256,9 +458,9 @@ extension VaultManager {
             registerCandidate(assetId: aid, fileName: "", mime: "", explicitDoc: false)
         }
 
-        guard !orderedAids.isEmpty else { return ("", false) }
+        guard !orderedAids.isEmpty || !videoParts.isEmpty else { return ("", false) }
 
-        var parts: [String] = []
+        var parts: [String] = videoParts
         var cacheDirty = false
 
         for aid in orderedAids {
@@ -1110,7 +1312,7 @@ extension VaultManager {
         let fm = FileManager.default
         var fileEntries: [(name: String, fileURL: URL)] = []
 
-        for rel in ["vault.json", "config.enc", "index.enc", "doc_text_cache.enc"] {
+        for rel in ["vault.json", "config.enc", "index.enc", "doc_text_cache.enc", "visual_tags_cache.enc"] {
             let p = dataDir.appendingPathComponent(rel)
             if fm.fileExists(atPath: p.path) {
                 fileEntries.append((rel, p))
@@ -1210,7 +1412,7 @@ extension VaultManager {
                     return
                 }
 
-                let allowed = (name == "vault.json" || name == "config.enc" || name == "index.enc" || name == "doc_text_cache.enc")
+                let allowed = (name == "vault.json" || name == "config.enc" || name == "index.enc" || name == "doc_text_cache.enc" || name == "visual_tags_cache.enc")
                     || (parts.count == 2 && parts[0] == "notes" && parts[1].hasSuffix(".rn") && NoteCodec.isValidSafeId(String(parts[1].dropLast(3))))
                     || (parts.count == 2 && parts[0] == "assets" && parts[1].hasSuffix(".rna") && NoteCodec.isValidAssetId(String(parts[1].dropLast(4))))
                     || (parts.count == 3 && parts[0] == "history" && NoteCodec.isValidSafeId(parts[1]) && parts[2].hasSuffix(".rnh") && NoteCodec.isValidSafeId(String(parts[2].dropLast(4))))
@@ -1232,7 +1434,7 @@ extension VaultManager {
 
             // Atomic two-phase directory & root-file swap with rollback if any move fails
             try fm.createDirectory(at: rollbackDir, withIntermediateDirectories: true)
-            let swapItems = ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "doc_text_cache.enc", "sync_state.enc"]
+            let swapItems = ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "doc_text_cache.enc", "visual_tags_cache.enc", "sync_state.enc"]
             var movedToRollback: [String] = []
             var movedFromStage: [String] = []
 
@@ -1244,7 +1446,7 @@ extension VaultManager {
                         movedToRollback.append(item)
                     }
                 }
-                for item in ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "doc_text_cache.enc"] {
+                for item in ["notes", "assets", "history", "vault.json", "config.enc", "index.enc", "doc_text_cache.enc", "visual_tags_cache.enc"] {
                     let stagedURL = stageDir.appendingPathComponent(item)
                     if fm.fileExists(atPath: stagedURL.path) {
                         try fm.moveItem(at: stagedURL, to: dataDir.appendingPathComponent(item))
