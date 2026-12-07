@@ -185,8 +185,10 @@ extension OcrClient {
                 mirrorEven: mirrorEven,
                 pageRangeSpec: pagesSpec ?? ""
             )
+            let pdfDoc = PDFDocument(data: payloadBytes)
             let localOut = await PdfZoneProcessor.recognizeCGPDFDocumentLocally(
                 cgDoc: cgDoc,
+                pdfDoc: pdfDoc,
                 zones: zonesCfg,
                 includeMarkdown: includeMarkdown
             )
@@ -208,40 +210,42 @@ extension OcrClient {
             )
         }
 
-        // Single raster image with optional zone crops
+        // Single raster image with optional lossless zone crops
         if main != nil || header != nil || footer != nil {
-            let normBytes = (try? ImageTranscoder.normalizeForOcr(payloadBytes).0) ?? payloadBytes
-            guard let src = CGImageSourceCreateWithData(normBytes as CFData, nil),
-                  let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            guard let pre = try? OcrPreprocessEngine.decodeAndNormalizeImage(payloadBytes) else {
                 return RawZoneBatchResponse(ok: false, error: "图片数据无效", code: "INVALID_IMAGE")
             }
-            let mCrop = main.flatMap { PdfZoneProcessor.cropPageCGImageToJpeg(cgImg, rect: $0) }
-            let hCrop = header.flatMap { PdfZoneProcessor.cropPageCGImageToJpeg(cgImg, rect: $0) }
-            let fCrop = footer.flatMap { PdfZoneProcessor.cropPageCGImageToJpeg(cgImg, rect: $0) }
+            let cgImg = pre.cgImage
+            let mCropCG = main.flatMap { PdfZoneProcessor.cropPageCGImage(cgImg, rect: $0) }
+            let hCropCG = header.flatMap { PdfZoneProcessor.cropPageCGImage(cgImg, rect: $0) }
+            let fCropCG = footer.flatMap { PdfZoneProcessor.cropPageCGImage(cgImg, rect: $0) }
 
             var mainPair = ZoneTextPair()
             var hdrText = ""
             var ftrText = ""
 
-            if let cropData = mCrop {
+            if let cropCG = mCropCG {
                 if let res = try? await Task.detached(priority: .userInitiated, operation: {
-                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: includeMarkdown ? "markdown" : "text")
+                    try OfflineAiEngine.shared.recognizeCGImageDirect(
+                        cropCG,
+                        format: includeMarkdown ? "markdown" : "text"
+                    )
                 }).value, res.ok {
                     let mdClean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let plainClean = includeMarkdown ? NoteCodec.stripHtml(NoteCodec.markdownToHtml(mdClean)) : mdClean
                     mainPair = ZoneTextPair(text: plainClean.isEmpty ? mdClean : plainClean, markdown: mdClean)
                 }
             }
-            if let cropData = hCrop {
+            if let cropCG = hCropCG {
                 if let res = try? await Task.detached(priority: .userInitiated, operation: {
-                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                    try OfflineAiEngine.shared.recognizeCGImageDirect(cropCG, format: "text")
                 }).value, res.ok {
                     hdrText = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
-            if let cropData = fCrop {
+            if let cropCG = fCropCG {
                 if let res = try? await Task.detached(priority: .userInitiated, operation: {
-                    try OfflineAiEngine.shared.recognizeImageData(cropData, format: "text")
+                    try OfflineAiEngine.shared.recognizeCGImageDirect(cropCG, format: "text")
                 }).value, res.ok {
                     let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !PdfZoneProcessor.isBarePageNumber(clean) {
