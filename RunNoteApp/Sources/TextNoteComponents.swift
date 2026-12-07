@@ -4,6 +4,7 @@ import Photos
 import RunNoteCore
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // MARK: - Memory-Safe ImageIO Downsampler
 
@@ -236,7 +237,11 @@ struct OcrResultEditorSheet: View {
     }
 
     private var canRectifySingleImage: Bool {
-        draft.allowRectify && draft.multiZone == nil && currentSources.count == 1 && !currentSources[0].isPdf
+        draft.allowRectify
+            && draft.multiZone == nil
+            && currentSources.count == 1
+            && !currentSources[0].isPdf
+            && !ImageTranscoder.isGifBytes(currentSources[0].data)
     }
 
     var body: some View {
@@ -712,6 +717,379 @@ extension View {
     }
 }
 
+private func wrapModeConciseLabel(_ wrapMode: String) -> String {
+    switch wrapMode {
+    case "left": return "左环绕"
+    case "right": return "右环绕"
+    default: return "上下包裹"
+    }
+}
+
+private final class Grip2DPanGestureRecognizer: UIPanGestureRecognizer {
+    var initialTouchLocationInView: CGPoint = .zero
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let first = touches.first, let v = view {
+            initialTouchLocationInView = first.location(in: v)
+        }
+        super.touchesBegan(touches, with: event)
+    }
+}
+
+/// Transparent UIKit touch coordinator for inline note images & animated GIFs inside `ScrollView`:
+/// - Vertical 1-finger flicks pass straight through to `UIScrollView` (`abs(vel.x) <= abs(vel.y) * 1.25` fails immediately)
+/// - Horizontal 1-finger drag tracks X across the editor canvas for live `左环绕` / `上下包裹` / `右环绕` auto-wrap
+/// - Optional top-leading `⋮⋮` 2D grip (`x <= 38, y <= 38`) tracks BOTH horizontal wrap AND vertical `±56pt` paragraph reorder
+/// - Stationary long-press (`0.45s`) triggers medium haptic + direct OCR (`识图`)
+/// - 2-finger `UIPinchGestureRecognizer` drives continuous linear 60fps resize
+/// - Single tap opens fullscreen image/GIF viewer while excluding top-trailing `×` delete button hit region
+private struct InlineImageTouchOverlayView: UIViewRepresentable {
+    var referenceContainerWidth: CGFloat
+    var hasTopLeadingGrip: Bool = false
+    var excludeTopTrailingCorner: Bool = false
+    var onTap: () -> Void
+    var onLongPress: (() -> Void)? = nil
+    var onPinchBegan: (() -> Void)? = nil
+    var onPinchChanged: ((Double) -> Void)? = nil
+    var onPinchEnded: ((Double) -> Void)? = nil
+    var onWrapDragChanged: ((String, CGFloat) -> Void)? = nil
+    var onWrapDragEnded: ((String) -> Void)? = nil
+    var onMoveVerticalStep: ((Int) -> Void)? = nil
+
+    func makeUIView(context: Context) -> TouchOverlayUIView {
+        let v = TouchOverlayUIView()
+        v.backgroundColor = .clear
+        v.isMultipleTouchEnabled = true
+        applyCallbacks(to: v)
+        return v
+    }
+
+    func updateUIView(_ uiView: TouchOverlayUIView, context: Context) {
+        applyCallbacks(to: uiView)
+    }
+
+    private func applyCallbacks(to v: TouchOverlayUIView) {
+        v.referenceContainerWidth = referenceContainerWidth
+        v.hasTopLeadingGrip = hasTopLeadingGrip
+        v.excludeTopTrailingCorner = excludeTopTrailingCorner
+        v.onTap = onTap
+        v.onLongPress = onLongPress
+        v.onPinchBegan = onPinchBegan
+        v.onPinchChanged = onPinchChanged
+        v.onPinchEnded = onPinchEnded
+        v.onWrapDragChanged = onWrapDragChanged
+        v.onWrapDragEnded = onWrapDragEnded
+        v.onMoveVerticalStep = onMoveVerticalStep
+    }
+
+    final class TouchOverlayUIView: UIView, UIGestureRecognizerDelegate {
+        var referenceContainerWidth: CGFloat = 320
+        var hasTopLeadingGrip: Bool = false
+        var excludeTopTrailingCorner: Bool = false
+        var onTap: (() -> Void)?
+        var onLongPress: (() -> Void)?
+        var onPinchBegan: (() -> Void)?
+        var onPinchChanged: ((Double) -> Void)?
+        var onPinchEnded: ((Double) -> Void)?
+        var onWrapDragChanged: ((String, CGFloat) -> Void)?
+        var onWrapDragEnded: ((String) -> Void)?
+        var onMoveVerticalStep: ((Int) -> Void)?
+
+        private var tapRecognizer: UITapGestureRecognizer!
+        private var longPressRecognizer: UILongPressGestureRecognizer!
+        private var pinchRecognizer: UIPinchGestureRecognizer!
+        private var horizontalPanRecognizer: UIPanGestureRecognizer!
+        private var grip2DPanRecognizer: Grip2DPanGestureRecognizer!
+
+        private var isPinching: Bool = false
+        private var isDraggingWrap: Bool = false
+        private var lastPreviewWrapMode: String = ""
+        private var dragStartScrollX: CGFloat = 0
+        private var gripAnchorWindowY: CGFloat = 0
+        private var suppressTapUntil: CFTimeInterval = 0
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            setupRecognizers()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setupRecognizers()
+        }
+
+        private func setupRecognizers() {
+            grip2DPanRecognizer = Grip2DPanGestureRecognizer(target: self, action: #selector(handleGrip2DPan(_:)))
+            grip2DPanRecognizer.minimumNumberOfTouches = 1
+            grip2DPanRecognizer.maximumNumberOfTouches = 1
+            grip2DPanRecognizer.cancelsTouchesInView = true
+            grip2DPanRecognizer.delegate = self
+            addGestureRecognizer(grip2DPanRecognizer)
+
+            horizontalPanRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handleHorizontalPan(_:)))
+            horizontalPanRecognizer.minimumNumberOfTouches = 1
+            horizontalPanRecognizer.maximumNumberOfTouches = 1
+            horizontalPanRecognizer.cancelsTouchesInView = true
+            horizontalPanRecognizer.delegate = self
+            horizontalPanRecognizer.require(toFail: grip2DPanRecognizer)
+            addGestureRecognizer(horizontalPanRecognizer)
+
+            longPressRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            longPressRecognizer.minimumPressDuration = 0.45
+            longPressRecognizer.allowableMovement = 12
+            longPressRecognizer.cancelsTouchesInView = true
+            longPressRecognizer.delegate = self
+            addGestureRecognizer(longPressRecognizer)
+
+            pinchRecognizer = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            pinchRecognizer.cancelsTouchesInView = true
+            pinchRecognizer.delegate = self
+            addGestureRecognizer(pinchRecognizer)
+
+            tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            tapRecognizer.numberOfTapsRequired = 1
+            tapRecognizer.numberOfTouchesRequired = 1
+            tapRecognizer.cancelsTouchesInView = false
+            tapRecognizer.delegate = self
+            tapRecognizer.require(toFail: longPressRecognizer)
+            tapRecognizer.require(toFail: grip2DPanRecognizer)
+            tapRecognizer.require(toFail: horizontalPanRecognizer)
+            addGestureRecognizer(tapRecognizer)
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            guard bounds.contains(point) else { return false }
+            if excludeTopTrailingCorner && point.x >= max(36, bounds.width - 38) && point.y <= 38 {
+                return false
+            }
+            return true
+        }
+
+        private func isInTopLeadingGripZone(_ pt: CGPoint) -> Bool {
+            hasTopLeadingGrip && pt.x >= 0 && pt.x <= 38 && pt.y >= 0 && pt.y <= 38
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === grip2DPanRecognizer {
+                guard hasTopLeadingGrip, (onWrapDragChanged != nil || onMoveVerticalStep != nil) else {
+                    return false
+                }
+                return isInTopLeadingGripZone(grip2DPanRecognizer.initialTouchLocationInView)
+            }
+            if gestureRecognizer === horizontalPanRecognizer {
+                guard onWrapDragChanged != nil,
+                      !isPinching,
+                      longPressRecognizer.state != .began,
+                      longPressRecognizer.state != .changed else {
+                    return false
+                }
+                let vel = horizontalPanRecognizer.velocity(in: self)
+                return abs(vel.x) > abs(vel.y) * 1.25
+            }
+            if gestureRecognizer === longPressRecognizer {
+                guard onLongPress != nil, !isPinching, !isDraggingWrap else { return false }
+                let pt = longPressRecognizer.location(in: self)
+                return !isInTopLeadingGripZone(pt)
+            }
+            if gestureRecognizer === pinchRecognizer {
+                return onPinchChanged != nil
+            }
+            if gestureRecognizer === tapRecognizer {
+                guard !isPinching, !isDraggingWrap, CACurrentMediaTime() >= suppressTapUntil else {
+                    return false
+                }
+                let pt = tapRecognizer.location(in: self)
+                return !isInTopLeadingGripZone(pt)
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        private func enclosingVerticalScrollView() -> UIScrollView? {
+            var cur = superview
+            while let v = cur {
+                if let sv = v as? UIScrollView, (sv.alwaysBounceVertical || sv.bounds.height > 120) {
+                    return sv
+                }
+                cur = v.superview
+            }
+            return nil
+        }
+
+        private func computeCanvasRelativeX(for recognizer: UIGestureRecognizer) -> (relX: Double, visualOffset: CGFloat) {
+            let refW = max(160.0, referenceContainerWidth)
+            if let sv = enclosingVerticalScrollView(), sv.bounds.width > 0 {
+                let pt = recognizer.location(in: sv)
+                let horizontalInset = max(0.0, (sv.bounds.width - refW) * 0.5)
+                let clampedRel = min(1.0, max(0.0, Double((pt.x - horizontalInset) / refW)))
+                let delta = max(-18.0, min(18.0, (pt.x - dragStartScrollX) * 0.18))
+                return (clampedRel, delta)
+            }
+            if let win = window, win.bounds.width > 0 {
+                let pt = recognizer.location(in: win)
+                let horizontalInset = max(0.0, (win.bounds.width - refW) * 0.5)
+                let clampedRel = min(1.0, max(0.0, Double((pt.x - horizontalInset) / refW)))
+                let delta = max(-18.0, min(18.0, (pt.x - dragStartScrollX) * 0.18))
+                return (clampedRel, delta)
+            }
+            let localX = recognizer.location(in: self).x
+            let clampedRel = min(1.0, max(0.0, Double(localX / max(1.0, bounds.width))))
+            return (clampedRel, 0)
+        }
+
+        @objc private func handleGrip2DPan(_ recognizer: Grip2DPanGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                isDraggingWrap = true
+                suppressTapUntil = CACurrentMediaTime() + 0.25
+                if let sv = enclosingVerticalScrollView() {
+                    dragStartScrollX = recognizer.location(in: sv).x
+                } else if let win = window {
+                    dragStartScrollX = recognizer.location(in: win).x
+                }
+                gripAnchorWindowY = window != nil ? recognizer.location(in: window).y : recognizer.location(in: self).y
+                let (relX, offset) = computeCanvasRelativeX(for: recognizer)
+                let mode = NoteCodec.resolveImageDragWrapMode(relativeX: relX)
+                lastPreviewWrapMode = mode
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onWrapDragChanged?(mode, offset)
+            case .changed:
+                guard isDraggingWrap else { return }
+                let (relX, offset) = computeCanvasRelativeX(for: recognizer)
+                let mode = NoteCodec.resolveImageDragWrapMode(relativeX: relX)
+                if mode != lastPreviewWrapMode {
+                    lastPreviewWrapMode = mode
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+                onWrapDragChanged?(mode, offset)
+
+                if let onMoveVerticalStep {
+                    let curWinY = window != nil ? recognizer.location(in: window).y : recognizer.location(in: self).y
+                    let dy = curWinY - gripAnchorWindowY
+                    let stepThreshold: CGFloat = 56.0
+                    if dy <= -stepThreshold {
+                        gripAnchorWindowY = curWinY
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onMoveVerticalStep(-1)
+                    } else if dy >= stepThreshold {
+                        gripAnchorWindowY = curWinY
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onMoveVerticalStep(1)
+                    }
+                }
+            case .ended:
+                guard isDraggingWrap else { return }
+                let (relX, _) = computeCanvasRelativeX(for: recognizer)
+                let finalMode = NoteCodec.resolveImageDragWrapMode(relativeX: relX)
+                isDraggingWrap = false
+                lastPreviewWrapMode = ""
+                suppressTapUntil = CACurrentMediaTime() + 0.25
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onWrapDragEnded?(finalMode)
+            case .cancelled, .failed:
+                isDraggingWrap = false
+                lastPreviewWrapMode = ""
+                suppressTapUntil = CACurrentMediaTime() + 0.25
+                onWrapDragChanged?("", 0)
+            default:
+                break
+            }
+        }
+
+        @objc private func handleHorizontalPan(_ recognizer: UIPanGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                isDraggingWrap = true
+                suppressTapUntil = CACurrentMediaTime() + 0.25
+                if let sv = enclosingVerticalScrollView() {
+                    dragStartScrollX = recognizer.location(in: sv).x
+                } else if let win = window {
+                    dragStartScrollX = recognizer.location(in: win).x
+                }
+                let (relX, offset) = computeCanvasRelativeX(for: recognizer)
+                let mode = NoteCodec.resolveImageDragWrapMode(relativeX: relX)
+                lastPreviewWrapMode = mode
+                UISelectionFeedbackGenerator().selectionChanged()
+                onWrapDragChanged?(mode, offset)
+            case .changed:
+                guard isDraggingWrap else { return }
+                let (relX, offset) = computeCanvasRelativeX(for: recognizer)
+                let mode = NoteCodec.resolveImageDragWrapMode(relativeX: relX)
+                if mode != lastPreviewWrapMode {
+                    lastPreviewWrapMode = mode
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+                onWrapDragChanged?(mode, offset)
+            case .ended:
+                guard isDraggingWrap else { return }
+                let (relX, _) = computeCanvasRelativeX(for: recognizer)
+                let finalMode = NoteCodec.resolveImageDragWrapMode(relativeX: relX)
+                isDraggingWrap = false
+                lastPreviewWrapMode = ""
+                suppressTapUntil = CACurrentMediaTime() + 0.25
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onWrapDragEnded?(finalMode)
+            case .cancelled, .failed:
+                isDraggingWrap = false
+                lastPreviewWrapMode = ""
+                suppressTapUntil = CACurrentMediaTime() + 0.25
+                onWrapDragChanged?("", 0)
+            default:
+                break
+            }
+        }
+
+        @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard recognizer.state == .began, !isPinching, !isDraggingWrap, let onLongPress else {
+                return
+            }
+            suppressTapUntil = CACurrentMediaTime() + 0.40
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            onLongPress()
+        }
+
+        @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                guard onPinchChanged != nil else { return }
+                isPinching = true
+                suppressTapUntil = CACurrentMediaTime() + 0.30
+                onPinchBegan?()
+                onPinchChanged?(Double(recognizer.scale))
+            case .changed:
+                guard isPinching else { return }
+                onPinchChanged?(Double(recognizer.scale))
+            case .ended, .cancelled, .failed:
+                guard isPinching else { return }
+                let finalScale = Double(recognizer.scale)
+                isPinching = false
+                suppressTapUntil = CACurrentMediaTime() + 0.30
+                onPinchEnded?(finalScale)
+            default:
+                break
+            }
+        }
+
+        @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  !isPinching,
+                  !isDraggingWrap,
+                  CACurrentMediaTime() >= suppressTapUntil else {
+                return
+            }
+            let pt = recognizer.location(in: self)
+            guard !isInTopLeadingGripZone(pt) else { return }
+            onTap?()
+        }
+    }
+}
+
 struct InlineVaultImageView: View {
     let assetId: String
     let vault: VaultManager
@@ -719,16 +1097,20 @@ struct InlineVaultImageView: View {
     var wrapMode: String = "none"
     var fillContainerWidth: Bool = false
     var availableWidth: CGFloat? = nil
+    var ocrBusy: Bool = false
     var onResizeChange: ((Int) -> Void)? = nil
+    var onLivePinchPctChange: ((Double?) -> Void)? = nil
+    var onWrapChange: ((String) -> Void)? = nil
+    var onLongPressOcr: (() -> Void)? = nil
     let onTap: () -> Void
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
     @State private var localMeasuredWidth: CGFloat = 0
-    @GestureState private var activePinchScale: CGFloat? = nil
     @State private var isPinching: Bool = false
     @State private var pinchStartPct: Double = 100.0
     @State private var livePinchPct: Double = 100.0
-    @State private var suppressTapUntil: Date = .distantPast
+    @State private var dragPreviewWrap: String? = nil
+    @State private var dragVisualOffsetX: CGFloat = 0
 
     var body: some View {
         let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
@@ -739,6 +1121,8 @@ struct InlineVaultImageView: View {
         let targetWidth: CGFloat? = fillContainerWidth
             ? nil
             : max(72, refWidth * CGFloat(effectivePct / 100.0))
+        let rowAlignment: Alignment = (!fillContainerWidth && wrapMode == "right") ? .trailing : .leading
+        let isInteracting = isPinching || dragPreviewWrap != nil
 
         ZStack {
             if let uiImage {
@@ -752,7 +1136,81 @@ struct InlineVaultImageView: View {
                     .frame(height: 110)
             }
 
-            if isPinching {
+            InlineImageTouchOverlayView(
+                referenceContainerWidth: refWidth,
+                hasTopLeadingGrip: false,
+                excludeTopTrailingCorner: false,
+                onTap: onTap,
+                onLongPress: (onLongPressOcr != nil && !ocrBusy) ? {
+                    onLongPressOcr?()
+                } : nil,
+                onPinchBegan: onResizeChange != nil ? {
+                    let maxAllowedD: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
+                    isPinching = true
+                    pinchStartPct = min(maxAllowedD, max(20.0, Double(widthPercent)))
+                    livePinchPct = pinchStartPct
+                    onLivePinchPctChange?(pinchStartPct)
+                } : nil,
+                onPinchChanged: onResizeChange != nil ? { mag in
+                    let nextDouble = NoteCodec.computePinchLinearImageResizeDouble(
+                        startPct: pinchStartPct,
+                        magnification: mag,
+                        wrapMode: wrapMode
+                    )
+                    livePinchPct = nextDouble
+                    onLivePinchPctChange?(nextDouble)
+                } : nil,
+                onPinchEnded: onResizeChange != nil ? { mag in
+                    let finalPct = NoteCodec.computePinchLinearImageResizePercent(
+                        startPct: pinchStartPct,
+                        magnification: mag,
+                        wrapMode: wrapMode
+                    )
+                    livePinchPct = Double(finalPct)
+                    onResizeChange?(finalPct)
+                    onLivePinchPctChange?(nil)
+                    isPinching = false
+                } : nil,
+                onWrapDragChanged: onWrapChange != nil ? { candidateMode, offset in
+                    if candidateMode.isEmpty {
+                        dragPreviewWrap = nil
+                        dragVisualOffsetX = 0
+                    } else {
+                        dragPreviewWrap = candidateMode
+                        dragVisualOffsetX = offset
+                    }
+                } : nil,
+                onWrapDragEnded: onWrapChange != nil ? { finalMode in
+                    dragPreviewWrap = nil
+                    dragVisualOffsetX = 0
+                    onWrapChange?(finalMode)
+                } : nil
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if ocrBusy {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                    Text("识别中")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(palette.bgSurface.opacity(0.94), in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+                .allowsHitTesting(false)
+            } else if let previewWrap = dragPreviewWrap {
+                Text(wrapModeConciseLabel(previewWrap))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(palette.bgSurface.opacity(0.94), in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.accent.opacity(0.55), lineWidth: 1))
+                    .allowsHitTesting(false)
+            } else if isPinching {
                 Text("\(Int(livePinchPct.rounded()))%")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.accent)
@@ -766,61 +1224,11 @@ struct InlineVaultImageView: View {
         .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                .strokeBorder(isPinching ? palette.accent : palette.borderSubtle, lineWidth: isPinching ? 1.5 : 1)
+                .strokeBorder(isInteracting ? palette.accent : palette.borderSubtle, lineWidth: isInteracting ? 1.5 : 1)
         )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !isPinching && Date() >= suppressTapUntil else { return }
-            onTap()
-        }
-        .simultaneousGesture(
-            MagnificationGesture(minimumScaleDelta: 0.01)
-                .updating($activePinchScale) { val, state, _ in
-                    guard onResizeChange != nil else { return }
-                    state = val
-                }
-                .onChanged { val in
-                    guard let onResizeChange else { return }
-                    if !isPinching {
-                        let maxAllowedD: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
-                        isPinching = true
-                        pinchStartPct = min(maxAllowedD, max(20.0, Double(widthPercent)))
-                        livePinchPct = pinchStartPct
-                    }
-                    let nextDouble = NoteCodec.computePinchLinearImageResizeDouble(
-                        startPct: pinchStartPct,
-                        magnification: Double(val),
-                        wrapMode: wrapMode
-                    )
-                    livePinchPct = nextDouble
-                    let nextRounded = Int(nextDouble.rounded())
-                    if nextRounded != widthPercent {
-                        onResizeChange(nextRounded)
-                    }
-                }
-                .onEnded { val in
-                    guard let onResizeChange else { return }
-                    let finalPct = NoteCodec.computePinchLinearImageResizePercent(
-                        startPct: pinchStartPct,
-                        magnification: Double(val),
-                        wrapMode: wrapMode
-                    )
-                    livePinchPct = Double(finalPct)
-                    isPinching = false
-                    suppressTapUntil = Date().addingTimeInterval(0.25)
-                    onResizeChange(finalPct)
-                },
-            including: onResizeChange != nil ? .all : .subviews
-        )
-        .onChange(of: activePinchScale == nil) { isIdle in
-            if isIdle && isPinching {
-                isPinching = false
-                suppressTapUntil = Date().addingTimeInterval(0.25)
-                onResizeChange?(Int(livePinchPct.rounded()))
-            }
-        }
-        .frame(width: targetWidth, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .offset(x: dragVisualOffsetX)
+        .frame(width: targetWidth, alignment: rowAlignment)
+        .frame(maxWidth: .infinity, alignment: rowAlignment)
         .measureContainerWidth(into: $localMeasuredWidth)
         .task(id: assetId) {
             let v = vault
@@ -859,21 +1267,21 @@ struct InlineEditableImageCard: View {
     let onTapPreview: () -> Void
     let onTapOcr: () -> Void
     var onTapTableOcr: (() -> Void)? = nil
-    let onTapRectify: () -> Void
+    var onTapRectify: (() -> Void)? = nil
     let onTapDelete: () -> Void
     var onResizeChange: ((Int) -> Void)? = nil
+    var onLivePinchPctChange: ((Double?) -> Void)? = nil
     var onWrapChange: ((String) -> Void)? = nil
     var onMoveUp: (() -> Void)? = nil
     var onMoveDown: (() -> Void)? = nil
 
     @Environment(\.runPalette) private var palette
     @State private var uiImage: UIImage?
-    @State private var isAnimatedGif: Bool = false
-    @GestureState private var activePinchScale: CGFloat? = nil
     @State private var isPinching: Bool = false
     @State private var pinchStartPct: Double = 100.0
     @State private var livePinchPct: Double = 100.0
-    @State private var suppressTapUntil: Date = .distantPast
+    @State private var dragPreviewWrap: String? = nil
+    @State private var dragVisualOffsetX: CGFloat = 0
 
     var body: some View {
         let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
@@ -884,201 +1292,154 @@ struct InlineEditableImageCard: View {
         let targetWidth: CGFloat? = fillContainerWidth
             ? nil
             : max(72, fullRefWidth * CGFloat(effectivePct / 100.0))
+        let rowAlignment: Alignment = (!fillContainerWidth && wrapMode == "right") ? .trailing : .leading
+        let show2DGrip = (onWrapChange != nil || onMoveUp != nil || onMoveDown != nil)
+        let isInteracting = isPinching || dragPreviewWrap != nil
 
-        VStack(alignment: .leading, spacing: 5) {
-            ZStack {
-                if let uiImage {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity)
-                } else {
-                    RoundedRectangle(cornerRadius: RunNoteRadii.card)
-                        .fill(palette.bgInset)
-                        .frame(height: 112)
-                        .overlay {
-                            Text("图片")
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.textMuted)
-                        }
-                }
+        ZStack {
+            if let uiImage {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+            } else {
+                RoundedRectangle(cornerRadius: RunNoteRadii.card)
+                    .fill(palette.bgInset)
+                    .frame(height: 112)
+                    .overlay {
+                        Text("图片")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.textMuted)
+                    }
+            }
 
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button(action: onTapDelete) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(palette.textPrimary)
-                                .frame(width: 26, height: 26)
-                                .background(palette.bgSurface.opacity(0.90), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(6)
+            InlineImageTouchOverlayView(
+                referenceContainerWidth: fullRefWidth,
+                hasTopLeadingGrip: show2DGrip,
+                excludeTopTrailingCorner: true,
+                onTap: onTapPreview,
+                onLongPress: !ocrBusy ? {
+                    onTapOcr()
+                } : nil,
+                onPinchBegan: onResizeChange != nil ? {
+                    let maxAllowedD: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
+                    isPinching = true
+                    pinchStartPct = min(maxAllowedD, max(20.0, Double(widthPercent)))
+                    livePinchPct = pinchStartPct
+                    onLivePinchPctChange?(pinchStartPct)
+                } : nil,
+                onPinchChanged: onResizeChange != nil ? { mag in
+                    let nextDouble = NoteCodec.computePinchLinearImageResizeDouble(
+                        startPct: pinchStartPct,
+                        magnification: mag,
+                        wrapMode: wrapMode
+                    )
+                    livePinchPct = nextDouble
+                    onLivePinchPctChange?(nextDouble)
+                } : nil,
+                onPinchEnded: onResizeChange != nil ? { mag in
+                    let finalPct = NoteCodec.computePinchLinearImageResizePercent(
+                        startPct: pinchStartPct,
+                        magnification: mag,
+                        wrapMode: wrapMode
+                    )
+                    livePinchPct = Double(finalPct)
+                    onResizeChange?(finalPct)
+                    onLivePinchPctChange?(nil)
+                    isPinching = false
+                } : nil,
+                onWrapDragChanged: onWrapChange != nil ? { candidateMode, offset in
+                    if candidateMode.isEmpty {
+                        dragPreviewWrap = nil
+                        dragVisualOffsetX = 0
+                    } else {
+                        dragPreviewWrap = candidateMode
+                        dragVisualOffsetX = offset
+                    }
+                } : nil,
+                onWrapDragEnded: onWrapChange != nil ? { finalMode in
+                    dragPreviewWrap = nil
+                    dragVisualOffsetX = 0
+                    onWrapChange?(finalMode)
+                } : nil,
+                onMoveVerticalStep: (onMoveUp != nil || onMoveDown != nil) ? { dir in
+                    if dir < 0 {
+                        if canMoveUp { onMoveUp?() }
+                    } else if dir > 0 {
+                        if canMoveDown { onMoveDown?() }
+                    }
+                } : nil
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack {
+                HStack {
+                    if show2DGrip {
+                        Image(systemName: "circle.grid.2x3.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(dragPreviewWrap != nil ? palette.accent : palette.textSecondary)
+                            .frame(width: 26, height: 26)
+                            .background(palette.bgSurface.opacity(0.90), in: Circle())
+                            .padding(6)
+                            .allowsHitTesting(false)
                     }
                     Spacer()
-                }
-
-                if isPinching {
-                    Text("\(Int(livePinchPct.rounded()))%")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(palette.bgSurface.opacity(0.92), in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
-                        .allowsHitTesting(false)
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 72)
-            .background(palette.bgInset)
-            .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                    .strokeBorder(isPinching ? palette.accent : palette.borderSubtle, lineWidth: isPinching ? 1.5 : 1)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard !isPinching && Date() >= suppressTapUntil else { return }
-                onTapPreview()
-            }
-            .simultaneousGesture(
-                MagnificationGesture(minimumScaleDelta: 0.01)
-                    .updating($activePinchScale) { val, state, _ in
-                        guard onResizeChange != nil else { return }
-                        state = val
-                    }
-                    .onChanged { val in
-                        guard let onResizeChange else { return }
-                        if !isPinching {
-                            let maxAllowedD: Double = (wrapMode == "left" || wrapMode == "right") ? 65.0 : 100.0
-                            isPinching = true
-                            pinchStartPct = min(maxAllowedD, max(20.0, Double(widthPercent)))
-                            livePinchPct = pinchStartPct
-                        }
-                        let nextDouble = NoteCodec.computePinchLinearImageResizeDouble(
-                            startPct: pinchStartPct,
-                            magnification: Double(val),
-                            wrapMode: wrapMode
-                        )
-                        livePinchPct = nextDouble
-                        let nextRounded = Int(nextDouble.rounded())
-                        if nextRounded != widthPercent {
-                            onResizeChange(nextRounded)
-                        }
-                    }
-                    .onEnded { val in
-                        guard let onResizeChange else { return }
-                        let finalPct = NoteCodec.computePinchLinearImageResizePercent(
-                            startPct: pinchStartPct,
-                            magnification: Double(val),
-                            wrapMode: wrapMode
-                        )
-                        livePinchPct = Double(finalPct)
-                        isPinching = false
-                        suppressTapUntil = Date().addingTimeInterval(0.25)
-                        onResizeChange(finalPct)
-                    },
-                including: onResizeChange != nil ? .all : .subviews
-            )
-            .onChange(of: activePinchScale == nil) { isIdle in
-                if isIdle && isPinching {
-                    isPinching = false
-                    suppressTapUntil = Date().addingTimeInterval(0.25)
-                    onResizeChange?(Int(livePinchPct.rounded()))
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    if let onWrapChange {
-                        ForEach([("none", "不环绕"), ("left", "左环绕"), ("right", "右环绕")], id: \.0) { key, lbl in
-                            let active = (wrapMode == key)
-                            Button {
-                                onWrapChange(key)
-                            } label: {
-                                Text(lbl)
-                                    .font(.system(size: 11, weight: active ? .semibold : .regular))
-                                    .foregroundStyle(active ? palette.accent : palette.textSecondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(active ? palette.accentSoft : palette.bgSurface, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    if let onMoveUp, canMoveUp {
-                        Button(action: onMoveUp) {
-                            Text("上移")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(palette.bgSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if let onMoveDown, canMoveDown {
-                        Button(action: onMoveDown) {
-                            Text("下移")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(palette.bgSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button(action: onTapOcr) {
-                        Text(ocrBusy ? "识别中" : "识图")
-                            .font(.system(size: 11, weight: .medium))
+                    Button(action: onTapDelete) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(palette.textPrimary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(palette.bgSurface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                            .frame(width: 26, height: 26)
+                            .background(palette.bgSurface.opacity(0.90), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(ocrBusy)
-
-                    if let onTapTableOcr, !isAnimatedGif {
-                        Button(action: onTapTableOcr) {
-                            Text("识表")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(palette.bgSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(ocrBusy)
-                    }
-
-                    if !isAnimatedGif {
-                        Button(action: onTapRectify) {
-                            Text("区域矫正")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(palette.bgSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(ocrBusy)
-                    }
+                    .padding(6)
                 }
+                Spacer()
+            }
+
+            if ocrBusy {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                    Text("识别中")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(palette.bgSurface.opacity(0.94), in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+                .allowsHitTesting(false)
+            } else if let previewWrap = dragPreviewWrap {
+                Text(wrapModeConciseLabel(previewWrap))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(palette.bgSurface.opacity(0.94), in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.accent.opacity(0.55), lineWidth: 1))
+                    .allowsHitTesting(false)
+            } else if isPinching {
+                Text("\(Int(livePinchPct.rounded()))%")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(palette.bgSurface.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+                    .allowsHitTesting(false)
             }
         }
-        .frame(width: targetWidth, alignment: .leading)
-        .frame(maxWidth: fillContainerWidth ? .infinity : nil, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 72)
+        .background(palette.bgInset)
+        .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                .strokeBorder(isInteracting ? palette.accent : palette.borderSubtle, lineWidth: isInteracting ? 1.5 : 1)
+        )
+        .offset(x: dragVisualOffsetX)
+        .frame(width: targetWidth, alignment: rowAlignment)
+        .frame(maxWidth: .infinity, alignment: rowAlignment)
         .task(id: assetId) {
             let v = vault
             let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
@@ -1087,11 +1448,9 @@ struct InlineEditableImageCard: View {
             }.value
             guard let payload = loadedPayload else {
                 uiImage = nil
-                isAnimatedGif = false
                 return
             }
             uiImage = payload.frames.first
-            isAnimatedGif = payload.isAnimatedGif
             guard payload.isAnimatedGif else { return }
             var fIdx = 0
             while !Task.isCancelled {
@@ -1402,16 +1761,20 @@ struct TextMarkdownPreviewPane: View {
     var docAttachments: [DocAttachmentData] = []
     var videoAttachments: [VideoAttachmentItem] = []
     var readOnly: Bool = false
+    var ocrBusyAssetIds: Set<String> = []
     var onUpdateDoc: ((DocAttachmentData) -> Void)? = nil
     var onUpdateVideo: ((VideoAttachmentItem) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
     var onResizeAsset: ((String, Int) -> Void)? = nil
+    var onWrapAsset: ((String, String) -> Void)? = nil
+    var onLongPressOcrAsset: ((String) -> Void)? = nil
     let vault: VaultManager
     let onPreviewAsset: (String) -> Void
     let onToggleTodoLine: (Int) -> Void
 
     @Environment(\.runPalette) private var palette
     @State private var previewWidth: CGFloat = 0
+    @State private var livePinchPctByKey: [String: Double] = [:]
 
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
     private static let inlineVoiceRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]+)\\)")
@@ -1448,11 +1811,28 @@ struct TextMarkdownPreviewPane: View {
                     switch block {
                     case .singleLine(let idx, let rawLine):
                         renderLine(rawLine, index: idx)
-                    case .wrappedImage(_, let aid, let wPct, let wrapMode, let text):
-                        let frac = CGFloat(min(65, max(20, wPct))) / 100.0
+                    case .wrappedImage(let blockIdx, let aid, let wPct, let wrapMode, let text):
+                        let blockKey = "W-\(blockIdx)"
+                        let activePct = livePinchPctByKey[blockKey] ?? Double(min(65, max(20, wPct)))
+                        let frac = CGFloat(min(65.0, max(20.0, activePct)) / 100.0)
                         let fullW = max(240, previewWidth > 0 ? previewWidth : (UIScreen.main.bounds.width - 36))
                         let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
                             ? { nextW in onResizeAsset?(aid, nextW) }
+                            : nil
+                        let livePinchHook: ((Double?) -> Void)? = (!readOnly && onResizeAsset != nil)
+                            ? { livePct in
+                                if let livePct {
+                                    livePinchPctByKey[blockKey] = livePct
+                                } else {
+                                    livePinchPctByKey.removeValue(forKey: blockKey)
+                                }
+                            }
+                            : nil
+                        let wrapHook: ((String) -> Void)? = (!readOnly && onWrapAsset != nil)
+                            ? { nextWrap in onWrapAsset?(aid, nextWrap) }
+                            : nil
+                        let ocrHook: (() -> Void)? = (!readOnly && onLongPressOcrAsset != nil)
+                            ? { onLongPressOcrAsset?(aid) }
                             : nil
                         HStack(alignment: .top, spacing: 12) {
                             if wrapMode == "left" {
@@ -1463,11 +1843,15 @@ struct TextMarkdownPreviewPane: View {
                                     wrapMode: wrapMode,
                                     fillContainerWidth: true,
                                     availableWidth: fullW,
-                                    onResizeChange: resizeHook
+                                    ocrBusy: ocrBusyAssetIds.contains(aid),
+                                    onResizeChange: resizeHook,
+                                    onLivePinchPctChange: livePinchHook,
+                                    onWrapChange: wrapHook,
+                                    onLongPressOcr: ocrHook
                                 ) {
                                     onPreviewAsset(aid)
                                 }
-                                .frame(width: fullW * frac)
+                                .frame(width: max(72, fullW * frac))
                                 Text(renderMarkdownWithWikiLinks(text, accent: palette.accent))
                                     .font(.system(size: 16))
                                     .foregroundStyle(palette.textPrimary)
@@ -1484,11 +1868,15 @@ struct TextMarkdownPreviewPane: View {
                                     wrapMode: wrapMode,
                                     fillContainerWidth: true,
                                     availableWidth: fullW,
-                                    onResizeChange: resizeHook
+                                    ocrBusy: ocrBusyAssetIds.contains(aid),
+                                    onResizeChange: resizeHook,
+                                    onLivePinchPctChange: livePinchHook,
+                                    onWrapChange: wrapHook,
+                                    onLongPressOcr: ocrHook
                                 ) {
                                     onPreviewAsset(aid)
                                 }
-                                .frame(width: fullW * frac)
+                                .frame(width: max(72, fullW * frac))
                             }
                         }
                     case .table(_, let headers, let alignments, let rows):
@@ -1502,10 +1890,23 @@ struct TextMarkdownPreviewPane: View {
                 }
 
                 ForEach(extraEmbeds) { item in
+                    let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
+                        ? { nextW in onResizeAsset?(item.assetId, nextW) }
+                        : nil
+                    let wrapHook: ((String) -> Void)? = (!readOnly && onWrapAsset != nil)
+                        ? { nextWrap in onWrapAsset?(item.assetId, nextWrap) }
+                        : nil
+                    let ocrHook: (() -> Void)? = (!readOnly && onLongPressOcrAsset != nil)
+                        ? { onLongPressOcrAsset?(item.assetId) }
+                        : nil
                     InlineVaultImageView(
                         assetId: item.assetId,
                         vault: vault,
-                        availableWidth: previewWidth > 0 ? previewWidth : nil
+                        availableWidth: previewWidth > 0 ? previewWidth : nil,
+                        ocrBusy: ocrBusyAssetIds.contains(item.assetId),
+                        onResizeChange: resizeHook,
+                        onWrapChange: wrapHook,
+                        onLongPressOcr: ocrHook
                     ) {
                         onPreviewAsset(item.assetId)
                     }
@@ -1565,17 +1966,48 @@ struct TextMarkdownPreviewPane: View {
                 }
             }
 
-            if i + 1 < lines.count, let imgObjs = extractImageMetas(in: trimmed), imgObjs.count == 1, stripInlineImages(from: trimmed).isEmpty {
+            if let imgObjs = extractImageMetas(in: trimmed),
+               imgObjs.count == 1,
+               stripInlineImages(from: trimmed).isEmpty {
                 let only = imgObjs[0]
-                let nextLine = lines[i + 1].trimmingCharacters(in: .whitespaces)
-                if (only.wrapMode == "left" || only.wrapMode == "right"),
-                   !nextLine.isEmpty,
-                   !nextLine.hasPrefix("```"),
-                   !isThematicBreak(nextLine),
-                   extractImageMetas(in: nextLine)?.isEmpty != false {
-                    result.append(.wrappedImage(index: i, assetId: only.assetId, widthPercent: only.widthPercent, wrapMode: only.wrapMode, text: nextLine))
-                    i += 2
-                    continue
+                if only.wrapMode == "left" || only.wrapMode == "right" {
+                    var seekIdx = i + 1
+                    while seekIdx < lines.count && lines[seekIdx].trimmingCharacters(in: .whitespaces).isEmpty {
+                        seekIdx += 1
+                    }
+                    var wrappedLines: [String] = []
+                    while seekIdx < lines.count {
+                        let candTrimmed = lines[seekIdx].trimmingCharacters(in: .whitespaces)
+                        if candTrimmed.isEmpty
+                            || candTrimmed.hasPrefix("```")
+                            || isThematicBreak(candTrimmed)
+                            || !extractAssetIds(in: candTrimmed).isEmpty
+                            || !extractVoiceIds(in: candTrimmed).isEmpty
+                            || !extractDocIds(in: candTrimmed).isEmpty
+                            || !extractVideoIds(in: candTrimmed).isEmpty {
+                            break
+                        }
+                        if seekIdx + 1 < lines.count,
+                           candTrimmed.contains("|"),
+                           parseDelimiterAlignments(lines[seekIdx + 1]) != nil {
+                            break
+                        }
+                        wrappedLines.append(candTrimmed)
+                        seekIdx += 1
+                    }
+                    if !wrappedLines.isEmpty {
+                        result.append(
+                            .wrappedImage(
+                                index: i,
+                                assetId: only.assetId,
+                                widthPercent: only.widthPercent,
+                                wrapMode: only.wrapMode,
+                                text: wrappedLines.joined(separator: "\n")
+                            )
+                        )
+                        i = seekIdx
+                        continue
+                    }
                 }
             }
 
@@ -1775,13 +2207,22 @@ struct TextMarkdownPreviewPane: View {
                 let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
                     ? { nextW in onResizeAsset?(meta.assetId, nextW) }
                     : nil
+                let wrapHook: ((String) -> Void)? = (!readOnly && onWrapAsset != nil)
+                    ? { nextWrap in onWrapAsset?(meta.assetId, nextWrap) }
+                    : nil
+                let ocrHook: (() -> Void)? = (!readOnly && onLongPressOcrAsset != nil)
+                    ? { onLongPressOcrAsset?(meta.assetId) }
+                    : nil
                 InlineVaultImageView(
                     assetId: meta.assetId,
                     vault: vault,
                     widthPercent: meta.widthPercent,
                     wrapMode: meta.wrapMode,
                     availableWidth: previewWidth > 0 ? previewWidth : nil,
-                    onResizeChange: resizeHook
+                    ocrBusy: ocrBusyAssetIds.contains(meta.assetId),
+                    onResizeChange: resizeHook,
+                    onWrapChange: wrapHook,
+                    onLongPressOcr: ocrHook
                 ) {
                     onPreviewAsset(meta.assetId)
                 }
