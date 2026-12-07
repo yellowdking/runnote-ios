@@ -1,6 +1,6 @@
 import Foundation
 
-/// Deterministic, pure-Swift post-OCR smart paragraph reflow & context-aware CJK punctuation/lexical proofreader (`v4.6.0`).
+/// Deterministic, pure-Swift post-OCR smart paragraph reflow & context-aware CJK punctuation/lexical proofreader (`v4.7.0`).
 public enum OcrSmartFormatter {
 
     // MARK: - 1. Visual Row Model for Per-Column Geometric + Semantic Reflow
@@ -142,8 +142,10 @@ public enum OcrSmartFormatter {
                 let prev = chars[chars.count - 2]
                 if (last == "o" || last == "O") && isHanzi(prev) {
                     score -= 0.028
-                } else if (last == "0" || last == "o" || last == "O") && (prev == "”" || prev == "\"") {
+                } else if (last == "0" || last == "o" || last == "O" || last == "·" || last == "•") && (prev == "”" || prev == "\"") {
                     score -= 0.030
+                } else if (last == "·" || last == "•") && isHanzi(prev) {
+                    score -= 0.024
                 } else if last == "." && isHanzi(prev) {
                     score -= 0.014
                 }
@@ -383,12 +385,12 @@ public enum OcrSmartFormatter {
         if "。！？!?;；：:".contains(ch) {
             return true
         }
-        if ch == "." || ch == "．" {
+        if ch == "." || ch == "．" || ch == "·" || ch == "•" {
             if idx > 0 && isHanzi(chars[idx - 1]) {
                 return true
             }
             // English sentence period (not decimal `3.` if digit-only, though at EOL `word.` is terminal)
-            if idx > 0 && chars[idx - 1].isASCII && chars[idx - 1].isLetter {
+            if (ch == "." || ch == "．") && idx > 0 && chars[idx - 1].isASCII && chars[idx - 1].isLetter {
                 return true
             }
         }
@@ -801,6 +803,11 @@ public enum OcrSmartFormatter {
                         i += 1
                         continue
                     }
+                    // Fullwidth CJK clause punctuation already carries fullwidth glyph spacing; drop redundant single ASCII space after it
+                    if "，。！？；：、".contains(prev) {
+                        i += 1
+                        continue
+                    }
                     // Also collapse `汉字 .` / `汉字 ,` when followed by EOL or Hanzi/quote
                     if isHanzi(prev) && ".,;:?!".contains(next) {
                         let afterPunct: Character? = (i + 2 < chars.count) ? chars[i + 2] : nil
@@ -1043,40 +1050,126 @@ public enum OcrSmartFormatter {
             }
         }
 
-        let totalDouble = isEligibleDouble.filter { $0 }.count
+        let doubleIndices = isEligibleDouble.enumerated().compactMap { $0.element ? $0.offset : nil }
         let totalSingle = isEligibleSingle.filter { $0 }.count
+
+        let closingFollowerPunct: Set<Character> = Set("，。！？；：、）》】」』.,!?;:)]")
+        let nestedExcludedConnectors: Set<String> = [
+            "和", "与", "及", "或", "以及", "或者", "跟", "同", "至", "到", "对", "向", "、", "，", ",",
+        ]
+
+        func isSentenceTerminalBeforeQuote(at quoteCharIdx: Int) -> Bool {
+            guard quoteCharIdx > 0 else { return false }
+            let p = chars[quoteCharIdx - 1]
+            if "。！？.!?".contains(p) {
+                return true
+            }
+            if (p == "o" || p == "O" || p == "·" || p == "•") && quoteCharIdx >= 2 && isHanzi(chars[quoteCharIdx - 2]) {
+                return true
+            }
+            return false
+        }
+
+        func shouldOpenNestedSingleQuotePair(dIdx: Int, outerOpenDIdx: Int) -> Bool {
+            guard dIdx + 2 < doubleIndices.count else { return false }
+            let i = doubleIndices[dIdx]
+            let j = doubleIndices[dIdx + 1]
+            guard i + 1 < chars.count, j > i + 1 else { return false }
+
+            let afterI = chars[i + 1]
+            if afterI.isWhitespace || closingFollowerPunct.contains(afterI) {
+                return false
+            }
+            if isSentenceTerminalBeforeQuote(at: i) {
+                return false
+            }
+
+            let innerText = String(chars[(i + 1)..<j]).trimmingCharacters(in: .whitespaces)
+            guard !innerText.isEmpty,
+                  !nestedExcludedConnectors.contains(innerText),
+                  !innerText.hasPrefix("、"),
+                  !innerText.hasPrefix("，"),
+                  !innerText.hasPrefix(","),
+                  !innerText.hasSuffix("："),
+                  !innerText.hasSuffix(":"),
+                  !innerText.contains("。"),
+                  !innerText.contains("！"),
+                  !innerText.contains("？") else {
+                return false
+            }
+
+            let outerCharIdx = doubleIndices[outerOpenDIdx]
+
+            // Signal 1: Vision explicitly detected directional `“` ... `“` ... `”` ... `”`
+            if chars[outerCharIdx] == "“" && chars[i] == "“" && chars[j] == "”" {
+                for m in (dIdx + 2)..<doubleIndices.count where (m - outerOpenDIdx) % 2 == 1 {
+                    let closeCh = chars[doubleIndices[m]]
+                    if closeCh == "”" || closeCh == "\"" {
+                        return true
+                    }
+                }
+            }
+
+            // Signal 2: Colon-introduced full-sentence quotation ending with terminal punctuation inside the outer closing quote
+            let precededByColon = outerCharIdx > 0 && (chars[outerCharIdx - 1] == "：" || chars[outerCharIdx - 1] == ":")
+            if precededByColon {
+                for m in (dIdx + 2)..<doubleIndices.count where (m - outerOpenDIdx) % 2 == 1 {
+                    var earlierTerminalClose = false
+                    for q in (outerOpenDIdx + 1)..<m where isSentenceTerminalBeforeQuote(at: doubleIndices[q]) {
+                        earlierTerminalClose = true
+                        break
+                    }
+                    if !earlierTerminalClose && isSentenceTerminalBeforeQuote(at: doubleIndices[m]) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        var resolvedDoubleByIndex: [Int: Character] = [:]
+        resolvedDoubleByIndex.reserveCapacity(doubleIndices.count)
+        var doubleOpen = false
+        var outerOpenDIdx = 0
+        var dIdx = 0
+        while dIdx < doubleIndices.count {
+            let i = doubleIndices[dIdx]
+            let remaining = doubleIndices.count - (dIdx + 1)
+            if !doubleOpen {
+                let prev: Character? = i > 0 ? chars[i - 1] : nil
+                let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+                let atClauseEnd = (next == nil)
+                    || ((next == "0" || next == "o" || next == "O" || next == "·" || next == "•") && i + 2 == chars.count)
+                    || (next.map { closingFollowerPunct.contains($0) } ?? false)
+                let afterContent = prev.map { isHanzi($0) || "。！？.!?)）】》".contains($0) || $0.isNumber || $0.isLetter } ?? false
+                if remaining == 0 && doubleIndices.count == 1 && i > 0 && afterContent && atClauseEnd {
+                    resolvedDoubleByIndex[i] = "”"
+                } else {
+                    resolvedDoubleByIndex[i] = "“"
+                    doubleOpen = true
+                    outerOpenDIdx = dIdx
+                }
+                dIdx += 1
+            } else if shouldOpenNestedSingleQuotePair(dIdx: dIdx, outerOpenDIdx: outerOpenDIdx) {
+                resolvedDoubleByIndex[i] = "‘"
+                resolvedDoubleByIndex[doubleIndices[dIdx + 1]] = "’"
+                dIdx += 2
+            } else {
+                resolvedDoubleByIndex[i] = "”"
+                doubleOpen = false
+                dIdx += 1
+            }
+        }
 
         var out: [Character] = []
         out.reserveCapacity(chars.count)
-        var doubleOpen = false
-        var seenDouble = 0
         var singleOpen = false
         var seenSingle = 0
 
-        let closingFollowerPunct: Set<Character> = Set("，。！？；：、）》】」』.,!?;:)]")
-
         for i in 0..<chars.count {
-            if isEligibleDouble[i] {
-                seenDouble += 1
-                let remaining = totalDouble - seenDouble
-                if !doubleOpen {
-                    // If this is the sole unmatched quote at the very end of a sentence/clause, orient as closing `”`
-                    let prev: Character? = i > 0 ? chars[i - 1] : nil
-                    let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
-                    let atClauseEnd = (next == nil)
-                        || (next == "0" && i + 2 == chars.count)
-                        || (next.map { closingFollowerPunct.contains($0) } ?? false)
-                    let afterContent = prev.map { isHanzi($0) || "。！？.!?)）】》".contains($0) || $0.isNumber || $0.isLetter } ?? false
-                    if remaining == 0 && totalDouble == 1 && i > 0 && afterContent && atClauseEnd {
-                        out.append("”")
-                    } else {
-                        out.append("“")
-                        doubleOpen = true
-                    }
-                } else {
-                    out.append("”")
-                    doubleOpen = false
-                }
+            if let mappedDouble = resolvedDoubleByIndex[i] {
+                out.append(mappedDouble)
                 continue
             }
 
@@ -1200,11 +1293,32 @@ public enum OcrSmartFormatter {
                     // Preserve `1,000` numeric thousands separator
                     continue
                 }
+                let prevIsAsciiTokenTail = prev.map {
+                    ($0.isASCII && ($0.isNumber || $0.isLetter)) || $0 == "%" || $0 == "％"
+                } ?? false
                 let rightHasCjk = (next == nil)
                     || (next.map { isHanzi($0) || cjkOpeningQuoteOrBracket.contains($0) } ?? false)
                     || ((next == " " || next == "\t") && (next2.map { isHanzi($0) || cjkOpeningQuoteOrBracket.contains($0) } ?? false))
-                if hasPrecedingCjkContext(at: i) || (prev != nil && rightHasCjk && next != nil) {
+                if hasPrecedingCjkContext(at: i)
+                    || (prevIsAsciiTokenTail && next != nil && rightHasCjk)
+                    || (prev != nil && next != nil && rightHasCjk) {
                     chars[i] = "，"
+                }
+            case "·", "•":
+                let prevMidDot = (prev == "·" || prev == "•")
+                let nextMidDot = (next == "·" || next == "•")
+                if prevMidDot || nextMidDot { continue }
+                let closingTrailSet: Set<Character> = Set("”’）》】」』\"')]")
+                let atSentenceTail = ((i + 1)..<chars.count).allSatisfy { closingTrailSet.contains(chars[$0]) }
+                let validPreceding = prev.map {
+                    isHanzi($0)
+                        || cjkClosingQuoteOrBracket.contains($0)
+                        || ($0.isASCII && ($0.isNumber || $0.isLetter))
+                        || $0 == "%"
+                        || $0 == "％"
+                } ?? false
+                if i > 0 && validPreceding && atSentenceTail {
+                    chars[i] = "。"
                 }
             case ";":
                 // Skip HTML entities like `&amp;`
