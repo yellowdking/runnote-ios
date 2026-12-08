@@ -472,6 +472,116 @@ public enum NoteCodec {
         }
     }
 
+    public static func resolveImageDragWrapModeWithHysteresis(
+        relativeX: Double,
+        currentWrap: String
+    ) -> String {
+        let normCurrent = (currentWrap == "left" || currentWrap == "right") ? currentWrap : "none"
+        guard relativeX.isFinite else { return normCurrent }
+        switch normCurrent {
+        case "left":
+            if relativeX <= 0.38 {
+                return "left"
+            } else if relativeX > 0.68 {
+                return "right"
+            } else {
+                return "none"
+            }
+        case "right":
+            if relativeX >= 0.62 {
+                return "right"
+            } else if relativeX < 0.32 {
+                return "left"
+            } else {
+                return "none"
+            }
+        default:
+            if relativeX < 0.32 {
+                return "left"
+            } else if relativeX > 0.68 {
+                return "right"
+            } else {
+                return "none"
+            }
+        }
+    }
+
+    public static func splitLastNonEmptyParagraph(
+        from precedingText: String
+    ) -> (remainingPreceding: String, extractedParagraph: String)? {
+        let normalized = precedingText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        guard let lastIdx = lines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            return nil
+        }
+        let extracted = lines[lastIdx]
+        var headLines = Array(lines[..<lastIdx])
+        while let tail = headLines.last, tail.trimmingCharacters(in: .whitespaces).isEmpty {
+            headLines.removeLast()
+        }
+        return (headLines.joined(separator: "\n"), extracted)
+    }
+
+    public static func autoPairParagraphForImageWrap(
+        blocks: [NoteBodyBlock],
+        imageIndex: Int,
+        nextWrap: String
+    ) -> [NoteBodyBlock] {
+        guard blocks.indices.contains(imageIndex),
+              case .image(let aid, let alt, let curW, let curWrap) = blocks[imageIndex] else {
+            return blocks
+        }
+        let resolvedWrap = (nextWrap == "left" || nextWrap == "right") ? nextWrap : "none"
+        let maxAllowed = (resolvedWrap == "left" || resolvedWrap == "right") ? 65 : 100
+        let resolvedWidth: Int
+        if (resolvedWrap == "left" || resolvedWrap == "right") && curW > 65 {
+            resolvedWidth = 45
+        } else {
+            resolvedWidth = min(maxAllowed, max(20, curW))
+        }
+
+        var out = blocks
+        var idx = imageIndex
+        if resolvedWrap == "left" || resolvedWrap == "right" {
+            if idx + 1 >= out.count {
+                out.append(.text(""))
+            } else if case .text(let nextTxt) = out[idx + 1] {
+                if resolvedWrap != curWrap && nextTxt.hasPrefix("\n") {
+                    out[idx + 1] = .text(String(nextTxt.drop(while: { $0 == "\n" })))
+                }
+            } else {
+                out.insert(.text(""), at: idx + 1)
+            }
+
+            if curWrap == "none",
+               idx + 1 < out.count,
+               case .text(let trailingTxt) = out[idx + 1],
+               trailingTxt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               idx - 1 >= 0,
+               case .text(let precedingTxt) = out[idx - 1],
+               let split = splitLastNonEmptyParagraph(from: precedingTxt) {
+                out[idx - 1] = .text(split.remainingPreceding)
+                out[idx + 1] = .text(split.extractedParagraph)
+            }
+        } else {
+            if idx == 0 {
+                out.insert(.text(""), at: 0)
+                idx += 1
+            }
+            if idx + 1 >= out.count {
+                out.append(.text(""))
+            } else if case .text = out[idx + 1] {
+                // Keep existing trailing text block
+            } else {
+                out.insert(.text(""), at: idx + 1)
+            }
+        }
+        out[idx] = .image(assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
+        return out
+    }
+
     public static func formatImageAltMeta(_ baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none") -> String {
         let firstPart = String(baseAlt.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
             .replacingOccurrences(of: "]", with: "")
