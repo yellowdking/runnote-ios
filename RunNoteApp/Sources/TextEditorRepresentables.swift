@@ -184,6 +184,7 @@ struct InlineSegmentTextView: UIViewRepresentable {
     let placeholder: String
     let minHeight: CGFloat
     let isDark: Bool
+    var exclusionRect: CGRect? = nil
     let onFocus: () -> Void
     let onSelectionChange: (Int) -> Void
     let onPasteImage: (UIImage) -> Void
@@ -205,6 +206,7 @@ struct InlineSegmentTextView: UIViewRepresentable {
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.inputAccessoryView = context.coordinator.buildFormattingAccessory(for: tv)
         tv.text = text
+        tv.applyExclusionRect(exclusionRect, invalidateSize: false)
         tv.updatePlaceholder(text: placeholder, isDark: isDark)
         return tv
     }
@@ -227,12 +229,14 @@ struct InlineSegmentTextView: UIViewRepresentable {
             }
             uiView.invalidateIntrinsicContentSize()
         }
+        uiView.applyExclusionRect(exclusionRect, invalidateSize: true)
         uiView.updatePlaceholder(text: placeholder, isDark: isDark)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SegmentPasteTextView, context: Context) -> CGSize {
         let fallbackW = max(120, UIScreen.main.bounds.width - 36)
         let targetW = max(80, proposal.width ?? fallbackW)
+        uiView.applyExclusionRect(exclusionRect, referenceWidth: targetW, invalidateSize: false)
         let fitted = uiView.sizeThatFits(CGSize(width: targetW, height: .greatestFiniteMagnitude))
         return CGSize(width: targetW, height: max(minHeight, ceil(fitted.height)))
     }
@@ -240,6 +244,11 @@ struct InlineSegmentTextView: UIViewRepresentable {
     final class SegmentPasteTextView: UITextView {
         var onPasteImage: ((UIImage) -> Void)?
         private let placeholderLabel = UILabel()
+        private var placeholderLeadingConstraint: NSLayoutConstraint?
+        private var placeholderTrailingConstraint: NSLayoutConstraint?
+        private var targetOuterExclusionRect: CGRect?
+        private var appliedContainerExclusionRect: CGRect?
+        private var lastLayoutWidth: CGFloat = 0
 
         override init(frame: CGRect, textContainer: NSTextContainer?) {
             super.init(frame: frame, textContainer: textContainer)
@@ -248,13 +257,94 @@ struct InlineSegmentTextView: UIViewRepresentable {
             placeholderLabel.isUserInteractionEnabled = false
             placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
             addSubview(placeholderLabel)
+            let lead = placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 0)
+            let trail = placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: 0)
+            placeholderLeadingConstraint = lead
+            placeholderTrailingConstraint = trail
             NSLayoutConstraint.activate([
-                placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+                lead,
+                trail,
                 placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             ])
         }
 
         required init?(coder: NSCoder) { nil }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if abs(bounds.width - lastLayoutWidth) > 0.5 {
+                lastLayoutWidth = bounds.width
+                if targetOuterExclusionRect != nil {
+                    applyExclusionRect(targetOuterExclusionRect, referenceWidth: bounds.width, invalidateSize: true)
+                }
+            }
+        }
+
+        private static func rectsApproxEqual(_ a: CGRect?, _ b: CGRect, tolerance: CGFloat = 0.5) -> Bool {
+            guard let a else { return false }
+            return abs(a.origin.x - b.origin.x) <= tolerance
+                && abs(a.origin.y - b.origin.y) <= tolerance
+                && abs(a.size.width - b.size.width) <= tolerance
+                && abs(a.size.height - b.size.height) <= tolerance
+        }
+
+        func applyExclusionRect(
+            _ outerRect: CGRect?,
+            referenceWidth: CGFloat? = nil,
+            invalidateSize: Bool = true
+        ) {
+            targetOuterExclusionRect = outerRect
+            guard let rect = outerRect, rect.width > 0, rect.height > 0 else {
+                let hadExclusion = appliedContainerExclusionRect != nil || !textContainer.exclusionPaths.isEmpty
+                appliedContainerExclusionRect = nil
+                if !textContainer.exclusionPaths.isEmpty {
+                    textContainer.exclusionPaths = []
+                }
+                if placeholderLeadingConstraint?.constant != 0 {
+                    placeholderLeadingConstraint?.constant = 0
+                }
+                if placeholderTrailingConstraint?.constant != 0 {
+                    placeholderTrailingConstraint?.constant = 0
+                }
+                if hadExclusion && invalidateSize {
+                    invalidateIntrinsicContentSize()
+                    setNeedsLayout()
+                }
+                return
+            }
+
+            let inset = textContainerInset
+            let refW = referenceWidth ?? (bounds.width > 20 ? bounds.width : 0)
+            let resolvedOuterX: CGFloat
+            if rect.origin.x > 4 && refW > rect.width {
+                resolvedOuterX = max(0, refW - rect.width)
+            } else {
+                resolvedOuterX = rect.origin.x
+            }
+            let cx = max(0, resolvedOuterX - inset.left)
+            let cy = max(0, rect.origin.y - inset.top)
+            let maxY = max(cy + 1, rect.maxY - inset.top)
+            let containerRect = CGRect(x: cx, y: cy, width: rect.width, height: maxY - cy)
+
+            let leadPad: CGFloat = (resolvedOuterX <= 8) ? (resolvedOuterX + rect.width) : 0
+            let trailPad: CGFloat = (resolvedOuterX > 8) ? -rect.width : 0
+            if placeholderLeadingConstraint?.constant != leadPad {
+                placeholderLeadingConstraint?.constant = leadPad
+            }
+            if placeholderTrailingConstraint?.constant != trailPad {
+                placeholderTrailingConstraint?.constant = trailPad
+            }
+
+            guard !Self.rectsApproxEqual(appliedContainerExclusionRect, containerRect) else {
+                return
+            }
+            appliedContainerExclusionRect = containerRect
+            textContainer.exclusionPaths = [UIBezierPath(rect: containerRect)]
+            if invalidateSize {
+                invalidateIntrinsicContentSize()
+                setNeedsLayout()
+            }
+        }
 
         func updatePlaceholder(text: String, isDark: Bool) {
             placeholderLabel.text = text
