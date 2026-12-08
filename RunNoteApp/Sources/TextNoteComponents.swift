@@ -740,8 +740,9 @@ extension View {
 
 private func wrapModeConciseLabel(_ wrapMode: String) -> String {
     switch wrapMode {
-    case "left": return "左环绕"
-    case "right": return "右环绕"
+    case "left", "左环绕": return "左环绕"
+    case "around", "四周环绕": return "四周环绕"
+    case "right", "右环绕": return "右环绕"
     default: return "上下包裹"
     }
 }
@@ -765,7 +766,13 @@ private final class AutoScrollDisplayLinkProxy: NSObject {
 /// - 2-finger `UIPinchGestureRecognizer` drives continuous linear 60fps resize anytime
 private struct InlineImageTouchOverlayView: UIViewRepresentable {
     var referenceContainerWidth: CGFloat
+    var currentWidthPercent: Int = 100
     var currentWrapMode: String = "none"
+    var currentWrapXPct: Double? = nil
+    var currentWrapYOffsetPt: Int? = nil
+    var hostTextHeightPt: CGFloat = 0
+    var precedingTextHeightPt: CGFloat = 0
+    var trailingTextHeightPt: CGFloat = 0
     var allow2DDrag: Bool = false
     var dragActivationThresholdPt: CGFloat = 12.0
     var excludeTopTrailingCorner: Bool = false
@@ -774,6 +781,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
     var onPinchBegan: (() -> Void)? = nil
     var onPinchChanged: ((Double) -> Void)? = nil
     var onPinchEnded: ((Double) -> Void)? = nil
+    var onContinuousWrapDrag: ((ContinuousWrapPlacement, String?, Bool) -> Void)? = nil
     var onWrapDragChanged: ((String, CGSize) -> Void)? = nil
     var onLiveWrapCommit: ((String) -> Void)? = nil
     var onWrapDragEnded: ((String) -> Void)? = nil
@@ -793,7 +801,13 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
 
     private func applyCallbacks(to v: TouchOverlayUIView) {
         v.referenceContainerWidth = referenceContainerWidth
+        v.currentWidthPercent = currentWidthPercent
         v.currentWrapMode = currentWrapMode
+        v.currentWrapXPct = currentWrapXPct
+        v.currentWrapYOffsetPt = currentWrapYOffsetPt
+        v.hostTextHeightPt = hostTextHeightPt
+        v.precedingTextHeightPt = precedingTextHeightPt
+        v.trailingTextHeightPt = trailingTextHeightPt
         v.allow2DDrag = allow2DDrag
         v.dragActivationThresholdPt = max(6.0, dragActivationThresholdPt)
         v.excludeTopTrailingCorner = excludeTopTrailingCorner
@@ -802,6 +816,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
         v.onPinchBegan = onPinchBegan
         v.onPinchChanged = onPinchChanged
         v.onPinchEnded = onPinchEnded
+        v.onContinuousWrapDrag = onContinuousWrapDrag
         v.onWrapDragChanged = onWrapDragChanged
         v.onLiveWrapCommit = onLiveWrapCommit
         v.onWrapDragEnded = onWrapDragEnded
@@ -810,7 +825,13 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
 
     final class TouchOverlayUIView: UIView, UIGestureRecognizerDelegate {
         var referenceContainerWidth: CGFloat = 320
+        var currentWidthPercent: Int = 100
         var currentWrapMode: String = "none"
+        var currentWrapXPct: Double? = nil
+        var currentWrapYOffsetPt: Int? = nil
+        var hostTextHeightPt: CGFloat = 0
+        var precedingTextHeightPt: CGFloat = 0
+        var trailingTextHeightPt: CGFloat = 0
         var allow2DDrag: Bool = false
         var dragActivationThresholdPt: CGFloat = 12.0
         var excludeTopTrailingCorner: Bool = false
@@ -819,6 +840,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
         var onPinchBegan: (() -> Void)?
         var onPinchChanged: ((Double) -> Void)?
         var onPinchEnded: ((Double) -> Void)?
+        var onContinuousWrapDrag: ((ContinuousWrapPlacement, String?, Bool) -> Void)?
         var onWrapDragChanged: ((String, CGSize) -> Void)?
         var onLiveWrapCommit: ((String) -> Void)?
         var onWrapDragEnded: ((String) -> Void)?
@@ -835,6 +857,16 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
         private var dragMovedHorizontally: Bool = false
         private var activeDragWrapMode: String = "none"
         private var dragStartWinPt: CGPoint = .zero
+        private var dragStartScrollY: CGFloat = 0
+        private var dragStartRelX: Double = 0.5
+        private var dragWasInitiallyWrapped: Bool = false
+        private var dragEnteredWrapSource: String? = nil
+        private var dragLockedWidthPct: Int = 45
+        private var dragOriginLeftPt: Double = 0
+        private var dragOriginTopPt: Double = 0
+        private var dragLockedHostTextHeightPt: Double = 0
+        private var lastContinuousPlacement: ContinuousWrapPlacement? = nil
+        private var lastHapticBadge: String = ""
         private var anchorWinX: CGFloat = 0
         private var anchorWindowY: CGFloat = 0
         private var suppressTapUntil: CFTimeInterval = 0
@@ -863,7 +895,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
         }
 
         private var hasInteractive2DDrag: Bool {
-            onWrapDragChanged != nil || onLiveWrapCommit != nil || onMoveVerticalStep != nil
+            onContinuousWrapDrag != nil || onWrapDragChanged != nil || onLiveWrapCommit != nil || onMoveVerticalStep != nil
         }
 
         private func setupRecognizers() {
@@ -1041,8 +1073,13 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
             sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: nextY), animated: false)
             anchorWindowY -= delta
 
+            let curWinPt = windowPoint(for: image2DPanRecognizer)
+            if handleContinuousDragFrameIfApplicable(winPt: curWinPt) {
+                return
+            }
+
             if let onMoveVerticalStep {
-                let curWinY = windowPoint(for: image2DPanRecognizer).y
+                let curWinY = curWinPt.y
                 let dy = curWinY - anchorWindowY
                 let stepThreshold: CGFloat = 44.0
                 if dy <= -stepThreshold {
@@ -1057,6 +1094,77 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
             }
         }
 
+        private func handleContinuousDragFrameIfApplicable(winPt: CGPoint) -> Bool {
+            guard let onContinuousWrapDrag, dragActivatedBeyondDeadzone else { return false }
+            let safeW = max(180.0, Double(referenceContainerWidth))
+            let curScrollY = enclosingVerticalScrollView()?.contentOffset.y ?? 0
+            let totalDX = Double(winPt.x - dragStartWinPt.x)
+            let totalDY = Double(winPt.y - dragStartWinPt.y) + Double(curScrollY - dragStartScrollY)
+
+            var entrySourceToEmit: String? = nil
+            if !dragWasInitiallyWrapped && dragEnteredWrapSource == nil {
+                let hasPrev = precedingTextHeightPt > 4
+                let hasNext = trailingTextHeightPt > 4
+                if hasPrev && (totalDY < -10.0 || (!hasNext && abs(totalDX) >= Double(dragActivationThresholdPt))) {
+                    let lockedW = currentWidthPercent > 65 ? 45 : min(65, max(20, currentWidthPercent))
+                    dragLockedWidthPct = lockedW
+                    let imgW = safeW * Double(lockedW) / 100.0
+                    dragOriginLeftPt = dragStartRelX * max(0.0, safeW - imgW)
+                    let shrinkRatio = currentWidthPercent > 65 ? (Double(lockedW) / Double(max(45, currentWidthPercent))) : 1.0
+                    let estImgH = max(72.0, Double(bounds.height) * shrinkRatio)
+                    dragOriginTopPt = (totalDY < -10.0)
+                        ? max(0.0, Double(precedingTextHeightPt) - estImgH * 0.25)
+                        : max(0.0, Double(precedingTextHeightPt) - estImgH)
+                    let mergedH = Double(precedingTextHeightPt) + (hasNext ? Double(trailingTextHeightPt) : 0.0)
+                    dragLockedHostTextHeightPt = max(48.0, mergedH)
+                    dragEnteredWrapSource = "preceding"
+                    entrySourceToEmit = "preceding"
+                } else if hasNext && (totalDY > 10.0 || abs(totalDX) >= Double(dragActivationThresholdPt)) {
+                    let lockedW = currentWidthPercent > 65 ? 45 : min(65, max(20, currentWidthPercent))
+                    dragLockedWidthPct = lockedW
+                    let imgW = safeW * Double(lockedW) / 100.0
+                    dragOriginLeftPt = dragStartRelX * max(0.0, safeW - imgW)
+                    dragOriginTopPt = 0.0
+                    dragLockedHostTextHeightPt = max(48.0, Double(trailingTextHeightPt))
+                    dragEnteredWrapSource = "trailing"
+                    entrySourceToEmit = "trailing"
+                }
+            }
+
+            guard dragWasInitiallyWrapped || dragEnteredWrapSource != nil else {
+                return false
+            }
+
+            let propLeft = dragOriginLeftPt + totalDX
+            let propTop = dragOriginTopPt + totalDY
+            let placement = NoteCodec.computeContinuousWrapPlacement(
+                proposedLeftPt: propLeft,
+                proposedTopPt: propTop,
+                currentWidthPercent: dragLockedWidthPct,
+                imageHeightPt: max(72.0, Double(bounds.height)),
+                containerWidthPt: safeW,
+                hostTextHeightPt: dragLockedHostTextHeightPt
+            )
+            lastContinuousPlacement = placement
+            if placement.badgeLabel != lastHapticBadge {
+                if !lastHapticBadge.isEmpty {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+                lastHapticBadge = placement.badgeLabel
+            }
+            let visualOffset: CGSize
+            if placement.isWrapped {
+                visualOffset = .zero
+            } else if placement.exitEdge == "top" {
+                visualOffset = CGSize(width: 0, height: max(-18.0, propTop * 0.25))
+            } else {
+                visualOffset = CGSize(width: 0, height: min(18.0, (propTop - dragLockedHostTextHeightPt) * 0.25))
+            }
+            onWrapDragChanged?(placement.badgeLabel, visualOffset)
+            onContinuousWrapDrag(placement, entrySourceToEmit, false)
+            return true
+        }
+
         @objc private func handleImage2DPan(_ recognizer: UIPanGestureRecognizer) {
             switch recognizer.state {
             case .began:
@@ -1065,10 +1173,34 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
                 dragActivatedBeyondDeadzone = false
                 let winPt = windowPoint(for: recognizer)
                 dragStartWinPt = winPt
+                dragStartScrollY = enclosingVerticalScrollView()?.contentOffset.y ?? 0
+                dragStartRelX = computeCanvasRelativeX(windowPt: winPt)
                 anchorWinX = winPt.x
                 anchorWindowY = winPt.y
                 activeDragWrapMode = (currentWrapMode == "left" || currentWrapMode == "right") ? currentWrapMode : "none"
                 dragMovedHorizontally = false
+                lastContinuousPlacement = nil
+
+                let safeW = max(180.0, Double(referenceContainerWidth))
+                let isWrappedNow = (currentWrapMode == "left" || currentWrapMode == "right") && hostTextHeightPt > 4
+                dragWasInitiallyWrapped = isWrappedNow
+                dragEnteredWrapSource = nil
+                if isWrappedNow {
+                    let lockedW = currentWidthPercent > 65 ? 45 : min(65, max(20, currentWidthPercent))
+                    dragLockedWidthPct = lockedW
+                    let maxLeftPct = Double(max(0, 100 - lockedW))
+                    let initXPct = min(maxLeftPct, max(0.0, currentWrapXPct ?? (currentWrapMode == "right" ? maxLeftPct : 0.0)))
+                    dragOriginLeftPt = (initXPct / 100.0) * safeW
+                    dragOriginTopPt = Double(max(0, currentWrapYOffsetPt ?? 0))
+                    dragLockedHostTextHeightPt = max(48.0, Double(hostTextHeightPt))
+                    lastHapticBadge = ""
+                } else {
+                    dragLockedWidthPct = currentWidthPercent
+                    dragOriginLeftPt = 0
+                    dragOriginTopPt = 0
+                    dragLockedHostTextHeightPt = 0
+                    lastHapticBadge = "上下包裹"
+                }
             case .changed:
                 guard isDragging2D, !isPinching else { return }
                 let winPt = windowPoint(for: recognizer)
@@ -1080,7 +1212,11 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
                     anchorWinX = winPt.x
                     anchorWindowY = winPt.y
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onWrapDragChanged?(activeDragWrapMode, .zero)
+                }
+
+                if handleContinuousDragFrameIfApplicable(winPt: winPt) {
+                    updateEdgeAutoScroll(for: recognizer)
+                    return
                 }
 
                 if !dragMovedHorizontally && abs(winPt.x - dragStartWinPt.x) >= dragActivationThresholdPt {
@@ -1126,13 +1262,18 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
                 let finalMode = activeDragWrapMode
                 let didActivate = dragActivatedBeyondDeadzone
                 let didDragHorizontally = dragMovedHorizontally
+                let finalContinuous = lastContinuousPlacement
                 isDragging2D = false
                 dragActivatedBeyondDeadzone = false
                 dragMovedHorizontally = false
+                lastContinuousPlacement = nil
                 if didActivate {
                     suppressTapUntil = CACurrentMediaTime() + 0.25
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    if didDragHorizontally {
+                    if let onContinuousWrapDrag, let finalContinuous {
+                        onWrapDragChanged?("", .zero)
+                        onContinuousWrapDrag(finalContinuous, nil, true)
+                    } else if didDragHorizontally {
                         onWrapDragEnded?(finalMode)
                     } else {
                         onWrapDragChanged?("", .zero)
@@ -1143,11 +1284,29 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
                 }
             case .cancelled, .failed:
                 stopAutoScroll()
+                let finalContinuous = lastContinuousPlacement
                 isDragging2D = false
                 dragActivatedBeyondDeadzone = false
                 dragMovedHorizontally = false
+                lastContinuousPlacement = nil
                 suppressTapUntil = CACurrentMediaTime() + 0.25
                 onWrapDragChanged?("", .zero)
+                if let onContinuousWrapDrag, let finalContinuous {
+                    let safeCommit: ContinuousWrapPlacement
+                    if finalContinuous.isWrapped {
+                        safeCommit = finalContinuous
+                    } else {
+                        safeCommit = NoteCodec.computeContinuousWrapPlacement(
+                            proposedLeftPt: dragOriginLeftPt,
+                            proposedTopPt: max(0.0, min(dragLockedHostTextHeightPt, dragOriginTopPt)),
+                            currentWidthPercent: dragLockedWidthPct,
+                            imageHeightPt: max(72.0, Double(bounds.height)),
+                            containerWidthPt: max(180.0, Double(referenceContainerWidth)),
+                            hostTextHeightPt: dragLockedHostTextHeightPt
+                        )
+                    }
+                    onContinuousWrapDrag(safeCommit, nil, true)
+                }
             default:
                 break
             }
@@ -1207,6 +1366,11 @@ struct InlineVaultImageView: View {
     let vault: VaultManager
     var widthPercent: Int = 100
     var wrapMode: String = "none"
+    var wrapXPct: Double? = nil
+    var wrapYOffsetPt: Int? = nil
+    var hostTextHeightPt: CGFloat = 0
+    var precedingTextHeightPt: CGFloat = 0
+    var trailingTextHeightPt: CGFloat = 0
     var fillContainerWidth: Bool = false
     var availableWidth: CGFloat? = nil
     var ocrBusy: Bool = false
@@ -1215,6 +1379,7 @@ struct InlineVaultImageView: View {
     var onSelect: (() -> Void)? = nil
     var onResizeChange: ((Int) -> Void)? = nil
     var onLivePinchPctChange: ((Double?) -> Void)? = nil
+    var onContinuousWrapDrag: ((ContinuousWrapPlacement, String?, Bool) -> Void)? = nil
     var onWrapChange: ((String) -> Void)? = nil
     var onMoveVerticalStep: ((Int) -> Void)? = nil
     var onLongPressOcr: (() -> Void)? = nil
@@ -1240,7 +1405,7 @@ struct InlineVaultImageView: View {
         let rowAlignment: Alignment = fillContainerWidth
             ? .leading
             : (wrapMode == "left" ? .leading : (wrapMode == "right" ? .trailing : .center))
-        let effectiveReadOnly = readOnly || (onSelect == nil && onWrapChange == nil && onMoveVerticalStep == nil)
+        let effectiveReadOnly = readOnly || (onSelect == nil && onContinuousWrapDrag == nil && onWrapChange == nil && onMoveVerticalStep == nil)
         let policy = NoteCodec.resolveInlineImageInteractionPolicy(isSelected: isSelected, readOnly: effectiveReadOnly)
         let isDragging = dragPreviewWrap != nil
         let isInteracting = isPinching || isDragging
@@ -1260,7 +1425,13 @@ struct InlineVaultImageView: View {
 
             InlineImageTouchOverlayView(
                 referenceContainerWidth: refWidth,
+                currentWidthPercent: widthPercent,
                 currentWrapMode: wrapMode,
+                currentWrapXPct: wrapXPct,
+                currentWrapYOffsetPt: wrapYOffsetPt,
+                hostTextHeightPt: hostTextHeightPt,
+                precedingTextHeightPt: precedingTextHeightPt,
+                trailingTextHeightPt: trailingTextHeightPt,
                 allow2DDrag: policy.allow2DDrag,
                 dragActivationThresholdPt: CGFloat(policy.dragActivationThresholdPt),
                 excludeTopTrailingCorner: false,
@@ -1303,7 +1474,8 @@ struct InlineVaultImageView: View {
                     onLivePinchPctChange?(nil)
                     isPinching = false
                 } : nil,
-                onWrapDragChanged: (onWrapChange != nil || onMoveVerticalStep != nil) ? { candidateMode, offset in
+                onContinuousWrapDrag: onContinuousWrapDrag,
+                onWrapDragChanged: (onContinuousWrapDrag != nil || onWrapChange != nil || onMoveVerticalStep != nil) ? { candidateMode, offset in
                     if candidateMode.isEmpty {
                         dragPreviewWrap = nil
                         dragVisualOffset = .zero
@@ -1397,6 +1569,11 @@ struct InlineEditableImageCard: View {
     let ocrBusy: Bool
     var widthPercent: Int = 100
     var wrapMode: String = "none"
+    var wrapXPct: Double? = nil
+    var wrapYOffsetPt: Int? = nil
+    var hostTextHeightPt: CGFloat = 0
+    var precedingTextHeightPt: CGFloat = 0
+    var trailingTextHeightPt: CGFloat = 0
     var fillContainerWidth: Bool = false
     var availableWidth: CGFloat? = nil
     var isSelected: Bool = false
@@ -1410,6 +1587,7 @@ struct InlineEditableImageCard: View {
     let onTapDelete: () -> Void
     var onResizeChange: ((Int) -> Void)? = nil
     var onLivePinchPctChange: ((Double?) -> Void)? = nil
+    var onContinuousWrapDrag: ((ContinuousWrapPlacement, String?, Bool) -> Void)? = nil
     var onWrapChange: ((String) -> Void)? = nil
     var onMoveUp: (() -> Void)? = nil
     var onMoveDown: (() -> Void)? = nil
@@ -1435,7 +1613,7 @@ struct InlineEditableImageCard: View {
             ? .leading
             : (wrapMode == "left" ? .leading : (wrapMode == "right" ? .trailing : .center))
         let policy = NoteCodec.resolveInlineImageInteractionPolicy(isSelected: isSelected, readOnly: false)
-        let hasDragSupport = (onWrapChange != nil || onMoveUp != nil || onMoveDown != nil)
+        let hasDragSupport = (onContinuousWrapDrag != nil || onWrapChange != nil || onMoveUp != nil || onMoveDown != nil)
         let isDragging = dragPreviewWrap != nil
         let isInteracting = isPinching || isDragging
         let showAccentRing = isSelected || isInteracting
@@ -1459,7 +1637,13 @@ struct InlineEditableImageCard: View {
 
             InlineImageTouchOverlayView(
                 referenceContainerWidth: fullRefWidth,
+                currentWidthPercent: widthPercent,
                 currentWrapMode: wrapMode,
+                currentWrapXPct: wrapXPct,
+                currentWrapYOffsetPt: wrapYOffsetPt,
+                hostTextHeightPt: hostTextHeightPt,
+                precedingTextHeightPt: precedingTextHeightPt,
+                trailingTextHeightPt: trailingTextHeightPt,
                 allow2DDrag: policy.allow2DDrag && hasDragSupport,
                 dragActivationThresholdPt: CGFloat(policy.dragActivationThresholdPt),
                 excludeTopTrailingCorner: policy.showDeleteButton,
@@ -1502,6 +1686,7 @@ struct InlineEditableImageCard: View {
                     onLivePinchPctChange?(nil)
                     isPinching = false
                 } : nil,
+                onContinuousWrapDrag: onContinuousWrapDrag,
                 onWrapDragChanged: hasDragSupport ? { candidateMode, offset in
                     if candidateMode.isEmpty {
                         dragPreviewWrap = nil
@@ -1911,6 +2096,7 @@ struct WrappedMarkdownExclusionTextView: UIViewRepresentable {
     let isDark: Bool
     let accentColor: UIColor
     var exclusionRect: CGRect? = nil
+    var onNaturalTextHeightChange: ((CGFloat) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
     @Environment(\.openURL) private var openURL
 
@@ -1953,7 +2139,14 @@ struct WrappedMarkdownExclusionTextView: UIViewRepresentable {
         let targetW = max(80, proposal.width ?? fallbackW)
         uiView.applyExclusionRect(exclusionRect, referenceWidth: targetW, invalidateSize: false)
         let fitted = uiView.sizeThatFits(CGSize(width: targetW, height: .greatestFiniteMagnitude))
-        return CGSize(width: targetW, height: max(minHeight, ceil(fitted.height)))
+        let naturalH = ceil(fitted.height)
+        if let onNaturalTextHeightChange, naturalH > 0 {
+            DispatchQueue.main.async {
+                onNaturalTextHeightChange(naturalH)
+            }
+        }
+        let exclBottom = exclusionRect.map { ceil($0.maxY + 8) } ?? 0
+        return CGSize(width: targetW, height: max(minHeight, naturalH, exclBottom))
     }
 
     final class ExclusionPreviewTextView: UITextView {
@@ -2012,16 +2205,43 @@ struct WrappedMarkdownExclusionTextView: UIViewRepresentable {
 
             let inset = textContainerInset
             let refW = referenceWidth ?? (bounds.width > 20 ? bounds.width : 0)
-            let resolvedOuterX: CGFloat
-            if rect.origin.x > 4 && refW > rect.width {
-                resolvedOuterX = max(0, refW - rect.width)
-            } else {
-                resolvedOuterX = rect.origin.x
-            }
+            let containerW = max(0, refW - inset.left - inset.right)
+            let resolvedOuterX: CGFloat = (refW > rect.width)
+                ? min(max(0, rect.origin.x), refW - rect.width)
+                : max(0, rect.origin.x)
             let cx = max(0, resolvedOuterX - inset.left)
             let cy = max(0, rect.origin.y - inset.top)
-            let maxY = max(cy + 1, rect.maxY - inset.top)
-            let containerRect = CGRect(x: cx, y: cy, width: rect.width, height: maxY - cy)
+            let rawMaxX = cx + rect.width
+            let rawMaxY = max(cy + 1, rect.maxY - inset.top)
+
+            let padX: CGFloat = 10
+            let padY: CGFloat = 4
+            let minSideCol: CGFloat = 44
+
+            var exMinX: CGFloat = (cx > 4) ? max(0, cx - padX) : 0
+            if cx < minSideCol || exMinX < minSideCol {
+                exMinX = 0
+            }
+
+            let exMaxX: CGFloat
+            if containerW > 0 {
+                var candidateMaxX: CGFloat = (rawMaxX < containerW - 4) ? min(containerW, rawMaxX + padX) : containerW
+                if (containerW - rawMaxX) < minSideCol || (containerW - candidateMaxX) < minSideCol {
+                    candidateMaxX = containerW
+                }
+                exMaxX = max(exMinX + 1, candidateMaxX)
+            } else {
+                exMaxX = max(exMinX + 1, rawMaxX + padX)
+            }
+
+            let exMinY: CGFloat = (cy > 4) ? max(0, cy - padY) : 0
+            let exMaxY: CGFloat = max(exMinY + 1, rawMaxY + padY)
+            let containerRect = CGRect(
+                x: exMinX,
+                y: exMinY,
+                width: max(1, exMaxX - exMinX),
+                height: max(1, exMaxY - exMinY)
+            )
 
             guard !Self.rectsApproxEqual(appliedContainerExclusionRect, containerRect) else {
                 return
@@ -2255,6 +2475,7 @@ struct TextMarkdownPreviewPane: View {
     var onOpenWikiLink: ((String) -> Void)? = nil
     var onResizeAsset: ((String, Int) -> Void)? = nil
     var onWrapAsset: ((String, String) -> Void)? = nil
+    var onLayoutAsset: ((String, Int, String, Double?, Int?) -> Void)? = nil
     var onMoveAsset: ((String, Int) -> Void)? = nil
     var onLongPressOcrAsset: ((String) -> Void)? = nil
     let vault: VaultManager
@@ -2264,7 +2485,9 @@ struct TextMarkdownPreviewPane: View {
     @Environment(\.runPalette) private var palette
     @State private var previewWidth: CGFloat = 0
     @State private var livePinchPctByKey: [String: Double] = [:]
+    @State private var livePreviewPlacementByKey: [String: ContinuousWrapPlacement] = [:]
     @State private var wrappedPreviewImageHeightByKey: [String: CGFloat] = [:]
+    @State private var wrappedPreviewTextHeightByKey: [String: CGFloat] = [:]
     @State private var selectedPreviewImageKey: String? = nil
 
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
@@ -2275,13 +2498,21 @@ struct TextMarkdownPreviewPane: View {
 
     private enum PreviewBlock: Identifiable {
         case singleLine(index: Int, raw: String)
-        case imageBlock(key: String, assetId: String, widthPercent: Int, wrapMode: String, wrappedText: String?)
+        case imageBlock(
+            key: String,
+            assetId: String,
+            widthPercent: Int,
+            wrapMode: String,
+            wrapXPct: Double?,
+            wrapYOffsetPt: Int?,
+            wrappedText: String?
+        )
         case table(startIndex: Int, headers: [String], alignments: [TextAlignment], rows: [[String]])
 
         var id: String {
             switch self {
             case .singleLine(let index, _): return "L-\(index)"
-            case .imageBlock(let key, _, _, _, _): return key
+            case .imageBlock(let key, _, _, _, _, _, _): return key
             case .table(let startIndex, _, _, _): return "T-\(startIndex)"
             }
         }
@@ -2302,21 +2533,38 @@ struct TextMarkdownPreviewPane: View {
                     switch block {
                     case .singleLine(let idx, let rawLine):
                         renderLine(rawLine, index: idx)
-                    case .imageBlock(let blockKey, let aid, let wPct, let wrapMode, let wrappedText):
-                        let isWrappedSide = (wrapMode == "left" || wrapMode == "right")
+                    case .imageBlock(let blockKey, let aid, let wPct, let wrapMode, let wrapXPct, let wrapYOffsetPt, let wrappedText):
+                        let livePl = livePreviewPlacementByKey[blockKey]
+                        let effWrapMode = (livePl?.isWrapped == true) ? (livePl?.wrapMode ?? wrapMode) : wrapMode
+                        let isWrappedSide = (effWrapMode == "left" || effWrapMode == "right")
                         let hasWrappedText = isWrappedSide && (wrappedText?.isEmpty == false)
                         let maxAllowed = isWrappedSide ? 65 : 100
-                        let activePct = livePinchPctByKey[blockKey] ?? Double(min(maxAllowed, max(20, wPct)))
+                        let basePct = (livePl?.isWrapped == true) ? (livePl?.widthPercent ?? wPct) : wPct
+                        let activePct = livePinchPctByKey[blockKey] ?? Double(min(maxAllowed, max(20, basePct)))
                         let frac = CGFloat(min(Double(maxAllowed), max(20.0, activePct)) / 100.0)
                         let fullW = max(240, previewWidth > 0 ? previewWidth : (UIScreen.main.bounds.width - 36))
                         let imgW = max(72, fullW * frac)
                         let imgH = max(84, wrappedPreviewImageHeightByKey[blockKey] ?? 136)
-                        let zAlign: Alignment = wrapMode == "left"
-                            ? .topLeading
-                            : (wrapMode == "right" ? .topTrailing : .top)
-                        let excl = wrapMode == "left"
-                            ? CGRect(x: 0, y: 0, width: imgW + 12, height: imgH + 4)
-                            : CGRect(x: max(0, fullW - imgW - 12), y: 0, width: imgW + 12, height: imgH + 4)
+                        let effXPct: Double? = (livePl?.isWrapped == true) ? livePl?.wrapXPct : wrapXPct
+                        let effYOffPt: Int? = (livePl?.isWrapped == true) ? livePl?.wrapYOffsetPt : wrapYOffsetPt
+                        let maxLeftPct = max(0.0, 100.0 - Double(frac * 100.0))
+                        let xOffsetPt: CGFloat = {
+                            guard hasWrappedText else { return 0 }
+                            if let livePl, livePl.isWrapped {
+                                return min(max(0, fullW - imgW), max(0, CGFloat(livePl.leftPt)))
+                            }
+                            if let sx = effXPct {
+                                let clamped = min(maxLeftPct, max(0.0, sx))
+                                return min(max(0, fullW - imgW), max(0, fullW * CGFloat(clamped / 100.0)))
+                            }
+                            return effWrapMode == "right" ? max(0, fullW - imgW) : 0
+                        }()
+                        let yOffsetPt: CGFloat = hasWrappedText
+                            ? CGFloat(max(0, livePl?.isWrapped == true ? Int(livePl!.topPt.rounded()) : (effYOffPt ?? 0)))
+                            : 0
+                        let zAlign: Alignment = hasWrappedText ? .topLeading : .top
+                        let excl = CGRect(x: xOffsetPt, y: yOffsetPt, width: imgW, height: imgH)
+                        let hostTextH = wrappedPreviewTextHeightByKey[blockKey] ?? max(96, imgH + 8)
 
                         let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
                             ? { nextW in onResizeAsset?(aid, nextW) }
@@ -2327,6 +2575,16 @@ struct TextMarkdownPreviewPane: View {
                                     livePinchPctByKey[blockKey] = livePct
                                 } else {
                                     livePinchPctByKey.removeValue(forKey: blockKey)
+                                }
+                            }
+                            : nil
+                        let continuousHook: ((ContinuousWrapPlacement, String?, Bool) -> Void)? = (!readOnly && onLayoutAsset != nil && hasWrappedText)
+                            ? { pl, _, isFinal in
+                                if isFinal {
+                                    livePreviewPlacementByKey.removeValue(forKey: blockKey)
+                                    onLayoutAsset?(aid, pl.widthPercent, pl.wrapMode, pl.wrapXPct, pl.wrapYOffsetPt)
+                                } else if pl.isWrapped {
+                                    livePreviewPlacementByKey[blockKey] = pl
                                 }
                             }
                             : nil
@@ -2348,6 +2606,11 @@ struct TextMarkdownPreviewPane: View {
                                     isDark: palette.isDark,
                                     accentColor: UIColor(palette.accent),
                                     exclusionRect: excl,
+                                    onNaturalTextHeightChange: { h in
+                                        if abs((wrappedPreviewTextHeightByKey[blockKey] ?? 0) - h) > 0.5 {
+                                            wrappedPreviewTextHeightByKey[blockKey] = h
+                                        }
+                                    },
                                     onOpenWikiLink: onOpenWikiLink
                                 )
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -2366,8 +2629,11 @@ struct TextMarkdownPreviewPane: View {
                             InlineVaultImageView(
                                 assetId: aid,
                                 vault: vault,
-                                widthPercent: wPct,
-                                wrapMode: wrapMode,
+                                widthPercent: basePct,
+                                wrapMode: effWrapMode,
+                                wrapXPct: effXPct,
+                                wrapYOffsetPt: effYOffPt,
+                                hostTextHeightPt: hasWrappedText ? hostTextH : 0,
                                 fillContainerWidth: true,
                                 availableWidth: fullW,
                                 ocrBusy: ocrBusyAssetIds.contains(aid),
@@ -2376,6 +2642,7 @@ struct TextMarkdownPreviewPane: View {
                                 onSelect: !readOnly ? { selectedPreviewImageKey = blockKey } : nil,
                                 onResizeChange: resizeHook,
                                 onLivePinchPctChange: livePinchHook,
+                                onContinuousWrapDrag: continuousHook,
                                 onWrapChange: wrapHook,
                                 onMoveVerticalStep: moveHook,
                                 onLongPressOcr: ocrHook
@@ -2388,6 +2655,8 @@ struct TextMarkdownPreviewPane: View {
                                     wrappedPreviewImageHeightByKey[blockKey] = h
                                 }
                             }
+                            .padding(.leading, hasWrappedText ? xOffsetPt : 0)
+                            .padding(.top, hasWrappedText ? yOffsetPt : 0)
                         }
                         .frame(maxWidth: .infinity, alignment: zAlign)
                     case .table(_, let headers, let alignments, let rows):
@@ -2549,6 +2818,8 @@ struct TextMarkdownPreviewPane: View {
                             assetId: only.assetId,
                             widthPercent: only.widthPercent,
                             wrapMode: only.wrapMode,
+                            wrapXPct: only.wrapXPct,
+                            wrapYOffsetPt: only.wrapYOffsetPt,
                             wrappedText: wrappedLines.isEmpty ? nil : wrappedLines.joined(separator: "\n")
                         )
                     )
@@ -2561,6 +2832,8 @@ struct TextMarkdownPreviewPane: View {
                             assetId: only.assetId,
                             widthPercent: only.widthPercent,
                             wrapMode: "none",
+                            wrapXPct: nil,
+                            wrapYOffsetPt: nil,
                             wrappedText: nil
                         )
                     )
@@ -2833,15 +3106,15 @@ struct TextMarkdownPreviewPane: View {
         }
     }
 
-    private func extractImageMetas(in line: String) -> [(assetId: String, widthPercent: Int, wrapMode: String)]? {
+    private func extractImageMetas(in line: String) -> [(assetId: String, widthPercent: Int, wrapMode: String, wrapXPct: Double?, wrapYOffsetPt: Int?)]? {
         guard let regex = Self.inlineAssetRegex else { return nil }
         let ns = line as NSString
         return regex.matches(in: line, range: NSRange(location: 0, length: ns.length)).compactMap { m in
             guard m.numberOfRanges >= 3 else { return nil }
             let rawAlt = ns.substring(with: m.range(at: 1))
             let aid = ns.substring(with: m.range(at: 2))
-            let parsed = NoteCodec.parseImageAltMeta(rawAlt)
-            return (aid, parsed.widthPercent, parsed.wrapMode)
+            let parsed = NoteCodec.parseImageAltMetaFull(rawAlt)
+            return (aid, parsed.widthPercent, parsed.wrapMode, parsed.wrapXPct, parsed.wrapYOffsetPt)
         }
     }
 
