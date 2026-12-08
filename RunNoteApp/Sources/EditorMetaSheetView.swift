@@ -108,39 +108,6 @@ public struct EditorMetaSheetView: View {
                             .strokeBorder(palette.borderSubtle, lineWidth: 1)
                     )
 
-                    // Local Read-Aloud (`朗读`)
-                    if !viewModel.isNoteLockedEffective(note.id) {
-                        Button {
-                            let targetNote = note
-                            appendDraftTag()
-                            dismiss()
-                            if OfflineTtsPlayer.shared.isActive && OfflineTtsPlayer.shared.activeNoteId == targetNote.id {
-                                OfflineTtsPlayer.shared.stop()
-                            } else if !OfflineTtsPlayer.shared.startReading(note: targetNote) {
-                                viewModel.showToast("暂无可朗读内容")
-                            }
-                        } label: {
-                            let readingThis = OfflineTtsPlayer.shared.isActive && OfflineTtsPlayer.shared.activeNoteId == note.id
-                            HStack(spacing: 8) {
-                                Image(systemName: readingThis ? "stop.circle.fill" : "speaker.wave.2")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                                Text(readingThis ? "停止朗读" : "朗读")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                                Spacer()
-                            }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: RunNoteRadii.card))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: RunNoteRadii.card)
-                                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
                     // Semantic Related Notes (`相关推荐`)
                     if !viewModel.isNoteLockedEffective(note.id) && !relatedSummaries.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {

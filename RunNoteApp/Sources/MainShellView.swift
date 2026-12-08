@@ -78,7 +78,6 @@ public struct MainShellView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @StateObject private var ttsPlayer = OfflineTtsPlayer.shared
     @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
 
     public init() {}
@@ -123,16 +122,6 @@ public struct MainShellView: View {
                 PrivacyCurtainView(palette: palette)
                     .zIndex(200)
                     .allowsHitTesting(true)
-            }
-
-            if viewModel.vaultStatus.unlocked && !viewModel.isPrivacyCurtainVisible && ttsPlayer.isActive {
-                VStack {
-                    Spacer()
-                    FloatingReadAloudBar(player: ttsPlayer)
-                        .padding(.bottom, 56)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .zIndex(90)
             }
 
             if let toast = viewModel.toastMessage {
@@ -214,7 +203,6 @@ public struct MainShellView: View {
         }
         .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
             if !unlocked {
-                ttsPlayer.stop()
                 viewModel.showQuickCaptureSheet = false
                 viewModel.showTodoBoardSheet = false
                 viewModel.showKnowledgeGraphSheet = false
