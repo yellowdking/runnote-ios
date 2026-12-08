@@ -859,7 +859,7 @@ public enum PdfAndImageExporter {
                         elements: &elements,
                         cursorY: &cursorY
                     )
-                case .image(let aid, _, let wPct, _):
+                case .image(let aid, _, let wPct, _, _, _):
                     appendImageCard(assetId: aid, widthPercent: wPct)
                 case .voice(let vid):
                     if let vc = voiceMap[vid] {
