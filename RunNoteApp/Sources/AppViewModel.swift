@@ -68,7 +68,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "4.9.1")
+        let v = VaultManager(appVersion: "4.9.2")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -234,7 +234,6 @@ public final class AppViewModel: ObservableObject {
         foregroundIdleTask = nil
         backgroundedUptime = nil
         clearEditorFlushHandler()
-        OfflineTtsPlayer.shared.stop()
         syncBridge.lock()
         if let st = try? vault.lock() {
             vaultStatus = st
@@ -642,9 +641,6 @@ public final class AppViewModel: ObservableObject {
         if activeNote?.id == noteId && !isCurrentNoteLocked {
             await flushActiveEditorIfNeeded()
             clearEditorFlushHandler()
-        }
-        if OfflineTtsPlayer.shared.activeNoteId == noteId {
-            OfflineTtsPlayer.shared.stop()
         }
         _ = try? vault.relockNote(noteId: noteId)
         if activeNote?.id == noteId, let refreshed = try? vault.getNote(noteId: noteId) {
