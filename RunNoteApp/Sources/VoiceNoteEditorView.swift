@@ -880,15 +880,6 @@ public struct VoiceNoteEditorView: View {
                 }
                 Button {
                     flushSaveImmediately()
-                    let snap = buildSnapshot()
-                    if !OfflineTtsPlayer.shared.startReading(note: snap) {
-                        viewModel.showToast("暂无可朗读内容")
-                    }
-                } label: {
-                    Label("朗读", systemImage: "speaker.wave.2")
-                }
-                Button {
-                    flushSaveImmediately()
                     Task { await viewModel.openHistorySheet(forNoteId: currentNote.id) }
                 } label: {
                     Label("历史版本", systemImage: "clock.arrow.circlepath")
