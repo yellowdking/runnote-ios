@@ -185,6 +185,7 @@ struct InlineSegmentTextView: UIViewRepresentable {
     let minHeight: CGFloat
     let isDark: Bool
     var exclusionRect: CGRect? = nil
+    var onNaturalTextHeightChange: ((CGFloat) -> Void)? = nil
     let onFocus: () -> Void
     let onSelectionChange: (Int) -> Void
     let onPasteImage: (UIImage) -> Void
@@ -238,7 +239,14 @@ struct InlineSegmentTextView: UIViewRepresentable {
         let targetW = max(80, proposal.width ?? fallbackW)
         uiView.applyExclusionRect(exclusionRect, referenceWidth: targetW, invalidateSize: false)
         let fitted = uiView.sizeThatFits(CGSize(width: targetW, height: .greatestFiniteMagnitude))
-        return CGSize(width: targetW, height: max(minHeight, ceil(fitted.height)))
+        let naturalH = ceil(fitted.height)
+        if let onNaturalTextHeightChange, naturalH > 0 {
+            DispatchQueue.main.async {
+                onNaturalTextHeightChange(naturalH)
+            }
+        }
+        let exclBottom = exclusionRect.map { ceil($0.maxY + 8) } ?? 0
+        return CGSize(width: targetW, height: max(minHeight, naturalH, exclBottom))
     }
 
     final class SegmentPasteTextView: UITextView {
@@ -315,19 +323,56 @@ struct InlineSegmentTextView: UIViewRepresentable {
 
             let inset = textContainerInset
             let refW = referenceWidth ?? (bounds.width > 20 ? bounds.width : 0)
-            let resolvedOuterX: CGFloat
-            if rect.origin.x > 4 && refW > rect.width {
-                resolvedOuterX = max(0, refW - rect.width)
-            } else {
-                resolvedOuterX = rect.origin.x
-            }
+            let containerW = max(0, refW - inset.left - inset.right)
+            let resolvedOuterX: CGFloat = (refW > rect.width)
+                ? min(max(0, rect.origin.x), refW - rect.width)
+                : max(0, rect.origin.x)
             let cx = max(0, resolvedOuterX - inset.left)
             let cy = max(0, rect.origin.y - inset.top)
-            let maxY = max(cy + 1, rect.maxY - inset.top)
-            let containerRect = CGRect(x: cx, y: cy, width: rect.width, height: maxY - cy)
+            let rawMaxX = cx + rect.width
+            let rawMaxY = max(cy + 1, rect.maxY - inset.top)
 
-            let leadPad: CGFloat = (resolvedOuterX <= 8) ? (resolvedOuterX + rect.width) : 0
-            let trailPad: CGFloat = (resolvedOuterX > 8) ? -rect.width : 0
+            let padX: CGFloat = 10
+            let padY: CGFloat = 4
+            let minSideCol: CGFloat = 44
+
+            var exMinX: CGFloat = (cx > 4) ? max(0, cx - padX) : 0
+            if cx < minSideCol || exMinX < minSideCol {
+                exMinX = 0
+            }
+
+            let exMaxX: CGFloat
+            if containerW > 0 {
+                var candidateMaxX: CGFloat = (rawMaxX < containerW - 4) ? min(containerW, rawMaxX + padX) : containerW
+                if (containerW - rawMaxX) < minSideCol || (containerW - candidateMaxX) < minSideCol {
+                    candidateMaxX = containerW
+                }
+                exMaxX = max(exMinX + 1, candidateMaxX)
+            } else {
+                exMaxX = max(exMinX + 1, rawMaxX + padX)
+            }
+
+            let exMinY: CGFloat = (cy > 4) ? max(0, cy - padY) : 0
+            let exMaxY: CGFloat = max(exMinY + 1, rawMaxY + padY)
+            let containerRect = CGRect(
+                x: exMinX,
+                y: exMinY,
+                width: max(1, exMaxX - exMinX),
+                height: max(1, exMaxY - exMinY)
+            )
+
+            let leadPad: CGFloat
+            let trailPad: CGFloat
+            if rect.minY > 28 {
+                leadPad = 0
+                trailPad = 0
+            } else if exMinX <= 8 || (containerW > 0 && exMinX < (containerW - exMaxX)) {
+                leadPad = exMaxX
+                trailPad = 0
+            } else {
+                leadPad = 0
+                trailPad = containerW > 0 ? -(containerW - exMinX) : -rect.width
+            }
             if placeholderLeadingConstraint?.constant != leadPad {
                 placeholderLeadingConstraint?.constant = leadPad
             }
