@@ -2,10 +2,73 @@ import Foundation
 
 public enum NoteBodyBlock: Equatable, Sendable {
     case text(String)
-    case image(assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
+    case image(
+        assetId: String,
+        alt: String,
+        widthPercent: Int = 100,
+        wrapMode: String = "none",
+        wrapXPct: Double? = nil,
+        wrapYOffsetPt: Int? = nil
+    )
     case voice(voiceId: String)
     case doc(docId: String)
     case video(videoId: String)
+}
+
+public struct ParsedImageAltMeta: Equatable, Sendable {
+    public let alt: String
+    public let widthPercent: Int
+    public let wrapMode: String
+    public let wrapXPct: Double?
+    public let wrapYOffsetPt: Int?
+
+    public init(
+        alt: String,
+        widthPercent: Int = 100,
+        wrapMode: String = "none",
+        wrapXPct: Double? = nil,
+        wrapYOffsetPt: Int? = nil
+    ) {
+        self.alt = alt
+        self.widthPercent = widthPercent
+        self.wrapMode = wrapMode
+        self.wrapXPct = wrapXPct
+        self.wrapYOffsetPt = wrapYOffsetPt
+    }
+}
+
+public struct ContinuousWrapPlacement: Equatable, Sendable {
+    public let isWrapped: Bool
+    public let wrapMode: String
+    public let widthPercent: Int
+    public let wrapXPct: Double?
+    public let wrapYOffsetPt: Int?
+    public let leftPt: Double
+    public let topPt: Double
+    public let exitEdge: String?
+    public let badgeLabel: String
+
+    public init(
+        isWrapped: Bool,
+        wrapMode: String,
+        widthPercent: Int,
+        wrapXPct: Double?,
+        wrapYOffsetPt: Int?,
+        leftPt: Double,
+        topPt: Double,
+        exitEdge: String? = nil,
+        badgeLabel: String
+    ) {
+        self.isWrapped = isWrapped
+        self.wrapMode = wrapMode
+        self.widthPercent = widthPercent
+        self.wrapXPct = wrapXPct
+        self.wrapYOffsetPt = wrapYOffsetPt
+        self.leftPt = leftPt
+        self.topPt = topPt
+        self.exitEdge = exitEdge
+        self.badgeLabel = badgeLabel
+    }
 }
 
 public enum InlineImageTapAction: String, Equatable, Sendable {
@@ -37,6 +100,10 @@ public enum NoteCodec {
     internal static let assetIdRegex = try! NSRegularExpression(pattern: "^[a-f0-9]{64}$", options: [.caseInsensitive])
     internal static let assetHexScanRegex = try! NSRegularExpression(pattern: "[a-f0-9]{64}", options: [.caseInsensitive])
     private static let htmlTagRegex = try! NSRegularExpression(pattern: "<[^>]+>")
+    private static let htmlWrapStrutRegex = try! NSRegularExpression(
+        pattern: #"<span\b[^>]*\brn-wrap-strut\b[^>]*>.*?</span>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
     private static let wsRegex = try! NSRegularExpression(pattern: "\\s+")
     private static let textAssetRefRegex = try! NSRegularExpression(pattern: #"(?:data-asset-id=["']|asset://)([a-f0-9]{64})"#, options: [.caseInsensitive])
     private static let mdAssetLineRegex = try! NSRegularExpression(pattern: "^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
@@ -411,20 +478,34 @@ public enum NoteCodec {
     }
 
     public static func stripHtml(_ markup: String) -> String {
-        let noTags = regexReplace(htmlTagRegex, in: markup, with: " ")
+        let withoutStruts = markup.range(of: "rn-wrap-strut", options: .caseInsensitive) != nil
+            ? regexReplace(htmlWrapStrutRegex, in: markup, with: "")
+            : markup
+        let noTags = regexReplace(htmlTagRegex, in: withoutStruts, with: " ")
         let unescaped = unescapeHtml(noTags)
         return regexReplace(wsRegex, in: unescaped, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func parseImageAltMeta(_ rawAlt: String) -> (alt: String, widthPercent: Int, wrapMode: String) {
+    internal static func formatWrapTenths(_ value: Double) -> String {
+        let tenths = Int((value * 10.0).rounded())
+        if tenths % 10 == 0 {
+            return "\(tenths / 10)"
+        }
+        return "\(tenths / 10).\(abs(tenths % 10))"
+    }
+
+    public static func parseImageAltMetaFull(_ rawAlt: String) -> ParsedImageAltMeta {
         let s = rawAlt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let pipeIdx = s.lastIndex(of: "|") else {
-            return (s.isEmpty ? "图片" : s, 100, "none")
+            return ParsedImageAltMeta(alt: s.isEmpty ? "图片" : s, widthPercent: 100, wrapMode: "none")
         }
         let base = String(s[..<pipeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
         let meta = String(s[s.index(after: pipeIdx)...])
         var wVal: Int?
         var wrapVal = "none"
+        var sawAround = false
+        var xVal: Double?
+        var yVal: Int?
         var matched = false
         for part in meta.split(separator: ",") {
             let tok = part.trimmingCharacters(in: .whitespaces).lowercased()
@@ -433,17 +514,60 @@ public enum NoteCodec {
                 matched = true
             } else if tok.hasPrefix("wrap=") {
                 let wr = String(tok.dropFirst(5))
-                if wr == "none" || wr == "left" || wr == "right" {
+                if wr == "around" {
+                    wrapVal = "left"
+                    sawAround = true
+                    matched = true
+                } else if wr == "none" || wr == "left" || wr == "right" {
                     wrapVal = wr
                     matched = true
                 }
+            } else if tok.hasPrefix("x="), let xv = Double(tok.dropFirst(2)), xv.isFinite, xv >= 0.0, xv <= 85.0 {
+                xVal = (xv * 10.0).rounded() / 10.0
+                matched = true
+            } else if tok.hasPrefix("y="), let yv = Double(tok.dropFirst(2)), yv.isFinite, yv >= 0.0, yv <= 50000.0 {
+                yVal = min(4000, max(0, Int(yv.rounded())))
+                matched = true
             }
         }
         guard matched else {
-            return (s.isEmpty ? "图片" : s, 100, "none")
+            return ParsedImageAltMeta(alt: s.isEmpty ? "图片" : s, widthPercent: 100, wrapMode: "none")
         }
         let effW = wVal ?? ((wrapVal == "left" || wrapVal == "right") ? 45 : 100)
-        return (base.isEmpty ? "图片" : base, effW, wrapVal)
+        if sawAround && xVal == nil {
+            xVal = ((Double(max(0, 100 - effW)) * 0.5) * 10.0).rounded() / 10.0
+        }
+        if wrapVal == "none" {
+            xVal = nil
+            yVal = nil
+        } else {
+            let maxLeft = Double(max(0, 100 - effW))
+            if let xv = xVal {
+                xVal = min(85.0, min(maxLeft, max(0.0, (xv * 10.0).rounded() / 10.0)))
+            }
+            if let yv = yVal, yv <= 0 {
+                yVal = nil
+            }
+            if yVal == nil, let xv = xVal {
+                let isFlushLeft = wrapVal == "left" && xv <= 0.5
+                let isFlushRight = wrapVal == "right" && abs(xv - maxLeft) <= 0.5
+                if isFlushLeft || isFlushRight {
+                    xVal = nil
+                }
+            }
+        }
+        return ParsedImageAltMeta(
+            alt: base.isEmpty ? "图片" : base,
+            widthPercent: effW,
+            wrapMode: wrapVal,
+            wrapXPct: xVal,
+            wrapYOffsetPt: yVal
+        )
+    }
+
+    public static func parseImageAltMeta(_ rawAlt: String) -> (alt: String, widthPercent: Int, wrapMode: String) {
+        let parsed = parseImageAltMetaFull(rawAlt)
+        return (parsed.alt, parsed.widthPercent, parsed.wrapMode)
     }
 
     public static func computeLinearImageResizePercent(
@@ -558,6 +682,121 @@ public enum NoteCodec {
         }
     }
 
+    public static func computeContinuousWrapPlacement(
+        proposedLeftPt: Double,
+        proposedTopPt: Double,
+        currentWidthPercent: Int,
+        imageHeightPt: Double = 136.0,
+        containerWidthPt: Double,
+        hostTextHeightPt: Double,
+        edgeMagnetPt: Double = 10.0,
+        topExitThresholdPt: Double = -24.0,
+        bottomExitMarginPt: Double = 18.0
+    ) -> ContinuousWrapPlacement {
+        let safeW = max(180.0, containerWidthPt.isFinite ? containerWidthPt : 360.0)
+        let standaloneW = min(100, max(20, currentWidthPercent))
+        let hasHostText = hostTextHeightPt.isFinite && hostTextHeightPt > 4.0
+        guard hasHostText else {
+            return ContinuousWrapPlacement(
+                isWrapped: false,
+                wrapMode: "none",
+                widthPercent: standaloneW,
+                wrapXPct: nil,
+                wrapYOffsetPt: nil,
+                leftPt: 0.0,
+                topPt: 0.0,
+                exitEdge: nil,
+                badgeLabel: "上下包裹"
+            )
+        }
+
+        let propTop = proposedTopPt.isFinite ? proposedTopPt : 0.0
+        if propTop < topExitThresholdPt {
+            return ContinuousWrapPlacement(
+                isWrapped: false,
+                wrapMode: "none",
+                widthPercent: standaloneW,
+                wrapXPct: nil,
+                wrapYOffsetPt: nil,
+                leftPt: 0.0,
+                topPt: 0.0,
+                exitEdge: "top",
+                badgeLabel: "上下包裹"
+            )
+        }
+        if propTop > hostTextHeightPt + bottomExitMarginPt {
+            return ContinuousWrapPlacement(
+                isWrapped: false,
+                wrapMode: "none",
+                widthPercent: standaloneW,
+                wrapXPct: nil,
+                wrapYOffsetPt: nil,
+                leftPt: 0.0,
+                topPt: 0.0,
+                exitEdge: "bottom",
+                badgeLabel: "上下包裹"
+            )
+        }
+
+        let wrappedW = currentWidthPercent > 65 ? 45 : min(65, max(20, currentWidthPercent))
+        let imgWPt = safeW * (Double(wrappedW) / 100.0)
+        let maxLeftPt = max(0.0, safeW - imgWPt)
+        let propLeft = proposedLeftPt.isFinite ? proposedLeftPt : 0.0
+        let clampedLeft = min(maxLeftPt, max(0.0, propLeft))
+        let safeMagnet = max(0.0, edgeMagnetPt.isFinite ? edgeMagnetPt : 10.0)
+
+        let resolvedLeftPt: Double
+        if clampedLeft <= safeMagnet {
+            resolvedLeftPt = 0.0
+        } else if maxLeftPt - clampedLeft <= safeMagnet {
+            resolvedLeftPt = maxLeftPt
+        } else {
+            resolvedLeftPt = clampedLeft
+        }
+
+        let maxXPct = min(85.0, Double(max(0, 100 - wrappedW)))
+        let rawXPct = (resolvedLeftPt / safeW) * 100.0
+        let roundedXPct = min(maxXPct, max(0.0, (rawXPct * 10.0).rounded() / 10.0))
+        let wrapMode = (roundedXPct + Double(wrappedW) * 0.5 <= 50.0) ? "left" : "right"
+
+        let maxTopPt = min(4000.0, max(0.0, hostTextHeightPt))
+        let resolvedTopPt = min(maxTopPt, max(0.0, propTop))
+        let roundedY = min(4000, max(0, Int(resolvedTopPt.rounded())))
+
+        let isFlushLeft = resolvedLeftPt <= 1.5
+        let isFlushRight = (maxLeftPt - resolvedLeftPt) <= 1.5
+        let badgeLabel: String
+        if isFlushLeft {
+            badgeLabel = "左环绕"
+        } else if isFlushRight {
+            badgeLabel = "右环绕"
+        } else {
+            badgeLabel = "四周环绕"
+        }
+
+        let canonicalX: Double?
+        let canonicalY: Int?
+        if roundedY == 0 && ((wrapMode == "left" && roundedXPct <= 0.5) || (wrapMode == "right" && abs(roundedXPct - Double(100 - wrappedW)) <= 0.5)) {
+            canonicalX = nil
+            canonicalY = nil
+        } else {
+            canonicalX = roundedXPct
+            canonicalY = roundedY > 0 ? roundedY : nil
+        }
+
+        return ContinuousWrapPlacement(
+            isWrapped: true,
+            wrapMode: wrapMode,
+            widthPercent: wrappedW,
+            wrapXPct: canonicalX,
+            wrapYOffsetPt: canonicalY,
+            leftPt: resolvedLeftPt,
+            topPt: resolvedTopPt,
+            exitEdge: nil,
+            badgeLabel: badgeLabel
+        )
+    }
+
     public static func splitLastNonEmptyParagraph(
         from precedingText: String
     ) -> (remainingPreceding: String, extractedParagraph: String)? {
@@ -579,13 +818,16 @@ public enum NoteCodec {
     public static func autoPairParagraphForImageWrap(
         blocks: [NoteBodyBlock],
         imageIndex: Int,
-        nextWrap: String
+        nextWrap: String,
+        nextXPct: Double? = nil,
+        nextYOffsetPt: Int? = nil
     ) -> [NoteBodyBlock] {
         guard blocks.indices.contains(imageIndex),
-              case .image(let aid, let alt, let curW, let curWrap) = blocks[imageIndex] else {
+              case .image(let aid, let alt, let curW, let curWrap, _, _) = blocks[imageIndex] else {
             return blocks
         }
-        let resolvedWrap = (nextWrap == "left" || nextWrap == "right") ? nextWrap : "none"
+        let normNext = nextWrap.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedWrap = (normNext == "around") ? "left" : ((normNext == "left" || normNext == "right") ? normNext : "none")
         let maxAllowed = (resolvedWrap == "left" || resolvedWrap == "right") ? 65 : 100
         let resolvedWidth: Int
         if (resolvedWrap == "left" || resolvedWrap == "right") && curW > 65 {
@@ -630,20 +872,72 @@ public enum NoteCodec {
                 out.insert(.text(""), at: idx + 1)
             }
         }
-        out[idx] = .image(assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
+
+        var resolvedX: Double? = nil
+        var resolvedY: Int? = nil
+        if resolvedWrap == "left" || resolvedWrap == "right" {
+            let maxLeft = min(85.0, Double(max(0, 100 - resolvedWidth)))
+            let rawX = nextXPct ?? (normNext == "around" ? (Double(100 - resolvedWidth) * 0.5) : nil)
+            if let xv = rawX, xv.isFinite {
+                resolvedX = min(maxLeft, max(0.0, (xv * 10.0).rounded() / 10.0))
+            }
+            if let yv = nextYOffsetPt, yv > 0 {
+                resolvedY = min(4000, yv)
+            }
+            if resolvedY == nil, let xv = resolvedX {
+                if (resolvedWrap == "left" && xv <= 0.5) || (resolvedWrap == "right" && abs(xv - Double(100 - resolvedWidth)) <= 0.5) {
+                    resolvedX = nil
+                }
+            }
+        }
+        out[idx] = .image(
+            assetId: aid,
+            alt: alt,
+            widthPercent: resolvedWidth,
+            wrapMode: resolvedWrap,
+            wrapXPct: resolvedX,
+            wrapYOffsetPt: resolvedY
+        )
         return out
     }
 
-    public static func formatImageAltMeta(_ baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none") -> String {
+    public static func formatImageAltMeta(
+        _ baseAlt: String,
+        widthPercent: Int = 100,
+        wrapMode: String = "none",
+        wrapXPct: Double? = nil,
+        wrapYOffsetPt: Int? = nil
+    ) -> String {
         let firstPart = String(baseAlt.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
             .replacingOccurrences(of: "]", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanBase = firstPart.isEmpty ? "图片" : firstPart
         let w = min(100, max(20, widthPercent))
-        let wr = (wrapMode == "left" || wrapMode == "right") ? wrapMode : "none"
+        let normWrap = wrapMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wr = (normWrap == "around") ? "left" : ((normWrap == "left" || normWrap == "right") ? normWrap : "none")
+        var effXInput = wrapXPct
+        if normWrap == "around" && effXInput == nil {
+            effXInput = Double(max(0, 100 - w)) * 0.5
+        }
         var parts: [String] = []
         if w != 100 { parts.append("w=\(w)") }
         if wr != "none" { parts.append("wrap=\(wr)") }
+        if wr != "none" && (effXInput != nil || (wrapYOffsetPt ?? 0) > 0) {
+            let maxLeft = min(85.0, Double(max(0, 100 - w)))
+            let rawX = effXInput ?? (wr == "right" ? Double(max(0, 100 - w)) : 0.0)
+            let effX = min(maxLeft, max(0.0, ((rawX.isFinite ? rawX : 0.0) * 10.0).rounded() / 10.0))
+            let effY = min(4000, max(0, wrapYOffsetPt ?? 0))
+            let isFlushDefault = (effY == 0) && (
+                (wr == "left" && effX <= 0.5) ||
+                (wr == "right" && abs(effX - Double(max(0, 100 - w))) <= 0.5)
+            )
+            if !isFlushDefault {
+                parts.append("x=\(formatWrapTenths(effX))")
+                if effY > 0 {
+                    parts.append("y=\(effY)")
+                }
+            }
+        }
         return parts.isEmpty ? cleanBase : "\(cleanBase)|\(parts.joined(separator: ","))"
     }
 
@@ -805,11 +1099,25 @@ public enum NoteCodec {
 
             if let groups = regexGroups(mdAssetLineRegex, in: stripped) {
                 closeList()
-                let parsed = parseImageAltMeta(groups[1])
+                let parsed = parseImageAltMetaFull(groups[1])
                 let altEsc = escapeHtml(parsed.alt)
                 let aid = groups[2].lowercased()
-                let wrapAttr = (parsed.wrapMode == "left" || parsed.wrapMode == "right") ? " data-wrap=\"\(parsed.wrapMode)\"" : ""
-                out.append("<figure class=\"rn-image-block\" contenteditable=\"false\" data-asset-id=\"\(aid)\" data-width=\"\(parsed.widthPercent)\"\(wrapAttr)><img data-asset-id=\"\(aid)\" alt=\"\(altEsc)\" /></figure>")
+                let isWrapped = (parsed.wrapMode == "left" || parsed.wrapMode == "right")
+                let wrapAttr = isWrapped ? " data-wrap=\"\(parsed.wrapMode)\"" : ""
+                var xAttr = ""
+                var yAttr = ""
+                if isWrapped {
+                    if let xv = parsed.wrapXPct {
+                        xAttr = " data-x=\"\(formatWrapTenths(xv))\""
+                    } else if let yv = parsed.wrapYOffsetPt, yv > 0 {
+                        let fallbackX = parsed.wrapMode == "right" ? Double(max(0, 100 - parsed.widthPercent)) : 0.0
+                        xAttr = " data-x=\"\(formatWrapTenths(fallbackX))\""
+                    }
+                    if let yv = parsed.wrapYOffsetPt, yv > 0 {
+                        yAttr = " data-y=\"\(yv)\""
+                    }
+                }
+                out.append("<figure class=\"rn-image-block\" contenteditable=\"false\" data-asset-id=\"\(aid)\" data-width=\"\(parsed.widthPercent)\"\(wrapAttr)\(xAttr)\(yAttr)><img data-asset-id=\"\(aid)\" alt=\"\(altEsc)\" /></figure>")
                 lineIdx += 1
                 continue
             }
@@ -959,6 +1267,9 @@ public enum NoteCodec {
             preBlocks.append("\n```\n\(inner)\n```\n")
             return "\u{0000}RNPRE\(idx)\u{0000}"
         }
+        if s.range(of: "rn-wrap-strut", options: .caseInsensitive) != nil {
+            s = regexReplace(htmlWrapStrutRegex, in: s, with: "")
+        }
         s = convertHtmlWikiLinks(s)
         s = replaceDotAll("<table[^>]*>(.*?)</table>", in: s) { g in
             convertHtmlTableToMarkdown(g[1])
@@ -1016,16 +1327,22 @@ public enum NoteCodec {
             "\n![视频](video://\(g[1].trimmingCharacters(in: .whitespacesAndNewlines)))\n"
         }
         let figWidthRe = try! NSRegularExpression(pattern: #"data-width=["'](\d+)["']"#, options: [.caseInsensitive])
-        let figWrapRe = try! NSRegularExpression(pattern: #"data-wrap=["'](none|left|right)["']"#, options: [.caseInsensitive])
+        let figWrapRe = try! NSRegularExpression(pattern: #"data-wrap=["'](none|left|right|around)["']"#, options: [.caseInsensitive])
+        let figXRe = try! NSRegularExpression(pattern: #"data-x=["'](\d+(?:\.\d+)?)["']"#, options: [.caseInsensitive])
+        let figYRe = try! NSRegularExpression(pattern: #"data-y=["'](\d+(?:\.\d+)?)["']"#, options: [.caseInsensitive])
         let figAltRe = try! NSRegularExpression(pattern: #"<img[^>]*\balt=["']([^"']*)["']"#, options: [.caseInsensitive])
         s = replaceDotAll(#"<figure[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*>.*?</figure>"#, in: s) { g in
             let full = g[0]
             let aid = g[1].lowercased()
             let rawAlt = regexGroups(figAltRe, in: full).map { unescapeHtml($0[1]) } ?? "image"
-            let parsed = parseImageAltMeta(rawAlt)
+            let parsed = parseImageAltMetaFull(rawAlt)
             let w = regexGroups(figWidthRe, in: full).flatMap { Int($0[1]) } ?? parsed.widthPercent
             let wr = regexGroups(figWrapRe, in: full).map { $0[1].lowercased() } ?? parsed.wrapMode
-            return "\n![\(formatImageAltMeta("image", widthPercent: w, wrapMode: wr))](asset://\(aid))\n"
+            let attrX = regexGroups(figXRe, in: full).flatMap { Double($0[1]) }
+            let attrY = regexGroups(figYRe, in: full).flatMap { Double($0[1]) }.map { Int($0.rounded()) }
+            let xVal = attrX ?? parsed.wrapXPct
+            let yVal = attrY ?? parsed.wrapYOffsetPt
+            return "\n![\(formatImageAltMeta("image", widthPercent: w, wrapMode: wr, wrapXPct: xVal, wrapYOffsetPt: yVal))](asset://\(aid))\n"
         }
         s = replaceDotAll(#"<img[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*/?>"#, in: s) { g in
             "\n![image](asset://\(g[1].lowercased()))\n"
@@ -1320,10 +1637,19 @@ public enum NoteCodec {
                 out.append(.video(videoId: vAtId))
             } else {
                 let rawAlt = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                let parsed = parseImageAltMeta(rawAlt)
+                let parsed = parseImageAltMetaFull(rawAlt)
                 let aid = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 referenced.insert(aid)
-                out.append(.image(assetId: aid, alt: parsed.alt, widthPercent: parsed.widthPercent, wrapMode: parsed.wrapMode))
+                out.append(
+                    .image(
+                        assetId: aid,
+                        alt: parsed.alt,
+                        widthPercent: parsed.widthPercent,
+                        wrapMode: parsed.wrapMode,
+                        wrapXPct: parsed.wrapXPct,
+                        wrapYOffsetPt: parsed.wrapYOffsetPt
+                    )
+                )
             }
             cursor = m.range.location + m.range.length
         }
@@ -1387,10 +1713,16 @@ public enum NoteCodec {
                 if !t.isEmpty {
                     parts.append(t)
                 }
-            case .image(let aid, let alt, let w, let wr):
+            case .image(let aid, let alt, let w, let wr, let xPct, let yOff):
                 let cleanAid = aid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !cleanAid.isEmpty {
-                    let formattedAlt = formatImageAltMeta(alt, widthPercent: w, wrapMode: wr)
+                    let formattedAlt = formatImageAltMeta(
+                        alt,
+                        widthPercent: w,
+                        wrapMode: wr,
+                        wrapXPct: xPct,
+                        wrapYOffsetPt: yOff
+                    )
                     parts.append("![\(formattedAlt)](asset://\(cleanAid))")
                 }
             case .voice(let vid):
