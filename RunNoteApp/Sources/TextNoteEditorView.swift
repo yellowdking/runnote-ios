@@ -1178,20 +1178,6 @@ public struct TextNoteEditorView: View {
             }
 
             Menu {
-                if !viewModel.isNoteLockedEffective(currentNote.id) {
-                    let readingThis = OfflineTtsPlayer.shared.isActive && OfflineTtsPlayer.shared.activeNoteId == currentNote.id
-                    Button {
-                        flushSaveImmediately()
-                        let snap = buildNoteSnapshot()
-                        if readingThis {
-                            OfflineTtsPlayer.shared.stop()
-                        } else if !OfflineTtsPlayer.shared.startReading(note: snap) {
-                            viewModel.showToast("暂无可朗读内容")
-                        }
-                    } label: {
-                        Label(readingThis ? "停止朗读" : "朗读", systemImage: readingThis ? "stop.circle" : "speaker.wave.2")
-                    }
-                }
                 if currentNote.noteLock?.enabled == true {
                     Button {
                         flushSaveImmediately()
@@ -3276,4 +3262,3 @@ public struct TextNoteEditorView: View {
 private struct IdentifiableAsset: Identifiable {
     let id: String
 }
-
