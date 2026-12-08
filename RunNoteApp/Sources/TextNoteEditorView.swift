@@ -30,7 +30,15 @@ public struct TextNoteEditorView: View {
 
     private enum EditableSegmentItem: Identifiable, Equatable {
         case text(id: UUID, content: String)
-        case image(id: UUID, assetId: String, alt: String, widthPercent: Int = 100, wrapMode: String = "none")
+        case image(
+            id: UUID,
+            assetId: String,
+            alt: String,
+            widthPercent: Int = 100,
+            wrapMode: String = "none",
+            wrapXPct: Double? = nil,
+            wrapYOffsetPt: Int? = nil
+        )
         case voice(id: UUID, voiceId: String)
         case doc(id: UUID, docId: String)
         case video(id: UUID, videoId: String)
@@ -38,7 +46,7 @@ public struct TextNoteEditorView: View {
         var id: UUID {
             switch self {
             case .text(let id, _): return id
-            case .image(let id, _, _, _, _): return id
+            case .image(let id, _, _, _, _, _, _): return id
             case .voice(let id, _): return id
             case .doc(let id, _): return id
             case .video(let id, _): return id
@@ -66,8 +74,16 @@ public struct TextNoteEditorView: View {
             switch block {
             case .text(let t):
                 return .text(id: UUID(), content: t)
-            case .image(let aid, let alt, let w, let wr):
-                return .image(id: UUID(), assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
+            case .image(let aid, let alt, let w, let wr, let xPct, let yOff):
+                return .image(
+                    id: UUID(),
+                    assetId: aid,
+                    alt: alt,
+                    widthPercent: w,
+                    wrapMode: wr,
+                    wrapXPct: xPct,
+                    wrapYOffsetPt: yOff
+                )
             case .voice(let vid):
                 return .voice(id: UUID(), voiceId: vid)
             case .doc(let did):
@@ -83,8 +99,15 @@ public struct TextNoteEditorView: View {
             switch seg {
             case .text(_, let t):
                 return .text(t)
-            case .image(_, let aid, let alt, let w, let wr):
-                return .image(assetId: aid, alt: alt, widthPercent: w, wrapMode: wr)
+            case .image(_, let aid, let alt, let w, let wr, let xPct, let yOff):
+                return .image(
+                    assetId: aid,
+                    alt: alt,
+                    widthPercent: w,
+                    wrapMode: wr,
+                    wrapXPct: xPct,
+                    wrapYOffsetPt: yOff
+                )
             case .voice(_, let vid):
                 return .voice(voiceId: vid)
             case .doc(_, let did):
@@ -125,6 +148,7 @@ public struct TextNoteEditorView: View {
     @State private var ocrBusyAssetIds: Set<String> = []
     @State private var livePinchPctBySegmentId: [UUID: Double] = [:]
     @State private var wrappedImageHeightById: [UUID: CGFloat] = [:]
+    @State private var segmentTextHeightById: [UUID: CGFloat] = [:]
     @State private var selectedImageSegmentId: UUID? = nil
     @State private var ocrDraft: OcrDraftPayload?
     @State private var activeDraftAssetIds: [String] = []
@@ -279,6 +303,11 @@ public struct TextNoteEditorView: View {
                                     placeholder: placeholderText,
                                     minHeight: minH,
                                     isDark: palette.isDark,
+                                    onNaturalTextHeightChange: { h in
+                                        if abs((segmentTextHeightById[segId] ?? 0) - h) > 0.5 {
+                                            segmentTextHeightById[segId] = h
+                                        }
+                                    },
                                     onFocus: {
                                         selectedImageSegmentId = nil
                                         focusedSegmentId = segId
@@ -296,7 +325,7 @@ public struct TextNoteEditorView: View {
                                         }
                                     }
                                 )
-                            case .imageRow(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let wrappedTxtId):
+                            case .imageRow(let imgIdx, let imgId, let aid, let wPct, let wrapMode, let wrapXPct, let wrapYOffsetPt, let wrappedTxtId):
                                 let isWrapped = (wrapMode == "left" || wrapMode == "right") && wrappedTxtId != nil
                                 let maxAllowed = isWrapped ? 65 : 100
                                 let activePct = livePinchPctBySegmentId[imgId] ?? Double(min(maxAllowed, max(20, wPct)))
@@ -304,12 +333,38 @@ public struct TextNoteEditorView: View {
                                 let fullW = max(240, refW ?? (UIScreen.main.bounds.width - 36))
                                 let imgW = max(72, fullW * frac)
                                 let imgH = max(84, wrappedImageHeightById[imgId] ?? 136)
-                                let zAlign: Alignment = wrapMode == "left"
-                                    ? .topLeading
-                                    : (wrapMode == "right" ? .topTrailing : .top)
-                                let excl = wrapMode == "left"
-                                    ? CGRect(x: 0, y: 0, width: imgW + 12, height: imgH + 4)
-                                    : CGRect(x: max(0, fullW - imgW - 12), y: 0, width: imgW + 12, height: imgH + 4)
+                                let maxLeftPct = max(0.0, 100.0 - Double(frac * 100.0))
+                                let xOffsetPt: CGFloat = {
+                                    guard isWrapped else { return 0 }
+                                    if let sx = wrapXPct {
+                                        let clamped = min(maxLeftPct, max(0.0, sx))
+                                        return min(max(0, fullW - imgW), max(0, fullW * CGFloat(clamped / 100.0)))
+                                    }
+                                    return wrapMode == "right" ? max(0, fullW - imgW) : 0
+                                }()
+                                let yOffsetPt: CGFloat = isWrapped ? CGFloat(max(0, wrapYOffsetPt ?? 0)) : 0
+                                let zAlign: Alignment = isWrapped ? .topLeading : .top
+                                let excl = CGRect(x: xOffsetPt, y: yOffsetPt, width: imgW, height: imgH)
+                                let hostTextH: CGFloat = {
+                                    guard isWrapped, let txtId = wrappedTxtId else { return 0 }
+                                    return segmentTextHeightById[txtId] ?? max(96, imgH + 8)
+                                }()
+                                let precedingTextH: CGFloat = {
+                                    guard !isWrapped, imgIdx - 1 >= 0,
+                                          case .text(let prevId, let prevTxt) = editSegments[imgIdx - 1],
+                                          !prevTxt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                        return 0
+                                    }
+                                    return segmentTextHeightById[prevId] ?? 96
+                                }()
+                                let trailingTextH: CGFloat = {
+                                    guard !isWrapped, imgIdx + 1 < editSegments.count,
+                                          case .text(let nextId, let nextTxt) = editSegments[imgIdx + 1],
+                                          !nextTxt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                        return 0
+                                    }
+                                    return segmentTextHeightById[nextId] ?? 96
+                                }()
                                 let isAssetOcrBusy = ocrBusy && (ocrBusyAssetIds.isEmpty || ocrBusyAssetIds.contains(aid))
                                 let livePinchHook: (Double?) -> Void = { livePct in
                                     if let livePct {
@@ -327,6 +382,11 @@ public struct TextNoteEditorView: View {
                                             minHeight: max(96, imgH + 8),
                                             isDark: palette.isDark,
                                             exclusionRect: excl,
+                                            onNaturalTextHeightChange: { h in
+                                                if abs((segmentTextHeightById[txtId] ?? 0) - h) > 0.5 {
+                                                    segmentTextHeightById[txtId] = h
+                                                }
+                                            },
                                             onFocus: {
                                                 selectedImageSegmentId = nil
                                                 focusedSegmentId = txtId
@@ -360,6 +420,11 @@ public struct TextNoteEditorView: View {
                                         ocrBusy: isAssetOcrBusy,
                                         widthPercent: wPct,
                                         wrapMode: wrapMode,
+                                        wrapXPct: wrapXPct,
+                                        wrapYOffsetPt: wrapYOffsetPt,
+                                        hostTextHeightPt: hostTextH,
+                                        precedingTextHeightPt: precedingTextH,
+                                        trailingTextHeightPt: trailingTextH,
                                         fillContainerWidth: true,
                                         availableWidth: fullW,
                                         isSelected: selectedImageSegmentId == imgId,
@@ -378,6 +443,14 @@ public struct TextNoteEditorView: View {
                                         },
                                         onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
                                         onLivePinchPctChange: livePinchHook,
+                                        onContinuousWrapDrag: { placement, entrySource, isFinal in
+                                            applyContinuousImageDrag(
+                                                segmentId: imgId,
+                                                placement: placement,
+                                                entrySource: entrySource,
+                                                isFinalCommit: isFinal
+                                            )
+                                        },
                                         onWrapChange: { wr in updateImageSegmentLayout(segmentId: imgId, nextWrap: wr) },
                                         onMoveUp: { moveImageSegment(segmentId: imgId, direction: -1, immediateSave: false) },
                                         onMoveDown: { moveImageSegment(segmentId: imgId, direction: 1, immediateSave: false) }
@@ -388,6 +461,8 @@ public struct TextNoteEditorView: View {
                                             wrappedImageHeightById[imgId] = h
                                         }
                                     }
+                                    .padding(.leading, isWrapped ? xOffsetPt : 0)
+                                    .padding(.top, isWrapped ? yOffsetPt : 0)
                                 }
                                 .frame(maxWidth: .infinity, alignment: zAlign)
                             case .singleVoice(_, let segId, let vid):
@@ -545,6 +620,15 @@ public struct TextNoteEditorView: View {
                             },
                             onWrapAsset: { aid, nextWrap in
                                 updateImageWrapByAssetId(aid, nextWrap: nextWrap)
+                            },
+                            onLayoutAsset: { aid, nextW, nextWrap, nextX, nextY in
+                                updateImageFullLayoutByAssetId(
+                                    aid,
+                                    nextWidth: nextW,
+                                    nextWrap: nextWrap,
+                                    nextXPct: nextX,
+                                    nextYOffsetPt: nextY
+                                )
                             },
                             onMoveAsset: { aid, direction in
                                 moveImageLineByAssetId(aid, direction: direction)
@@ -1595,16 +1679,32 @@ public struct TextNoteEditorView: View {
                             switch b {
                             case .text(let s):
                                 appendOrMergeText(s)
-                            case .image(let aid, let alt, let w, let wr):
+                            case .image(let aid, let alt, let w, let wr, let xPct, let yOff):
                                 if isKnownValidAssetId(aid) {
                                     let cleanAid = aid.lowercased()
                                     if !embeds.contains(where: { $0.assetId.caseInsensitiveCompare(cleanAid) == .orderedSame }) {
                                         embeds.append(TextEmbedItem(assetId: cleanAid, mime: "image/jpeg", name: "image"))
                                     }
-                                    expandedItems.append(.image(id: UUID(), assetId: cleanAid, alt: alt, widthPercent: w, wrapMode: wr))
+                                    expandedItems.append(
+                                        .image(
+                                            id: UUID(),
+                                            assetId: cleanAid,
+                                            alt: alt,
+                                            widthPercent: w,
+                                            wrapMode: wr,
+                                            wrapXPct: xPct,
+                                            wrapYOffsetPt: yOff
+                                        )
+                                    )
                                     didExpandAnyMedia = true
                                 } else {
-                                    let formattedAlt = NoteCodec.formatImageAltMeta(alt, widthPercent: w, wrapMode: wr)
+                                    let formattedAlt = NoteCodec.formatImageAltMeta(
+                                        alt,
+                                        widthPercent: w,
+                                        wrapMode: wr,
+                                        wrapXPct: xPct,
+                                        wrapYOffsetPt: yOff
+                                    )
                                     appendOrMergeText("![\(formattedAlt)](asset://\(aid))")
                                 }
                             case .voice(let vid):
@@ -1823,7 +1923,16 @@ public struct TextNoteEditorView: View {
 
     private enum EditDisplayRow {
         case singleText(segIdx: Int, segId: UUID)
-        case imageRow(imgIdx: Int, imgId: UUID, assetId: String, widthPercent: Int, wrapMode: String, wrappedTxtId: UUID?)
+        case imageRow(
+            imgIdx: Int,
+            imgId: UUID,
+            assetId: String,
+            widthPercent: Int,
+            wrapMode: String,
+            wrapXPct: Double?,
+            wrapYOffsetPt: Int?,
+            wrappedTxtId: UUID?
+        )
         case singleVoice(segIdx: Int, segId: UUID, voiceId: String)
         case singleDoc(segIdx: Int, segId: UUID, docId: String)
         case singleVideo(segIdx: Int, segId: UUID, videoId: String)
@@ -1831,7 +1940,7 @@ public struct TextNoteEditorView: View {
         var id: UUID {
             switch self {
             case .singleText(_, let id): return id
-            case .imageRow(_, let id, _, _, _, _): return id
+            case .imageRow(_, let id, _, _, _, _, _, _): return id
             case .singleVoice(_, let id, _): return id
             case .singleDoc(_, let id, _): return id
             case .singleVideo(_, let id, _): return id
@@ -1844,15 +1953,37 @@ public struct TextNoteEditorView: View {
         var i = 0
         while i < editSegments.count {
             switch editSegments[i] {
-            case .image(let imgId, let aid, _, let wPct, let wrapMode):
+            case .image(let imgId, let aid, _, let wPct, let wrapMode, let wrapXPct, let wrapYOffsetPt):
                 if (wrapMode == "left" || wrapMode == "right"),
                    i + 1 < editSegments.count,
                    case .text(let txtId, _) = editSegments[i + 1] {
-                    rows.append(.imageRow(imgIdx: i, imgId: imgId, assetId: aid, widthPercent: wPct, wrapMode: wrapMode, wrappedTxtId: txtId))
+                    rows.append(
+                        .imageRow(
+                            imgIdx: i,
+                            imgId: imgId,
+                            assetId: aid,
+                            widthPercent: wPct,
+                            wrapMode: wrapMode,
+                            wrapXPct: wrapXPct,
+                            wrapYOffsetPt: wrapYOffsetPt,
+                            wrappedTxtId: txtId
+                        )
+                    )
                     i += 2
                     continue
                 }
-                rows.append(.imageRow(imgIdx: i, imgId: imgId, assetId: aid, widthPercent: wPct, wrapMode: wrapMode, wrappedTxtId: nil))
+                rows.append(
+                    .imageRow(
+                        imgIdx: i,
+                        imgId: imgId,
+                        assetId: aid,
+                        widthPercent: wPct,
+                        wrapMode: wrapMode,
+                        wrapXPct: wrapXPct,
+                        wrapYOffsetPt: wrapYOffsetPt,
+                        wrappedTxtId: nil
+                    )
+                )
                 i += 1
             case .voice(let vId, let voiceId):
                 rows.append(.singleVoice(segIdx: i, segId: vId, voiceId: voiceId))
@@ -1863,7 +1994,14 @@ public struct TextNoteEditorView: View {
             case .video(let vidSegId, let videoId):
                 rows.append(.singleVideo(segIdx: i, segId: vidSegId, videoId: videoId))
                 i += 1
-            case .text(let txtId, _):
+            case .text(let txtId, let content):
+                if content.isEmpty,
+                   i + 1 < editSegments.count,
+                   case .image(_, _, _, _, let nextWrap, _, _) = editSegments[i + 1],
+                   (nextWrap == "left" || nextWrap == "right") {
+                    i += 1
+                    continue
+                }
                 rows.append(.singleText(segIdx: i, segId: txtId))
                 i += 1
             }
@@ -1883,13 +2021,154 @@ public struct TextNoteEditorView: View {
         }
     }
 
-    private func updateImageSegmentLayout(segmentId: UUID, nextWidth: Int? = nil, nextWrap: String? = nil) {
+    private func applyContinuousImageDrag(
+        segmentId: UUID,
+        placement: ContinuousWrapPlacement,
+        entrySource: String?,
+        isFinalCommit: Bool
+    ) {
         guard var idx = editSegments.firstIndex(where: { $0.id == segmentId }),
-              case .image(let id, let aid, let alt, let curW, let curWrap) = editSegments[idx] else {
+              case .image(let id, let aid, let alt, let curW, let curWrap, let curX, let curY) = editSegments[idx] else {
             return
         }
-        let rawWrap = nextWrap ?? curWrap
-        let resolvedWrap = (rawWrap == "left" || rawWrap == "right") ? rawWrap : "none"
+
+        if let entrySource {
+            if entrySource == "preceding",
+               idx - 1 >= 0,
+               case .text(let prevId, let prevStr) = editSegments[idx - 1] {
+                let cleanPrev = prevStr.trimmingCharacters(in: .newlines)
+                editSegments[idx - 1] = .text(id: prevId, content: "")
+                if idx + 1 < editSegments.count,
+                   case .text(let nextId, let nextStr) = editSegments[idx + 1] {
+                    let cleanNext = String(nextStr.drop(while: { $0 == "\n" }))
+                    let merged = cleanNext.isEmpty ? cleanPrev : (cleanPrev.isEmpty ? cleanNext : "\(cleanPrev)\n\(cleanNext)")
+                    editSegments[idx + 1] = .text(id: nextId, content: merged)
+                } else {
+                    editSegments.insert(.text(id: UUID(), content: cleanPrev), at: idx + 1)
+                }
+            } else if entrySource == "trailing" {
+                if idx + 1 >= editSegments.count {
+                    editSegments.append(.text(id: UUID(), content: ""))
+                } else if case .text(let nextId, let nextStr) = editSegments[idx + 1] {
+                    if nextStr.hasPrefix("\n") {
+                        editSegments[idx + 1] = .text(id: nextId, content: String(nextStr.drop(while: { $0 == "\n" })))
+                    }
+                } else {
+                    editSegments.insert(.text(id: UUID(), content: ""), at: idx + 1)
+                }
+            }
+        }
+
+        if placement.isWrapped {
+            if idx + 1 >= editSegments.count {
+                editSegments.append(.text(id: UUID(), content: ""))
+            } else if case .text = editSegments[idx + 1] {
+                // Host text segment already paired
+            } else {
+                editSegments.insert(.text(id: UUID(), content: ""), at: idx + 1)
+            }
+            let nextItem: EditableSegmentItem = .image(
+                id: id,
+                assetId: aid,
+                alt: alt,
+                widthPercent: placement.widthPercent,
+                wrapMode: placement.wrapMode,
+                wrapXPct: placement.wrapXPct,
+                wrapYOffsetPt: placement.wrapYOffsetPt
+            )
+            if editSegments[idx] != nextItem {
+                editSegments[idx] = nextItem
+            }
+            if isFinalCommit {
+                markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+                scheduleAutoSave()
+            }
+            return
+        }
+
+        // Hovering in top/bottom exit zone (`!placement.isWrapped`)
+        guard isFinalCommit else {
+            if (curWrap == "left" || curWrap == "right") && placement.exitEdge == "top" && (curY ?? 0) != 0 {
+                editSegments[idx] = .image(
+                    id: id,
+                    assetId: aid,
+                    alt: alt,
+                    widthPercent: curW,
+                    wrapMode: curWrap,
+                    wrapXPct: curX,
+                    wrapYOffsetPt: 0
+                )
+            }
+            return
+        }
+
+        // Final commit of top/bottom exit back to standalone `"none"`
+        let standaloneW = min(100, max(20, curW))
+        if placement.exitEdge == "bottom",
+           idx + 1 < editSegments.count,
+           case .text(let hostId, let hostStr) = editSegments[idx + 1] {
+            if idx - 1 >= 0, case .text(let prevId, let prevStr) = editSegments[idx - 1] {
+                let mergedAbove: String
+                if prevStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    mergedAbove = hostStr
+                } else if hostStr.isEmpty {
+                    mergedAbove = prevStr
+                } else {
+                    mergedAbove = "\(prevStr)\n\(hostStr)"
+                }
+                editSegments[idx - 1] = .text(id: prevId, content: mergedAbove)
+                editSegments[idx + 1] = .text(id: hostId, content: "")
+            } else {
+                editSegments.remove(at: idx + 1)
+                editSegments.insert(.text(id: hostId, content: hostStr), at: idx)
+                idx += 1
+                if idx + 1 >= editSegments.count {
+                    editSegments.append(.text(id: UUID(), content: ""))
+                } else if case .text = editSegments[idx + 1] {
+                    // Existing trailing text
+                } else {
+                    editSegments.insert(.text(id: UUID(), content: ""), at: idx + 1)
+                }
+            }
+        } else {
+            if idx == 0 {
+                editSegments.insert(.text(id: UUID(), content: ""), at: 0)
+                idx += 1
+            }
+            if idx + 1 >= editSegments.count {
+                editSegments.append(.text(id: UUID(), content: ""))
+            } else if case .text = editSegments[idx + 1] {
+                // Keep host text right below standalone image
+            } else {
+                editSegments.insert(.text(id: UUID(), content: ""), at: idx + 1)
+            }
+        }
+        editSegments[idx] = .image(
+            id: id,
+            assetId: aid,
+            alt: alt,
+            widthPercent: standaloneW,
+            wrapMode: "none",
+            wrapXPct: nil,
+            wrapYOffsetPt: nil
+        )
+        markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
+        scheduleAutoSave()
+    }
+
+    private func updateImageSegmentLayout(
+        segmentId: UUID,
+        nextWidth: Int? = nil,
+        nextWrap: String? = nil,
+        nextXPct: Double?? = nil,
+        nextYOffsetPt: Int?? = nil
+    ) {
+        guard var idx = editSegments.firstIndex(where: { $0.id == segmentId }),
+              case .image(let id, let aid, let alt, let curW, let curWrap, let curX, let curY) = editSegments[idx] else {
+            return
+        }
+        let rawWrap = (nextWrap ?? curWrap).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedWrap = (rawWrap == "around") ? "left" : ((rawWrap == "left" || rawWrap == "right") ? rawWrap : "none")
         let maxAllowed = (resolvedWrap == "left" || resolvedWrap == "right") ? 65 : 100
         let resolvedWidth: Int
         if let nw = nextWidth {
@@ -1944,15 +2223,79 @@ public struct TextNoteEditorView: View {
             }
         }
 
-        guard structureChanged || resolvedWidth != curW || resolvedWrap != curWrap else { return }
-        editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: resolvedWidth, wrapMode: resolvedWrap)
+        var resolvedX: Double? = nil
+        var resolvedY: Int? = nil
+        if resolvedWrap == "left" || resolvedWrap == "right" {
+            let maxLeft = min(85.0, Double(max(0, 100 - resolvedWidth)))
+            let candidateX: Double?
+            if let explicitX = nextXPct {
+                candidateX = explicitX
+            } else if rawWrap == "around" {
+                candidateX = Double(max(0, 100 - resolvedWidth)) * 0.5
+            } else if nextWrap != nil && nextWrap != curWrap {
+                candidateX = nil
+            } else {
+                candidateX = curX
+            }
+            if let xv = candidateX, xv.isFinite {
+                resolvedX = min(maxLeft, max(0.0, (xv * 10.0).rounded() / 10.0))
+            }
+
+            let candidateY: Int? = (nextYOffsetPt != nil) ? nextYOffsetPt! : ((nextWrap != nil && curWrap == "none") ? nil : curY)
+            if let yv = candidateY, yv > 0 {
+                resolvedY = min(4000, yv)
+            }
+            if resolvedY == nil, let xv = resolvedX {
+                if (resolvedWrap == "left" && xv <= 0.5) || (resolvedWrap == "right" && abs(xv - Double(100 - resolvedWidth)) <= 0.5) {
+                    resolvedX = nil
+                }
+            }
+        }
+
+        guard structureChanged || resolvedWidth != curW || resolvedWrap != curWrap || resolvedX != curX || resolvedY != curY else {
+            return
+        }
+        editSegments[idx] = .image(
+            id: id,
+            assetId: aid,
+            alt: alt,
+            widthPercent: resolvedWidth,
+            wrapMode: resolvedWrap,
+            wrapXPct: resolvedX,
+            wrapYOffsetPt: resolvedY
+        )
         markdownBody = NoteCodec.serializeBodyBlocks(Self.blocksFromSegments(editSegments))
         scheduleAutoSave()
     }
 
+    private func updateImageFullLayoutByAssetId(
+        _ assetId: String,
+        nextWidth: Int,
+        nextWrap: String,
+        nextXPct: Double?,
+        nextYOffsetPt: Int?
+    ) {
+        let matchingIds: [UUID] = editSegments.compactMap { seg in
+            if case .image(let id, let aid, _, _, _, _, _) = seg,
+               aid.caseInsensitiveCompare(assetId) == .orderedSame {
+                return id
+            }
+            return nil
+        }
+        for segId in matchingIds {
+            updateImageSegmentLayout(
+                segmentId: segId,
+                nextWidth: nextWidth,
+                nextWrap: nextWrap,
+                nextXPct: .some(nextXPct),
+                nextYOffsetPt: .some(nextYOffsetPt)
+            )
+        }
+    }
+
     private func updateImageWrapByAssetId(_ assetId: String, nextWrap: String) {
         let matchingIds: [UUID] = editSegments.compactMap { seg in
-            if case .image(let id, let aid, _, _, _) = seg,
+            if case .image(let id, let aid, _, _, _, _, _) = seg,
                aid.caseInsensitiveCompare(assetId) == .orderedSame {
                 return id
             }
@@ -1965,7 +2308,7 @@ public struct TextNoteEditorView: View {
 
     private func moveImageLineByAssetId(_ assetId: String, direction: Int) {
         guard let segId = editSegments.first(where: { seg in
-            if case .image(_, let aid, _, _, _) = seg {
+            if case .image(_, let aid, _, _, _, _, _) = seg {
                 return aid.caseInsensitiveCompare(assetId) == .orderedSame
             }
             return false
@@ -1978,12 +2321,21 @@ public struct TextNoteEditorView: View {
     private func updateImageWidthByAssetId(_ assetId: String, nextWidth: Int) {
         var changed = false
         for idx in editSegments.indices {
-            if case .image(let id, let aid, let alt, let curW, let curWrap) = editSegments[idx],
+            if case .image(let id, let aid, let alt, let curW, let curWrap, let curX, let curY) = editSegments[idx],
                aid.caseInsensitiveCompare(assetId) == .orderedSame {
                 let maxAllowed = (curWrap == "left" || curWrap == "right") ? 65 : 100
                 let clamped = min(maxAllowed, max(20, nextWidth))
-                if clamped != curW {
-                    editSegments[idx] = .image(id: id, assetId: aid, alt: alt, widthPercent: clamped, wrapMode: curWrap)
+                let clampedX = curX.map { min(Double(max(0, 100 - clamped)), max(0.0, $0)) }
+                if clamped != curW || clampedX != curX {
+                    editSegments[idx] = .image(
+                        id: id,
+                        assetId: aid,
+                        alt: alt,
+                        widthPercent: clamped,
+                        wrapMode: curWrap,
+                        wrapXPct: clampedX,
+                        wrapYOffsetPt: curY
+                    )
                     changed = true
                 }
             }
@@ -2072,7 +2424,7 @@ public struct TextNoteEditorView: View {
 
     private func removeImageSegment(segmentId: UUID) {
         guard let idx = editSegments.firstIndex(where: { $0.id == segmentId }),
-              case .image(_, let removedAssetId, _, _, _) = editSegments[idx] else {
+              case .image(_, let removedAssetId, _, _, _, _, _) = editSegments[idx] else {
             return
         }
         wrappedImageHeightById.removeValue(forKey: segmentId)
@@ -2080,7 +2432,7 @@ public struct TextNoteEditorView: View {
         editSegments.remove(at: idx)
         if idx > 0 && idx < editSegments.count,
            case .text(let prevId, let prevStr) = editSegments[idx - 1],
-           case .text(_, let nextStr) = editSegments[idx] {
+           case .text(let removedTxtId, let nextStr) = editSegments[idx] {
             let merged: String
             if prevStr.isEmpty {
                 merged = nextStr
@@ -2090,6 +2442,7 @@ public struct TextNoteEditorView: View {
                 merged = "\(prevStr)\n\(nextStr)"
             }
             editSegments[idx - 1] = .text(id: prevId, content: merged)
+            segmentTextHeightById.removeValue(forKey: removedTxtId)
             editSegments.remove(at: idx)
             focusedSegmentId = prevId
         }
@@ -2102,7 +2455,7 @@ public struct TextNoteEditorView: View {
             focusedSegmentId = fallbackId
         }
         let stillUsed = editSegments.contains {
-            if case .image(_, let aid, _, _, _) = $0 {
+            if case .image(_, let aid, _, _, _, _, _) = $0 {
                 return aid.caseInsensitiveCompare(removedAssetId) == .orderedSame
             }
             return false
