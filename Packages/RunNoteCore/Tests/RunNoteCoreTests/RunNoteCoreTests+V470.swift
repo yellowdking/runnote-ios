@@ -69,11 +69,11 @@ extension RunNoteCoreTests {
 
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "4.9.0")
+        XCTAssertEqual(verStr, "4.9.1")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"4.9.0\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"40900\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"4.9.1\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"40901\""))
 
         let componentsSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/TextNoteComponents.swift"),
