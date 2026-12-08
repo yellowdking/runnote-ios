@@ -8,6 +8,30 @@ public enum NoteBodyBlock: Equatable, Sendable {
     case video(videoId: String)
 }
 
+public enum InlineImageTapAction: String, Equatable, Sendable {
+    case select
+    case preview
+}
+
+public struct InlineImageInteractionPolicy: Equatable, Sendable {
+    public let allow2DDrag: Bool
+    public let tapAction: InlineImageTapAction
+    public let showDeleteButton: Bool
+    public let dragActivationThresholdPt: Double
+
+    public init(
+        allow2DDrag: Bool,
+        tapAction: InlineImageTapAction,
+        showDeleteButton: Bool,
+        dragActivationThresholdPt: Double
+    ) {
+        self.allow2DDrag = allow2DDrag
+        self.tapAction = tapAction
+        self.showDeleteButton = showDeleteButton
+        self.dragActivationThresholdPt = dragActivationThresholdPt
+    }
+}
+
 public enum NoteCodec {
     internal static let safeIdRegex = try! NSRegularExpression(pattern: "^[A-Za-z0-9_-]{1,96}$")
     internal static let assetIdRegex = try! NSRegularExpression(pattern: "^[a-f0-9]{64}$", options: [.caseInsensitive])
@@ -458,6 +482,34 @@ public enum NoteCodec {
                 magnification: magnification,
                 wrapMode: wrapMode
             ).rounded()
+        )
+    }
+
+    public static func resolveInlineImageInteractionPolicy(
+        isSelected: Bool,
+        readOnly: Bool
+    ) -> InlineImageInteractionPolicy {
+        if readOnly {
+            return InlineImageInteractionPolicy(
+                allow2DDrag: false,
+                tapAction: .preview,
+                showDeleteButton: false,
+                dragActivationThresholdPt: 12.0
+            )
+        }
+        if !isSelected {
+            return InlineImageInteractionPolicy(
+                allow2DDrag: false,
+                tapAction: .select,
+                showDeleteButton: false,
+                dragActivationThresholdPt: 12.0
+            )
+        }
+        return InlineImageInteractionPolicy(
+            allow2DDrag: true,
+            tapAction: .preview,
+            showDeleteButton: true,
+            dragActivationThresholdPt: 12.0
         )
     }
 
