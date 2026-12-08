@@ -125,6 +125,7 @@ public struct TextNoteEditorView: View {
     @State private var ocrBusyAssetIds: Set<String> = []
     @State private var livePinchPctBySegmentId: [UUID: Double] = [:]
     @State private var wrappedImageHeightById: [UUID: CGFloat] = [:]
+    @State private var selectedImageSegmentId: UUID? = nil
     @State private var ocrDraft: OcrDraftPayload?
     @State private var activeDraftAssetIds: [String] = []
     @State private var alreadyAutoIndexedDraftText: String = ""
@@ -229,12 +230,16 @@ public struct TextNoteEditorView: View {
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                     .textFieldStyle(.plain)
-                    .onChange(of: title) { _ in scheduleAutoSave() }
+                    .onChange(of: title) { _ in
+                        selectedImageSegmentId = nil
+                        scheduleAutoSave()
+                    }
 
                 PillSegmentedControl(
                     options: [("edit", "编辑"), ("preview", "预览")],
                     selectedKey: editorMode
                 ) { next in
+                    selectedImageSegmentId = nil
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                     if next != "edit" {
                         flushSaveImmediately()
@@ -275,13 +280,16 @@ public struct TextNoteEditorView: View {
                                     minHeight: minH,
                                     isDark: palette.isDark,
                                     onFocus: {
+                                        selectedImageSegmentId = nil
                                         focusedSegmentId = segId
                                     },
                                     onSelectionChange: { offset in
+                                        selectedImageSegmentId = nil
                                         focusedSegmentId = segId
                                         focusedCursorOffset = offset
                                     },
                                     onPasteImage: { image in
+                                        selectedImageSegmentId = nil
                                         focusedSegmentId = segId
                                         if let jpeg = image.jpegData(compressionQuality: 0.9) {
                                             insertImageData(jpeg, mime: "image/jpeg")
@@ -319,12 +327,17 @@ public struct TextNoteEditorView: View {
                                             minHeight: max(96, imgH + 8),
                                             isDark: palette.isDark,
                                             exclusionRect: excl,
-                                            onFocus: { focusedSegmentId = txtId },
+                                            onFocus: {
+                                                selectedImageSegmentId = nil
+                                                focusedSegmentId = txtId
+                                            },
                                             onSelectionChange: { offset in
+                                                selectedImageSegmentId = nil
                                                 focusedSegmentId = txtId
                                                 focusedCursorOffset = offset
                                             },
                                             onPasteImage: { image in
+                                                selectedImageSegmentId = nil
                                                 focusedSegmentId = txtId
                                                 if let jpeg = image.jpegData(compressionQuality: 0.9) {
                                                     insertImageData(jpeg, mime: "image/jpeg")
@@ -332,6 +345,13 @@ public struct TextNoteEditorView: View {
                                             }
                                         )
                                         .frame(maxWidth: .infinity, alignment: .topLeading)
+                                    } else {
+                                        Color.clear
+                                            .frame(maxWidth: .infinity, minHeight: max(72, imgH))
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                selectedImageSegmentId = nil
+                                            }
                                     }
 
                                     InlineEditableImageCard(
@@ -342,13 +362,20 @@ public struct TextNoteEditorView: View {
                                         wrapMode: wrapMode,
                                         fillContainerWidth: true,
                                         availableWidth: fullW,
+                                        isSelected: selectedImageSegmentId == imgId,
                                         canMoveUp: canMoveImage(at: imgIdx, direction: -1),
                                         canMoveDown: canMoveImage(at: imgIdx, direction: 1),
+                                        onSelect: { selectedImageSegmentId = imgId },
                                         onTapPreview: { previewAssetId = aid },
                                         onTapOcr: { runOcr(assetIds: [aid]) },
                                         onTapTableOcr: { runTableOcr(assetIds: [aid]) },
                                         onTapRectify: { openRectifierForAsset(aid) },
-                                        onTapDelete: { removeImageSegment(segmentId: imgId) },
+                                        onTapDelete: {
+                                            if selectedImageSegmentId == imgId {
+                                                selectedImageSegmentId = nil
+                                            }
+                                            removeImageSegment(segmentId: imgId)
+                                        },
                                         onResizeChange: { w in updateImageSegmentLayout(segmentId: imgId, nextWidth: w) },
                                         onLivePinchPctChange: livePinchHook,
                                         onWrapChange: { wr in updateImageSegmentLayout(segmentId: imgId, nextWrap: wr) },
@@ -1544,6 +1571,9 @@ public struct TextNoteEditorView: View {
                       case .text(_, let prevVal) = editSegments[idx],
                       nextVal != prevVal else {
                     return
+                }
+                if selectedImageSegmentId != nil {
+                    selectedImageSegmentId = nil
                 }
                 if let regex = Self.inlinePasteAssetRegex {
                     let ns = nextVal as NSString
