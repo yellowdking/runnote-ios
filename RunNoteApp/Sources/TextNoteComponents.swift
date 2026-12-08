@@ -759,13 +759,15 @@ private final class AutoScrollDisplayLinkProxy: NSObject {
 }
 
 /// Transparent UIKit touch coordinator for inline note images & animated GIFs inside `ScrollView`:
-/// - Short-press + 1-finger move in ANY 2D direction triggers live Word-style horizontal wrap reflow + vertical `±44pt` paragraph move + edge auto-scroll
-/// - Stationary 1-finger long-press (`0.48s`, `allowableMovement = 10`) triggers medium haptic + direct OCR (`识图`)
-/// - 2-finger `UIPinchGestureRecognizer` drives continuous linear 60fps resize
-/// - 1-finger quick tap opens fullscreen image/GIF viewer while excluding top-trailing `×` delete button hit region
+/// - Unselected (`allow2DDrag == false`): 1-finger drags pass 100% natively to `UIScrollView` with zero delay or misfire; tap selects image
+/// - Selected (`allow2DDrag == true`): 1-finger move `>= 12pt` in ANY 2D direction triggers live Word-style horizontal wrap reflow + vertical `±44pt` paragraph move + edge auto-scroll; second tap opens fullscreen preview
+/// - Stationary 1-finger long-press (`0.50s`, `allowableMovement = 10`) triggers medium haptic + direct OCR (`识图`) anytime
+/// - 2-finger `UIPinchGestureRecognizer` drives continuous linear 60fps resize anytime
 private struct InlineImageTouchOverlayView: UIViewRepresentable {
     var referenceContainerWidth: CGFloat
     var currentWrapMode: String = "none"
+    var allow2DDrag: Bool = false
+    var dragActivationThresholdPt: CGFloat = 12.0
     var excludeTopTrailingCorner: Bool = false
     var onTap: () -> Void
     var onLongPress: (() -> Void)? = nil
@@ -792,6 +794,8 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
     private func applyCallbacks(to v: TouchOverlayUIView) {
         v.referenceContainerWidth = referenceContainerWidth
         v.currentWrapMode = currentWrapMode
+        v.allow2DDrag = allow2DDrag
+        v.dragActivationThresholdPt = max(6.0, dragActivationThresholdPt)
         v.excludeTopTrailingCorner = excludeTopTrailingCorner
         v.onTap = onTap
         v.onLongPress = onLongPress
@@ -807,6 +811,8 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
     final class TouchOverlayUIView: UIView, UIGestureRecognizerDelegate {
         var referenceContainerWidth: CGFloat = 320
         var currentWrapMode: String = "none"
+        var allow2DDrag: Bool = false
+        var dragActivationThresholdPt: CGFloat = 12.0
         var excludeTopTrailingCorner: Bool = false
         var onTap: (() -> Void)?
         var onLongPress: (() -> Void)?
@@ -825,6 +831,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
 
         private var isPinching: Bool = false
         private var isDragging2D: Bool = false
+        private var dragActivatedBeyondDeadzone: Bool = false
         private var dragMovedHorizontally: Bool = false
         private var activeDragWrapMode: String = "none"
         private var dragStartWinPt: CGPoint = .zero
@@ -868,7 +875,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
             addGestureRecognizer(image2DPanRecognizer)
 
             longPressRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-            longPressRecognizer.minimumPressDuration = 0.48
+            longPressRecognizer.minimumPressDuration = 0.50
             longPressRecognizer.allowableMovement = 10
             longPressRecognizer.numberOfTouchesRequired = 1
             longPressRecognizer.cancelsTouchesInView = true
@@ -900,7 +907,8 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             if gestureRecognizer === image2DPanRecognizer {
-                guard hasInteractive2DDrag,
+                guard allow2DDrag,
+                      hasInteractive2DDrag,
                       !isPinching,
                       longPressRecognizer.state != .began,
                       longPressRecognizer.state != .changed else {
@@ -925,6 +933,7 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             if gestureRecognizer === image2DPanRecognizer,
+               allow2DDrag,
                hasInteractive2DDrag,
                let svPan = enclosingVerticalScrollView()?.panGestureRecognizer,
                otherGestureRecognizer === svPan {
@@ -1051,22 +1060,30 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
         @objc private func handleImage2DPan(_ recognizer: UIPanGestureRecognizer) {
             switch recognizer.state {
             case .began:
-                guard !isPinching else { return }
+                guard allow2DDrag, !isPinching else { return }
                 isDragging2D = true
-                suppressTapUntil = CACurrentMediaTime() + 0.25
+                dragActivatedBeyondDeadzone = false
                 let winPt = windowPoint(for: recognizer)
                 dragStartWinPt = winPt
                 anchorWinX = winPt.x
                 anchorWindowY = winPt.y
                 activeDragWrapMode = (currentWrapMode == "left" || currentWrapMode == "right") ? currentWrapMode : "none"
                 dragMovedHorizontally = false
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                onWrapDragChanged?(activeDragWrapMode, .zero)
             case .changed:
                 guard isDragging2D, !isPinching else { return }
                 let winPt = windowPoint(for: recognizer)
+                if !dragActivatedBeyondDeadzone {
+                    let dist = hypot(winPt.x - dragStartWinPt.x, winPt.y - dragStartWinPt.y)
+                    guard dist >= dragActivationThresholdPt else { return }
+                    dragActivatedBeyondDeadzone = true
+                    suppressTapUntil = CACurrentMediaTime() + 0.25
+                    anchorWinX = winPt.x
+                    anchorWindowY = winPt.y
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onWrapDragChanged?(activeDragWrapMode, .zero)
+                }
 
-                if !dragMovedHorizontally && abs(winPt.x - dragStartWinPt.x) >= 12.0 {
+                if !dragMovedHorizontally && abs(winPt.x - dragStartWinPt.x) >= dragActivationThresholdPt {
                     dragMovedHorizontally = true
                 }
                 if dragMovedHorizontally && (onWrapDragChanged != nil || onLiveWrapCommit != nil) {
@@ -1107,19 +1124,27 @@ private struct InlineImageTouchOverlayView: UIViewRepresentable {
                 guard isDragging2D else { return }
                 stopAutoScroll()
                 let finalMode = activeDragWrapMode
+                let didActivate = dragActivatedBeyondDeadzone
                 let didDragHorizontally = dragMovedHorizontally
                 isDragging2D = false
+                dragActivatedBeyondDeadzone = false
                 dragMovedHorizontally = false
-                suppressTapUntil = CACurrentMediaTime() + 0.25
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                if didDragHorizontally {
-                    onWrapDragEnded?(finalMode)
+                if didActivate {
+                    suppressTapUntil = CACurrentMediaTime() + 0.25
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if didDragHorizontally {
+                        onWrapDragEnded?(finalMode)
+                    } else {
+                        onWrapDragChanged?("", .zero)
+                    }
                 } else {
                     onWrapDragChanged?("", .zero)
+                    onTap?()
                 }
             case .cancelled, .failed:
                 stopAutoScroll()
                 isDragging2D = false
+                dragActivatedBeyondDeadzone = false
                 dragMovedHorizontally = false
                 suppressTapUntil = CACurrentMediaTime() + 0.25
                 onWrapDragChanged?("", .zero)
@@ -1185,6 +1210,9 @@ struct InlineVaultImageView: View {
     var fillContainerWidth: Bool = false
     var availableWidth: CGFloat? = nil
     var ocrBusy: Bool = false
+    var isSelected: Bool = false
+    var readOnly: Bool = false
+    var onSelect: (() -> Void)? = nil
     var onResizeChange: ((Int) -> Void)? = nil
     var onLivePinchPctChange: ((Double?) -> Void)? = nil
     var onWrapChange: ((String) -> Void)? = nil
@@ -1212,8 +1240,11 @@ struct InlineVaultImageView: View {
         let rowAlignment: Alignment = fillContainerWidth
             ? .leading
             : (wrapMode == "left" ? .leading : (wrapMode == "right" ? .trailing : .center))
+        let effectiveReadOnly = readOnly || (onSelect == nil && onWrapChange == nil && onMoveVerticalStep == nil)
+        let policy = NoteCodec.resolveInlineImageInteractionPolicy(isSelected: isSelected, readOnly: effectiveReadOnly)
         let isDragging = dragPreviewWrap != nil
         let isInteracting = isPinching || isDragging
+        let showAccentRing = isSelected || isInteracting
 
         ZStack {
             if let uiImage {
@@ -1230,8 +1261,18 @@ struct InlineVaultImageView: View {
             InlineImageTouchOverlayView(
                 referenceContainerWidth: refWidth,
                 currentWrapMode: wrapMode,
+                allow2DDrag: policy.allow2DDrag,
+                dragActivationThresholdPt: CGFloat(policy.dragActivationThresholdPt),
                 excludeTopTrailingCorner: false,
-                onTap: onTap,
+                onTap: {
+                    if policy.tapAction == .select, let onSelect {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        onSelect()
+                    } else {
+                        onTap()
+                    }
+                },
                 onLongPress: (onLongPressOcr != nil && !ocrBusy) ? {
                     onLongPressOcr?()
                 } : nil,
@@ -1319,7 +1360,7 @@ struct InlineVaultImageView: View {
         .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                .strokeBorder(isInteracting ? palette.accent : palette.borderSubtle, lineWidth: isInteracting ? 1.5 : 1)
+                .strokeBorder(showAccentRing ? palette.accent : palette.borderSubtle, lineWidth: isInteracting ? 2.0 : (isSelected ? 1.5 : 1.0))
         )
         .scaleEffect(isDragging ? 1.02 : 1.0)
         .offset(dragVisualOffset)
@@ -1358,8 +1399,10 @@ struct InlineEditableImageCard: View {
     var wrapMode: String = "none"
     var fillContainerWidth: Bool = false
     var availableWidth: CGFloat? = nil
+    var isSelected: Bool = false
     var canMoveUp: Bool = false
     var canMoveDown: Bool = false
+    var onSelect: (() -> Void)? = nil
     let onTapPreview: () -> Void
     let onTapOcr: () -> Void
     var onTapTableOcr: (() -> Void)? = nil
@@ -1391,9 +1434,11 @@ struct InlineEditableImageCard: View {
         let rowAlignment: Alignment = fillContainerWidth
             ? .leading
             : (wrapMode == "left" ? .leading : (wrapMode == "right" ? .trailing : .center))
+        let policy = NoteCodec.resolveInlineImageInteractionPolicy(isSelected: isSelected, readOnly: false)
         let hasDragSupport = (onWrapChange != nil || onMoveUp != nil || onMoveDown != nil)
         let isDragging = dragPreviewWrap != nil
         let isInteracting = isPinching || isDragging
+        let showAccentRing = isSelected || isInteracting
 
         ZStack {
             if let uiImage {
@@ -1415,8 +1460,18 @@ struct InlineEditableImageCard: View {
             InlineImageTouchOverlayView(
                 referenceContainerWidth: fullRefWidth,
                 currentWrapMode: wrapMode,
-                excludeTopTrailingCorner: true,
-                onTap: onTapPreview,
+                allow2DDrag: policy.allow2DDrag && hasDragSupport,
+                dragActivationThresholdPt: CGFloat(policy.dragActivationThresholdPt),
+                excludeTopTrailingCorner: policy.showDeleteButton,
+                onTap: {
+                    if policy.tapAction == .select, let onSelect {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        onSelect()
+                    } else {
+                        onTapPreview()
+                    }
+                },
                 onLongPress: !ocrBusy ? {
                     onTapOcr()
                 } : nil,
@@ -1474,20 +1529,22 @@ struct InlineEditableImageCard: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            VStack {
-                HStack {
-                    Spacer()
-                    Button(action: onTapDelete) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(palette.textPrimary)
-                            .frame(width: 26, height: 26)
-                            .background(palette.bgSurface.opacity(0.90), in: Circle())
+            if policy.showDeleteButton {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button(action: onTapDelete) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(palette.textPrimary)
+                                .frame(width: 26, height: 26)
+                                .background(palette.bgSurface.opacity(0.90), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(6)
                     }
-                    .buttonStyle(.plain)
-                    .padding(6)
+                    Spacer()
                 }
-                Spacer()
             }
 
             if ocrBusy {
@@ -1528,7 +1585,7 @@ struct InlineEditableImageCard: View {
         .clipShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                .strokeBorder(isInteracting ? palette.accent : palette.borderSubtle, lineWidth: isInteracting ? 1.5 : 1)
+                .strokeBorder(showAccentRing ? palette.accent : palette.borderSubtle, lineWidth: isInteracting ? 2.0 : (isSelected ? 1.5 : 1.0))
         )
         .scaleEffect(isDragging ? 1.02 : 1.0)
         .offset(dragVisualOffset)
@@ -2208,6 +2265,7 @@ struct TextMarkdownPreviewPane: View {
     @State private var previewWidth: CGFloat = 0
     @State private var livePinchPctByKey: [String: Double] = [:]
     @State private var wrappedPreviewImageHeightByKey: [String: CGFloat] = [:]
+    @State private var selectedPreviewImageKey: String? = nil
 
     private static let inlineAssetRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(asset://([A-Za-z0-9_-]+)\\)")
     private static let inlineVoiceRegex = try? NSRegularExpression(pattern: "!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]+)\\)")
@@ -2293,6 +2351,16 @@ struct TextMarkdownPreviewPane: View {
                                     onOpenWikiLink: onOpenWikiLink
                                 )
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
+                                .onTapGesture {
+                                    selectedPreviewImageKey = nil
+                                }
+                            } else {
+                                Color.clear
+                                    .frame(maxWidth: .infinity, minHeight: max(72, imgH))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        selectedPreviewImageKey = nil
+                                    }
                             }
 
                             InlineVaultImageView(
@@ -2303,6 +2371,9 @@ struct TextMarkdownPreviewPane: View {
                                 fillContainerWidth: true,
                                 availableWidth: fullW,
                                 ocrBusy: ocrBusyAssetIds.contains(aid),
+                                isSelected: !readOnly && selectedPreviewImageKey == blockKey,
+                                readOnly: readOnly,
+                                onSelect: !readOnly ? { selectedPreviewImageKey = blockKey } : nil,
                                 onResizeChange: resizeHook,
                                 onLivePinchPctChange: livePinchHook,
                                 onWrapChange: wrapHook,
@@ -2342,11 +2413,15 @@ struct TextMarkdownPreviewPane: View {
                     let ocrHook: (() -> Void)? = (!readOnly && onLongPressOcrAsset != nil)
                         ? { onLongPressOcrAsset?(item.assetId) }
                         : nil
+                    let extraKey = "EXTRA-\(item.assetId.lowercased())"
                     InlineVaultImageView(
                         assetId: item.assetId,
                         vault: vault,
                         availableWidth: previewWidth > 0 ? previewWidth : nil,
                         ocrBusy: ocrBusyAssetIds.contains(item.assetId),
+                        isSelected: !readOnly && selectedPreviewImageKey == extraKey,
+                        readOnly: readOnly,
+                        onSelect: !readOnly ? { selectedPreviewImageKey = extraKey } : nil,
                         onResizeChange: resizeHook,
                         onWrapChange: wrapHook,
                         onMoveVerticalStep: moveHook,
@@ -2685,7 +2760,8 @@ struct TextMarkdownPreviewPane: View {
                 }
             }
 
-            ForEach(Array( (extractImageMetas(in: trimmed) ?? []).enumerated() ), id: \.offset) { _, meta in
+            ForEach(Array( (extractImageMetas(in: trimmed) ?? []).enumerated() ), id: \.offset) { metaOffset, meta in
+                let lineImgKey = "LINE-\(index)-\(metaOffset)-\(meta.assetId.lowercased())"
                 let resizeHook: ((Int) -> Void)? = (!readOnly && onResizeAsset != nil)
                     ? { nextW in onResizeAsset?(meta.assetId, nextW) }
                     : nil
@@ -2705,6 +2781,9 @@ struct TextMarkdownPreviewPane: View {
                     wrapMode: meta.wrapMode,
                     availableWidth: previewWidth > 0 ? previewWidth : nil,
                     ocrBusy: ocrBusyAssetIds.contains(meta.assetId),
+                    isSelected: !readOnly && selectedPreviewImageKey == lineImgKey,
+                    readOnly: readOnly,
+                    onSelect: !readOnly ? { selectedPreviewImageKey = lineImgKey } : nil,
                     onResizeChange: resizeHook,
                     onWrapChange: wrapHook,
                     onMoveVerticalStep: moveHook,
