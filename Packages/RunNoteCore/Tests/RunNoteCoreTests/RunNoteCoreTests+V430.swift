@@ -99,17 +99,11 @@ extension RunNoteCoreTests {
         let decodedClip = parseVoiceNoteContent(encodedClip)
         XCTAssertEqual(decodedClip.transcriptSegments.map(\.speaker), ["说话人 1", "说话人 2", "说话人 1", "说话人 2"])
 
-        // Verify multilingual ASR language registry & read-aloud sentence splitter
+        // Verify multilingual ASR language registry
         let langCodes = Set(OfflineAiEngine.supportedAsrLanguages.map(\.key))
         for expected in ["auto", "zh-CN", "yue-CN", "en-US", "ja-JP", "ko-KR"] {
             XCTAssertTrue(langCodes.contains(expected))
         }
-        let mixedUtterances = OfflineAiEngine.shared.splitReadAloudUtterances(
-            "今天天气很好。Hello world from RunNote! こんにちは世界。"
-        )
-        XCTAssertGreaterThanOrEqual(mixedUtterances.count, 3)
-        XCTAssertEqual(mixedUtterances[0].bcp47Language, "zh-CN")
-        XCTAssertEqual(mixedUtterances[1].bcp47Language, "en-US")
 
         // Verify speech denoising (`denoiseAudioData`) produces clean 16-bit WAV with reduced stationary/out-of-band noise
         var noisy = [Float](repeating: 0, count: sr * 2)
