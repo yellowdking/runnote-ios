@@ -236,11 +236,20 @@ let resetGestureOrchestrator = () => {};
     return Boolean(
       el.closest(
         'button, input, textarea, select, label, a, [contenteditable="true"], ' +
-          '.rn-sketch-toolbar, .rn-sketch-popover, .rn-sketch-viewport-pill, ' +
+          '.rn-sketch-toolbar, .rn-sketch-popover, .rn-sketch-viewport-pill, .rn-sketch-selection-pill, ' +
           '.rn-mm-toolbar, .rn-mm-popover, .rn-mm-viewport-pill, ' +
           '.rn-topo-toolbar, .rn-topo-dock, .rn-topo-viewport-pill, .rn-topo-modal, .rn-topo-inspector, .rn-topo-scan-popover'
       )
     );
+  }
+
+  function getSketchActiveTool() {
+    return mountEl.querySelector('.rn-sketch-root')?.dataset?.tool || 'pen';
+  }
+
+  function needsSketchTentativeBuffer() {
+    const t = getSketchActiveTool();
+    return t === 'pen' || t === 'highlighter' || t === 'eraser';
   }
 
   function isReadOnlyViewportControl(el) {
@@ -272,6 +281,10 @@ let resetGestureOrchestrator = () => {};
       pressure: e.pressure || 0.5,
       width: e.width || 1,
       height: e.height || 1,
+      ctrlKey: Boolean(e.ctrlKey),
+      shiftKey: Boolean(e.shiftKey),
+      altKey: Boolean(e.altKey),
+      metaKey: Boolean(e.metaKey),
     };
   }
 
@@ -283,12 +296,15 @@ let resetGestureOrchestrator = () => {};
     if (!tentativeBuffer.length) return;
     const queue = tentativeBuffer;
     tentativeBuffer = [];
+    const anchorTarget = queue[0]?.target?.isConnected ? queue[0].target : null;
     isReplaying = true;
     try {
       for (const item of queue) {
-        const target = item.target?.isConnected
-          ? item.target
-          : document.elementFromPoint(item.init.clientX, item.init.clientY) || mountEl;
+        const target =
+          anchorTarget ||
+          (item.target?.isConnected
+            ? item.target
+            : document.elementFromPoint(item.init.clientX, item.init.clientY) || mountEl);
         target.dispatchEvent(new PointerEvent(item.type, item.init));
       }
     } finally {
@@ -453,7 +469,7 @@ let resetGestureOrchestrator = () => {};
         e.preventDefault();
         if (gestureMode === 'tentative') {
           discardTentativeBuffer();
-        } else if (gestureMode === 'single' && currentType !== 'sketch') {
+        } else if (gestureMode === 'single') {
           cancelDownstreamActivePointers(e.pointerId);
         }
         gestureMode = 'multitouch';
@@ -464,8 +480,9 @@ let resetGestureOrchestrator = () => {};
         return;
       }
 
-      // First touch finger down: use 80ms tentative rollback buffer on Sketch so 2-finger pinch never draws a dot!
-      if (currentType === 'sketch') {
+      // First touch finger down: only buffer freehand draw/erase tools (80ms tentative rollback)
+      // so select/text/shape keep 0ms trusted passthrough & focus() behavior.
+      if (currentType === 'sketch' && needsSketchTentativeBuffer()) {
         e.stopImmediatePropagation();
         e.preventDefault();
         gestureMode = 'tentative';
@@ -555,15 +572,15 @@ let resetGestureOrchestrator = () => {};
       gestureMode = 'idle';
     }
 
-    // Self-built <280ms / <18px double-tap state machine -> synthetic `dblclick`
+    // Self-built <320ms / <24px double-tap state machine -> synthetic `dblclick`
     if (e.type === 'pointerup' && activePointers.size === 0) {
       const now = performance.now();
       const tapDur = now - rec.downTs;
       const moveDist = Math.hypot(e.clientX - rec.startX, e.clientY - rec.startY);
-      if (tapDur < 260 && moveDist < 14) {
+      if (tapDur < 300 && moveDist < 18) {
         const dt = now - lastTap.ts;
         const dPos = Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y);
-        if (dt > 30 && dt < 280 && dPos < 18) {
+        if (dt > 25 && dt < 320 && dPos < 24) {
           lastTap = { ts: 0, x: 0, y: 0, target: null };
           const hitEl = document.elementFromPoint(e.clientX, e.clientY) || e.target;
           hitEl?.dispatchEvent(

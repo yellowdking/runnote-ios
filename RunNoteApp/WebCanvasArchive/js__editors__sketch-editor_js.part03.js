@@ -1,3 +1,345 @@
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function bringSelectionToFront() {
+    if (selectedIds.size === 0) return;
+    const keptStrokes = state.strokes.filter((s) => !selectedIds.has(s.id));
+    const frontStrokes = state.strokes.filter((s) => selectedIds.has(s.id));
+    const keptShapes = state.shapes.filter((sh) => !selectedIds.has(sh.id));
+    const frontShapes = state.shapes.filter((sh) => selectedIds.has(sh.id));
+    const changed =
+      keptStrokes.length + frontStrokes.length === state.strokes.length &&
+      (frontStrokes.some((s, i) => state.strokes[keptStrokes.length + i]?.id !== s.id) ||
+        frontShapes.some((sh, i) => state.shapes[keptShapes.length + i]?.id !== sh.id));
+    if (!changed) return;
+    state.strokes = [...keptStrokes, ...frontStrokes];
+    state.shapes = [...keptShapes, ...frontShapes];
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function deleteSelection() {
+    if (selectedIds.size === 0) return;
+    state.strokes = state.strokes.filter((s) => !selectedIds.has(s.id));
+    state.shapes = state.shapes.filter((sh) => !selectedIds.has(sh.id));
+    selectedIds.clear();
+    selectionColorStripOpen = false;
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function toggleSelectionFill() {
+    const single = getSingleSelectedShape();
+    if (!single || (single.kind !== 'rect' && single.kind !== 'ellipse')) return;
+    single.fill = single.fill ? null : single.color || activeColor;
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function updateSelectionPillUI() {
+    const selBox = !dragMode && !activeTextEditor ? getSelectionBBox() : null;
+    if (!selBox || selectedIds.size === 0 || activeTool !== 'select') {
+      selPill.classList.remove('is-open');
+      selColorsRow.classList.remove('is-open');
+      return;
+    }
+    const single = getSingleSelectedShape();
+    const isText = single?.kind === 'text';
+    const isBoxShape = single?.kind === 'rect' || single?.kind === 'ellipse';
+    selEditBtn.style.display = isText ? 'inline-flex' : 'none';
+    selFillBtn.style.display = isBoxShape ? 'inline-flex' : 'none';
+    selFillBtn.classList.toggle('is-active', Boolean(single?.fill));
+
+    let sampleColor = activeColor;
+    if (single) sampleColor = single.color || activeColor;
+    else {
+      const firstStroke = state.strokes.find((s) => selectedIds.has(s.id));
+      const firstShape = state.shapes.find((sh) => selectedIds.has(sh.id));
+      sampleColor = firstShape?.color || firstStroke?.color || activeColor;
+    }
+    selColorDot.style.background = resolveColor(sampleColor, theme);
+    for (const chip of selColorsRow.querySelectorAll('.rn-sketch-color-chip')) {
+      const cid = chip.dataset.colorId;
+      chip.style.background = resolveColor(cid, theme);
+      chip.classList.toggle('is-active', cid === sampleColor);
+    }
+    selColorsRow.classList.toggle('is-open', selectionColorStripOpen);
+    selPill.classList.add('is-open');
+
+    const tl = worldToScreen(selBox.x, selBox.y);
+    const br = worldToScreen(selBox.x + selBox.w, selBox.y + selBox.h);
+    const pillW = selPill.offsetWidth || 196;
+    const pillH = selPill.offsetHeight || 42;
+    const topReserve = root.classList.contains('is-narrow') ? 54 : 14;
+    const bottomReserve = 74;
+    const left = clamp((tl.x + br.x) * 0.5 - pillW * 0.5, 10, Math.max(10, viewWidth - pillW - 10));
+    const aboveTop = tl.y - 14 - pillH;
+    const belowTop = br.y + 14;
+    let top;
+    if (aboveTop >= topReserve) {
+      top = aboveTop;
+    } else if (belowTop + pillH <= viewHeight - bottomReserve) {
+      top = belowTop;
+    } else {
+      top = topReserve;
+    }
+    selPill.style.left = `${Math.round(left)}px`;
+    selPill.style.top = `${Math.round(top)}px`;
+  }
+
+  selEditBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const single = getSingleSelectedShape();
+    if (single && single.kind === 'text') {
+      selectionColorStripOpen = false;
+      openTextEditor(single, false);
+    }
+  });
+  selColorBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    selectionColorStripOpen = !selectionColorStripOpen;
+    updateSelectionPillUI();
+  });
+  selFillBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    toggleSelectionFill();
+  });
+  selDupBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    duplicateSelection();
+  });
+  selFrontBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    bringSelectionToFront();
+  });
+  selDeleteBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    deleteSelection();
+  });
+
+  function updateToolbarUI() {
+    for (const k of ['select', 'pen', 'highlighter', 'eraser', 'shape', 'text']) {
+      toolButtons[k]?.classList.toggle('is-active', activeTool === k);
+    }
+    toolButtons.shape.innerHTML = ICONS[activeShapeKind] || ICONS.shape;
+    toolButtons.undo.disabled = historyIndex <= 0;
+    toolButtons.redo.disabled = historyIndex >= history.length - 1;
+    toolButtons.clear.disabled = state.strokes.length === 0 && state.shapes.length === 0;
+
+    swatchDot.style.background = resolveColor(activeColor, theme);
+    for (const chip of colorChips) {
+      const id = chip.dataset.colorId;
+      chip.style.background = resolveColor(id, theme);
+      chip.classList.toggle('is-active', id === activeColor);
+    }
+    for (const btn of widthBtns) {
+      btn.classList.toggle('is-active', Number(btn.dataset.width) === activeWidth);
+    }
+    for (const chip of shapeChips) {
+      chip.classList.toggle('is-active', chip.dataset.kind === activeShapeKind);
+    }
+
+    zoomLabelBtn.textContent = `${Math.round(state.viewport.zoom * 100)}%`;
+    const bgInfo = BG_MODES.find((b) => b.id === state.background) || BG_MODES[0];
+    bgBtn.innerHTML = ICONS[bgInfo.id] || ICONS.dot;
+    bgBtn.title = `纸面：${bgInfo.label}（点击切换）`;
+  }
+
+  // Toolbar event handlers
+  toolButtons.select.addEventListener('click', () => { setTool('select'); setPopover(null); });
+  toolButtons.pen.addEventListener('click', () => { setTool('pen'); setPopover(null); });
+  toolButtons.highlighter.addEventListener('click', () => { setTool('highlighter'); setPopover(null); });
+  toolButtons.eraser.addEventListener('click', () => { setTool('eraser'); setPopover(null); });
+  toolButtons.text.addEventListener('click', () => { setTool('text'); setPopover(null); });
+  toolButtons.shape.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (activeTool !== 'shape') {
+      setTool('shape');
+      openPopover = null;
+      setPopover('shape');
+    } else {
+      setPopover('shape');
+    }
+  });
+  swatchTrigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setPopover('style');
+  });
+  toolButtons.undo.addEventListener('click', () => { setPopover(null); undo(); });
+  toolButtons.redo.addEventListener('click', () => { setPopover(null); redo(); });
+
+  let sketchOcrPng = '';
+  let sketchOcrFmt = 'text';
+  let sketchOcrCache = {};
+  let sketchOcrBusy = false;
+
+  const syncSketchOcrTabs = () => {
+    ocrPopover.querySelectorAll('[data-ocr-fmt]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.ocrFmt === sketchOcrFmt);
+      b.disabled = sketchOcrBusy;
+    });
+  };
+
+  const runSketchOcrFmt = async (fmt) => {
+    sketchOcrFmt = fmt === 'markdown' ? 'markdown' : 'text';
+    const titleEl = ocrPopover.querySelector('[data-ocr-title]');
+    const textEl = ocrPopover.querySelector('[data-ocr-text]');
+    syncSketchOcrTabs();
+    if (Object.prototype.hasOwnProperty.call(sketchOcrCache, sketchOcrFmt)) {
+      titleEl.textContent = '识字结果';
+      textEl.value = sketchOcrCache[sketchOcrFmt];
+      return;
+    }
+    sketchOcrBusy = true;
+    toolButtons.ocr.disabled = true;
+    syncSketchOcrTabs();
+    titleEl.textContent = '识别中…';
+    textEl.value = '';
+    try {
+      if (!sketchOcrPng) {
+        sketchOcrPng = await renderToPng(3840, false, true);
+      }
+      if (destroyed) return;
+      const res = await ctx.api.ocr_recognize_data_url(sketchOcrPng, note.id, sketchOcrFmt === 'text', sketchOcrFmt);
+      if (destroyed) return;
+      if (!res?.ok) {
+        titleEl.textContent = '识别失败';
+        textEl.value = res?.error || '识别失败';
+        ctx.onNotify?.(res?.error || '识别失败', 'error');
+      } else {
+        const txt = res.text || '';
+        sketchOcrCache[sketchOcrFmt] = txt;
+        if (sketchOcrFmt === 'markdown' && res.format === 'text' && !Object.prototype.hasOwnProperty.call(sketchOcrCache, 'text')) {
+          sketchOcrCache.text = txt;
+        }
+        titleEl.textContent = '识字结果';
+        textEl.value = txt;
+        if (!txt) ctx.onNotify?.('未识别到文字', 'warn');
+      }
+    } catch {
+      titleEl.textContent = '识别失败';
+      ctx.onNotify?.('识别失败', 'error');
+    } finally {
+      sketchOcrBusy = false;
+      toolButtons.ocr.disabled = false;
+      syncSketchOcrTabs();
+    }
+  };
+
+  toolButtons.ocr.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!ctx.api?.ocr_recognize_data_url) {
+      ctx.onNotify?.('未配置识别服务', 'warn');
+      return;
+    }
+    if (state.strokes.length === 0 && state.shapes.length === 0) {
+      ctx.onNotify?.('画布为空', 'warn');
+      return;
+    }
+    sketchOcrPng = '';
+    sketchOcrCache = {};
+    openPopover = null;
+    setPopover('ocr');
+    await runSketchOcrFmt('text');
+  });
+  ocrPopover.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const fmtBtn = e.target.closest?.('[data-ocr-fmt]');
+    if (fmtBtn) {
+      const nextFmt = fmtBtn.dataset.ocrFmt;
+      if (!sketchOcrBusy && nextFmt && nextFmt !== sketchOcrFmt) {
+        const textEl = ocrPopover.querySelector('[data-ocr-text]');
+        if (Object.prototype.hasOwnProperty.call(sketchOcrCache, sketchOcrFmt) && textEl) {
+          sketchOcrCache[sketchOcrFmt] = textEl.value;
+        }
+        await runSketchOcrFmt(nextFmt);
+      }
+      return;
+    }
+    const act = e.target?.dataset?.ocrAct;
+    if (!act) return;
+    const textVal = (ocrPopover.querySelector('[data-ocr-text]')?.value || '').trim();
+    if (act === 'close') {
+      setPopover(null);
+    } else if (act === 'copy') {
+      if (!textVal) return;
+      try {
+        await navigator.clipboard.writeText(textVal);
+        ctx.onNotify?.('已复制', 'info');
+      } catch {
+        ctx.onNotify?.('复制失败', 'warn');
+      }
+    } else if (act === 'new-note') {
+      if (!textVal) return;
+      setPopover(null);
+      ctx.onCreateTextFromOcr?.(`${note.title || '手写'} · 识字`, textVal, sketchOcrFmt);
+    }
+  });
+  toolButtons.clear.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.strokes.length === 0 && state.shapes.length === 0) return;
+    setPopover('clear');
+  });
+  clearPopover.addEventListener('click', (e) => {
+    const act = e.target?.dataset?.act;
+    if (act === 'cancel-clear') {
+      setPopover(null);
+    } else if (act === 'confirm-clear') {
+      state.strokes = [];
+      state.shapes = [];
+      selectedIds.clear();
+      setPopover(null);
+      pushHistory(true);
+      scheduleRender();
+      ctx.onNotify?.('已清空画布', 'info');
+    }
+  });
+
+  zoomOutBtn.addEventListener('click', () => zoomBy(1 / 1.2));
+  zoomInBtn.addEventListener('click', () => zoomBy(1.2));
+  zoomLabelBtn.addEventListener('click', () => {
+    state.viewport.zoom = 1;
+    state.viewport.x = 0;
+    state.viewport.y = 0;
+    updateToolbarUI();
+    scheduleRender();
+  });
+  fitBtn.addEventListener('click', () => fitToContent());
+  bgBtn.addEventListener('click', () => {
+    const idx = BG_MODES.findIndex((b) => b.id === state.background);
+    state.background = BG_MODES[(idx + 1) % BG_MODES.length].id;
+    pushHistory(true);
+    scheduleRender();
+  });
+
+  /* ---------- Coordinate & Viewport Helpers ---------- */
+
+  function screenToWorld(sx, sy) {
+    return {
+      x: (sx - state.viewport.x) / state.viewport.zoom,
+      y: (sy - state.viewport.y) / state.viewport.zoom,
+    };
+  }
+
+  function worldToScreen(wx, wy) {
+    return {
+      x: wx * state.viewport.zoom + state.viewport.x,
+      y: wy * state.viewport.zoom + state.viewport.y,
+    };
+  }
+
+  function getPointerLocal(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { sx: e.clientX - rect.left, sy: e.clientY - rect.top };
+  }
+
+  function zoomAround(newZoom, sx, sy) {
+    const clamped = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
+    const ratio = clamped / state.viewport.zoom;
+    state.viewport.x = sx - (sx - state.viewport.x) * ratio;
+    state.viewport.y = sy - (sy - state.viewport.y) * ratio;
+    state.viewport.zoom = round2(clamped);
     updateToolbarUI();
     scheduleRender();
   }
@@ -108,35 +450,70 @@
     ];
   }
 
-  function hitTestTopItem(wx, wy) {
-    const tol = 10 / state.viewport.zoom;
-    // Shapes on top (reverse order)
+  function getTouchTolerance(pointerType) {
+    if (pointerType === 'touch') {
+      return { strokeTol: 20 / state.viewport.zoom, boxPad: 14 / state.viewport.zoom, handleTol: 24 / state.viewport.zoom, dragSlop: 6 };
+    }
+    if (pointerType === 'pen') {
+      return { strokeTol: 14 / state.viewport.zoom, boxPad: 10 / state.viewport.zoom, handleTol: 16 / state.viewport.zoom, dragSlop: 4 };
+    }
+    return { strokeTol: 9 / state.viewport.zoom, boxPad: 6 / state.viewport.zoom, handleTol: 11 / state.viewport.zoom, dragSlop: 2 };
+  }
+
+  function hitTestTopItem(wx, wy, pointerType = 'mouse') {
+    const { strokeTol, boxPad } = getTouchTolerance(pointerType);
+    // 1. Topmost text shape (interior + boxPad)
     for (let i = state.shapes.length - 1; i >= 0; i--) {
       const sh = state.shapes[i];
-      if (hitTestShapeSegment(sh, wx, wy, wx, wy, tol)) return sh.id;
+      if (sh.kind === 'text' && hitTestShapeSegment(sh, wx, wy, wx, wy, boxPad, true)) return sh.id;
     }
+    // 2. Topmost line/arrow or shape perimeter
+    for (let i = state.shapes.length - 1; i >= 0; i--) {
+      const sh = state.shapes[i];
+      if (sh.kind === 'text') continue;
+      if (hitTestShapeSegment(sh, wx, wy, wx, wy, strokeTol, false)) return sh.id;
+    }
+    // 3. Topmost stroke
     for (let i = state.strokes.length - 1; i >= 0; i--) {
       const st = state.strokes[i];
-      if (hitTestStrokeSegment(st, wx, wy, wx, wy, tol)) return st.id;
+      if (hitTestStrokeSegment(st, wx, wy, wx, wy, strokeTol)) return st.id;
     }
-    return null;
+    // 4. Hollow rect/ellipse interior fallback (smallest area wins)
+    let bestInteriorId = null;
+    let bestArea = Infinity;
+    for (let i = state.shapes.length - 1; i >= 0; i--) {
+      const sh = state.shapes[i];
+      if (sh.kind !== 'rect' && sh.kind !== 'ellipse') continue;
+      if (hitTestShapeSegment(sh, wx, wy, wx, wy, boxPad, true)) {
+        const area = Math.abs(sh.w) * Math.abs(sh.h);
+        if (area < bestArea) {
+          bestArea = area;
+          bestInteriorId = sh.id;
+        }
+      }
+    }
+    return bestInteriorId;
   }
 
   /* ---------- Inline Text Box Editor ---------- */
 
   function openTextEditor(shape, isNew) {
     commitTextEditor();
+    selectionColorStripOpen = false;
     const pos = worldToScreen(shape.x, shape.y);
     const ta = document.createElement('textarea');
     ta.className = 'rn-sketch-text-editor';
     ta.value = shape.text || '';
     ta.placeholder = '输入文字...';
     const fontSize = Math.round((shape.fontSize || 16) * state.viewport.zoom);
-    ta.style.left = `${pos.x}px`;
-    ta.style.top = `${pos.y}px`;
+    const boxW = Math.max(120, Math.round((shape.w || 180) * state.viewport.zoom));
+    const clampedLeft = clamp(pos.x, 8, Math.max(8, viewWidth - boxW - 8));
+    const clampedTop = clamp(pos.y, 8, Math.max(8, viewHeight - 96));
+    ta.style.left = `${Math.round(clampedLeft)}px`;
+    ta.style.top = `${Math.round(clampedTop)}px`;
     ta.style.fontSize = `${clamp(fontSize, 11, 56)}px`;
     ta.style.color = resolveColor(shape.color, theme);
-    ta.style.width = `${Math.max(120, Math.round((shape.w || 180) * state.viewport.zoom))}px`;
+    ta.style.width = `${boxW}px`;
 
     const autoGrow = () => {
       ta.style.height = 'auto';
@@ -182,389 +559,12 @@
       }
       e.stopPropagation();
     });
-    ta.addEventListener('blur', () => {
+    ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    ta.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    ta.addEventListener('blur', (ev) => {
       if (!activeTextEditor || activeTextEditor.el !== ta) return;
+      if (!ev.relatedTarget && document.hasFocus() && performance.now() - activeTextEditor.openedAt < 120) {
+        ta.focus({ preventScroll: true });
+        return;
+      }
       activeTextEditor.blurPending = true;
-      activeTextEditor.blurTimer = setTimeout(() => {
-        if (activeTextEditor && activeTextEditor.el === ta) {
-          commitTextEditor(true);
-        }
-      }, 0);
-    });
-
-    root.appendChild(ta);
-    activeTextEditor = {
-      el: ta,
-      shape,
-      isNew,
-      prevText: shape.text || '',
-      dirty: false,
-      blurPending: false,
-      blurTimer: 0,
-    };
-    autoGrow();
-    ta.focus();
-    ta.select();
-    scheduleRender();
-  }
-
-  function measureTextBoxBounds(shape) {
-    const fontSize = shape.fontSize || 16;
-    const lineHeight = fontSize * 1.45;
-    ctx2d.save();
-    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
-    const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(120, shape.w || 220));
-    let maxW = 48;
-    for (const line of lines) {
-      maxW = Math.max(maxW, ctx2d.measureText(line).width + 16);
-    }
-    ctx2d.restore();
-    return {
-      w: round1(Math.max(maxW, 60)),
-      h: round1(Math.max(lineHeight + 10, lines.length * lineHeight + 10)),
-    };
-  }
-
-  function commitTextEditor(emitChange = true) {
-    if (!activeTextEditor) return;
-    const { el, shape, isNew, prevText, blurTimer } = activeTextEditor;
-    if (blurTimer) clearTimeout(blurTimer);
-    activeTextEditor = null;
-    const text = el.value.trimEnd();
-    el.remove();
-
-    if (!text.trim()) {
-      if (!isNew) {
-        state.shapes = state.shapes.filter((s) => s.id !== shape.id);
-        selectedIds.delete(shape.id);
-        pushHistory(emitChange);
-      } else if (emitChange) {
-        ctx.onChange?.(getContent());
-      }
-      scheduleRender();
-      return;
-    }
-
-    const changed = isNew || text !== prevText;
-    shape.text = text;
-    const measured = measureTextBoxBounds(shape);
-    shape.w = measured.w;
-    shape.h = measured.h;
-    if (isNew) {
-      state.shapes.push(shape);
-      selectedIds.clear();
-      selectedIds.add(shape.id);
-    }
-    if (changed) {
-      pushHistory(emitChange);
-    }
-    scheduleRender();
-  }
-
-  function cancelTextEditor() {
-    if (!activeTextEditor) return;
-    const { el, shape, isNew, prevText, dirty, blurTimer } = activeTextEditor;
-    if (blurTimer) clearTimeout(blurTimer);
-    activeTextEditor = null;
-    if (!isNew) shape.text = prevText;
-    el.remove();
-    if (dirty && !destroyed) {
-      ctx.onChange?.(getContent());
-    }
-    scheduleRender();
-  }
-
-  /* ---------- Pointer & Wheel Interaction ---------- */
-
-  canvas.addEventListener('pointerdown', (e) => {
-    setPopover(null);
-    if (activeTextEditor) {
-      commitTextEditor();
-      return;
-    }
-
-    const { sx, sy } = getPointerLocal(e);
-    const world = screenToWorld(sx, sy);
-
-    // Middle mouse or Spacebar -> Pan
-    if (e.button === 1 || (e.button === 0 && isSpaceDown)) {
-      isPanning = true;
-      root.dataset.panning = 'active';
-      panStart = { sx, sy, vx: state.viewport.x, vy: state.viewport.y };
-      try {
-        canvas.setPointerCapture(e.pointerId);
-      } catch {}
-      return;
-    }
-    if (e.button !== 0) return;
-
-    try {
-      canvas.setPointerCapture(e.pointerId);
-    } catch {}
-    dragStartWorld = world;
-    lastWorldPt = world;
-
-    if (activeTool === 'pen' || activeTool === 'highlighter') {
-      dragMode = 'draw';
-      lastStrokeTime = performance.now();
-      smoothPressure = e.pointerType === 'pen' && e.pressure > 0 ? clamp(0.55 + e.pressure * 0.75, 0.45, 1.35) : 1;
-      activeDraftStroke = {
-        id: uid('st'),
-        tool: activeTool,
-        color: activeColor,
-        width: activeTool === 'highlighter' ? Math.max(14, Math.round(activeWidth * 3.2)) : activeWidth,
-        opacity: activeTool === 'highlighter' ? (theme === 'dark' ? 0.38 : 0.32) : 1,
-        points: [[round1(world.x), round1(world.y), round2(smoothPressure)]],
-      };
-      scheduleRender();
-      return;
-    }
-
-    if (activeTool === 'eraser') {
-      dragMode = 'erase';
-      hoveredEraseIds.clear();
-      markEraseHit(world.x, world.y, world.x, world.y);
-      scheduleRender();
-      return;
-    }
-
-    if (activeTool === 'shape') {
-      dragMode = 'shape';
-      if (activeShapeKind === 'line' || activeShapeKind === 'arrow') {
-        activeDraftShape = {
-          id: uid('sh'),
-          kind: activeShapeKind,
-          x1: round1(world.x),
-          y1: round1(world.y),
-          x2: round1(world.x),
-          y2: round1(world.y),
-          color: activeColor,
-          width: activeWidth,
-        };
-      } else {
-        activeDraftShape = {
-          id: uid('sh'),
-          kind: activeShapeKind,
-          x: round1(world.x),
-          y: round1(world.y),
-          w: 0,
-          h: 0,
-          radius: 14,
-          color: activeColor,
-          width: activeWidth,
-          fill: null,
-        };
-      }
-      scheduleRender();
-      return;
-    }
-
-    if (activeTool === 'text') {
-      const fontSize = activeWidth <= 2 ? 14 : activeWidth <= 4 ? 17 : activeWidth <= 7 ? 21 : 26;
-      const newShape = {
-        id: uid('sh'),
-        kind: 'text',
-        x: round1(world.x),
-        y: round1(world.y - fontSize * 0.5),
-        w: 180,
-        h: 34,
-        text: '',
-        fontSize,
-        color: activeColor,
-        width: activeWidth,
-      };
-      openTextEditor(newShape, true);
-      return;
-    }
-
-    if (activeTool === 'select') {
-      // Check resize handle on single selected shape first
-      const single = getSingleSelectedShape();
-      if (single) {
-        const handleTol = 10 / state.viewport.zoom;
-        for (const h of getShapeResizeHandles(single)) {
-          if (Math.hypot(world.x - h.x, world.y - h.y) <= handleTol) {
-            dragMode = 'resize';
-            resizeInfo = { shapeId: single.id, handle: h.id, orig: deepClone(single) };
-            return;
-          }
-        }
-      }
-
-      const hitId = hitTestTopItem(world.x, world.y);
-      if (hitId) {
-        if (e.shiftKey) {
-          if (selectedIds.has(hitId)) selectedIds.delete(hitId);
-          else selectedIds.add(hitId);
-        } else if (!selectedIds.has(hitId)) {
-          selectedIds.clear();
-          selectedIds.add(hitId);
-        }
-        startMovingSelection();
-        scheduleRender();
-        return;
-      }
-
-      // If clicking inside current multi-selection bbox, allow dragging selection
-      const selBox = getSelectionBBox();
-      if (selBox && pointInBBox(world.x, world.y, selBox, 6 / state.viewport.zoom)) {
-        startMovingSelection();
-        return;
-      }
-
-      // Otherwise start marquee selection
-      if (!e.shiftKey) selectedIds.clear();
-      dragMode = 'marquee';
-      marqueeRect = { x1: world.x, y1: world.y, x2: world.x, y2: world.y };
-      scheduleRender();
-    }
-  });
-
-  function startMovingSelection() {
-    dragMode = 'move';
-    moveSnapshots = new Map();
-    for (const s of state.strokes) {
-      if (selectedIds.has(s.id)) moveSnapshots.set(s.id, deepClone(s.points));
-    }
-    for (const sh of state.shapes) {
-      if (selectedIds.has(sh.id)) moveSnapshots.set(sh.id, deepClone(sh));
-    }
-  }
-
-  function markEraseHit(ax, ay, bx, by) {
-    const tol = 11 / state.viewport.zoom;
-    for (const s of state.strokes) {
-      if (!hoveredEraseIds.has(s.id) && hitTestStrokeSegment(s, ax, ay, bx, by, tol)) {
-        hoveredEraseIds.add(s.id);
-      }
-    }
-    for (const sh of state.shapes) {
-      if (!hoveredEraseIds.has(sh.id) && hitTestShapeSegment(sh, ax, ay, bx, by, tol)) {
-        hoveredEraseIds.add(sh.id);
-      }
-    }
-  }
-
-  canvas.addEventListener('pointermove', (e) => {
-    const { sx, sy } = getPointerLocal(e);
-
-    if (activeTool === 'eraser' && !isPanning && !isSpaceDown) {
-      eraserCursor.style.display = 'block';
-      eraserCursor.style.left = `${sx}px`;
-      eraserCursor.style.top = `${sy}px`;
-    } else {
-      eraserCursor.style.display = 'none';
-    }
-
-    if (isPanning && panStart) {
-      state.viewport.x = round1(panStart.vx + (sx - panStart.sx));
-      state.viewport.y = round1(panStart.vy + (sy - panStart.sy));
-      scheduleRender();
-      return;
-    }
-
-    if (!dragMode) return;
-    const world = screenToWorld(sx, sy);
-
-    if (dragMode === 'draw' && activeDraftStroke) {
-      const pts = activeDraftStroke.points;
-      const prev = pts[pts.length - 1];
-      const dist = Math.hypot(world.x - prev[0], world.y - prev[1]);
-      if (dist < 1.5 / state.viewport.zoom) return;
-
-      const now = performance.now();
-      const dt = Math.max(4, now - lastStrokeTime);
-      lastStrokeTime = now;
-      const velocity = dist / dt; // world px per ms
-
-      let targetP;
-      if (e.pointerType === 'pen' && e.pressure > 0 && e.pressure !== 0.5) {
-        targetP = clamp(0.45 + e.pressure * 0.9, 0.45, 1.35);
-      } else {
-        // Slower -> fuller (1.16), faster -> sleeker (0.68)
-        targetP = clamp(1.18 - velocity * 0.28, 0.66, 1.18);
-      }
-      smoothPressure = smoothPressure * 0.68 + targetP * 0.32;
-      pts.push([round1(world.x), round1(world.y), round2(smoothPressure)]);
-      scheduleRender();
-      return;
-    }
-
-    if (dragMode === 'erase') {
-      markEraseHit(lastWorldPt.x, lastWorldPt.y, world.x, world.y);
-      lastWorldPt = world;
-      scheduleRender();
-      return;
-    }
-
-    if (dragMode === 'shape' && activeDraftShape) {
-      if (activeDraftShape.kind === 'line' || activeDraftShape.kind === 'arrow') {
-        let x2 = world.x;
-        let y2 = world.y;
-        if (e.shiftKey) {
-          const dx = x2 - activeDraftShape.x1;
-          const dy = y2 - activeDraftShape.y1;
-          const len = Math.hypot(dx, dy);
-          const snapped = Math.round(Math.atan2(dy, dx) / (Math.PI / 12)) * (Math.PI / 12);
-          x2 = activeDraftShape.x1 + Math.cos(snapped) * len;
-          y2 = activeDraftShape.y1 + Math.sin(snapped) * len;
-        }
-        activeDraftShape.x2 = round1(x2);
-        activeDraftShape.y2 = round1(y2);
-      } else {
-        let w = world.x - dragStartWorld.x;
-        let h = world.y - dragStartWorld.y;
-        if (e.shiftKey) {
-          const s = Math.max(Math.abs(w), Math.abs(h));
-          w = Math.sign(w || 1) * s;
-          h = Math.sign(h || 1) * s;
-        }
-        activeDraftShape.x = round1(dragStartWorld.x);
-        activeDraftShape.y = round1(dragStartWorld.y);
-        activeDraftShape.w = round1(w);
-        activeDraftShape.h = round1(h);
-      }
-      scheduleRender();
-      return;
-    }
-
-    if (dragMode === 'marquee' && marqueeRect) {
-      marqueeRect.x2 = world.x;
-      marqueeRect.y2 = world.y;
-      scheduleRender();
-      return;
-    }
-
-    if (dragMode === 'move' && moveSnapshots && dragStartWorld) {
-      const dx = world.x - dragStartWorld.x;
-      const dy = world.y - dragStartWorld.y;
-      for (const s of state.strokes) {
-        const origPts = moveSnapshots.get(s.id);
-        if (!origPts) continue;
-        s.points = origPts.map((pt) => [round1(pt[0] + dx), round1(pt[1] + dy), pt[2]]);
-      }
-      for (const sh of state.shapes) {
-        const orig = moveSnapshots.get(sh.id);
-        if (!orig) continue;
-        if (sh.kind === 'line' || sh.kind === 'arrow') {
-          sh.x1 = round1(orig.x1 + dx);
-          sh.y1 = round1(orig.y1 + dy);
-          sh.x2 = round1(orig.x2 + dx);
-          sh.y2 = round1(orig.y2 + dy);
-        } else {
-          sh.x = round1(orig.x + dx);
-          sh.y = round1(orig.y + dy);
-        }
-      }
-      scheduleRender();
-      return;
-    }
-
-    if (dragMode === 'resize' && resizeInfo) {
-      const sh = state.shapes.find((s) => s.id === resizeInfo.shapeId);
-      if (!sh) return;
-      const o = resizeInfo.orig;
-      if (sh.kind === 'line' || sh.kind === 'arrow') {
-        if (resizeInfo.handle === 'p1') {
-          sh.x1 = round1(world.x);
-          sh.y1 = round1(world.y);

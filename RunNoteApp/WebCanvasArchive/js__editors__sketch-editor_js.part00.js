@@ -19,14 +19,14 @@ const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Mic
 const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif';
 
 export const MORANDI_PALETTE = [
-  { id: 'ink', name: '墨玉', light: '#2B3530', dark: '#E7EFEA' },
-  { id: '#4B8B78', name: '青瓷', light: '#4B8B78', dark: '#6BB39B' },
-  { id: '#4E7FA8', name: '远山蓝', light: '#4E7FA8', dark: '#6BA0CC' },
-  { id: '#C88A52', name: '琥珀', light: '#C88A52', dark: '#DFA26A' },
-  { id: '#C4686D', name: '胭脂', light: '#C4686D', dark: '#DC8287' },
-  { id: '#8772A8', name: '藕荷', light: '#8772A8', dark: '#A692C9' },
-  { id: '#6C9A5E', name: '竹青', light: '#6C9A5E', dark: '#88BA79' },
-  { id: '#8F9994', name: '浅石', light: '#8F9994', dark: '#A4B0AA' },
+  { id: 'ink', name: '寒墨', light: '#162A2E', dark: '#E6F4F5' },
+  { id: '#2E8B8A', name: '冰玉', light: '#2E8B8A', dark: '#5CC6C4' },
+  { id: '#387CA6', name: '冰川蓝', light: '#387CA6', dark: '#66B0DC' },
+  { id: '#C4884E', name: '琥珀', light: '#C4884E', dark: '#E0A36A' },
+  { id: '#C4686D', name: '胭脂', light: '#C4686D', dark: '#DC8388' },
+  { id: '#8772A8', name: '藕荷', light: '#8772A8', dark: '#A893C7' },
+  { id: '#549674', name: '翠竹', light: '#549674', dark: '#7BC29E' },
+  { id: '#7B999E', name: '雾石', light: '#7B999E', dark: '#94B5BA' },
 ];
 
 const STROKE_WIDTHS = [
@@ -70,6 +70,9 @@ const ICONS = {
   minus: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5.5 10h9"/></svg>`,
   plus: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 5.5v9M5.5 10h9"/></svg>`,
   scan: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.2V5.4A1.4 1.4 0 0 1 5.4 4h1.8M12.8 4h1.8A1.4 1.4 0 0 1 16 5.4v1.8M16 12.8v1.8a1.4 1.4 0 0 1-1.4 1.4h-1.8M7.2 16H5.4A1.4 1.4 0 0 1 4 14.6v-1.8"/><path d="M6.2 10h7.6"/></svg>`,
+  copy: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="9" height="9" rx="2"/><path d="M13 7V5.6A1.6 1.6 0 0 0 11.4 4H5.6A1.6 1.6 0 0 0 4 5.6v5.8A1.6 1.6 0 0 0 5.6 13H7"/></svg>`,
+  fill: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="12" height="12" rx="3" fill="currentColor" fill-opacity="0.22"/></svg>`,
+  bringFront: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15V5"/><path d="M6.2 8.8L10 5l3.8 3.8"/></svg>`,
 };
 
 function injectStyles() {
@@ -126,9 +129,9 @@ function injectStyles() {
   min-height: 30px;
   padding: 5px 8px;
   margin: 0;
-  border: 1.5px solid var(--accent, #4B8B78);
+  border: 1.5px solid var(--accent, #2E8B8A);
   border-radius: 10px;
-  background: rgba(252, 251, 248, 0.94);
+  background: var(--bg-surface, #E8EFEF);
   box-shadow: 0 6px 20px rgba(35, 43, 39, 0.12);
   outline: none;
   resize: none;
@@ -198,6 +201,105 @@ function injectStyles() {
   height: 38px;
   padding: 4px 6px;
   gap: 2px;
+}
+.rn-sketch-root.is-narrow .rn-sketch-viewport-pill {
+  top: 10px;
+  left: 12px;
+  right: auto;
+  bottom: auto;
+  height: 36px;
+}
+.rn-sketch-root.is-narrow .rn-sketch-toolbar {
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 20px);
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 2px;
+  padding: 4px 6px;
+}
+.rn-sketch-root.is-narrow .rn-sketch-toolbar::-webkit-scrollbar {
+  display: none;
+}
+.rn-sketch-root.is-narrow .rn-sketch-toolbar .rn-sketch-btn,
+.rn-sketch-root.is-narrow .rn-sketch-toolbar .rn-sketch-swatch-trigger {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+}
+
+.rn-sketch-selection-pill {
+  position: absolute;
+  z-index: 22;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+.rn-sketch-selection-pill.is-open {
+  display: flex;
+}
+.rn-sketch-sel-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 40px;
+  padding: 4px 6px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: var(--bg-pill, rgba(232, 239, 239, 0.92));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(46, 139, 138, 0.24);
+  box-shadow: 0 6px 20px rgba(16, 46, 52, 0.14), 0 1px 4px rgba(16, 46, 52, 0.06);
+}
+.rn-sketch-sel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-primary, #162A2E);
+  cursor: pointer;
+  padding: 0;
+}
+.rn-sketch-sel-btn svg {
+  width: 17px;
+  height: 17px;
+}
+.rn-sketch-sel-btn.is-active {
+  background: rgba(46, 139, 138, 0.16);
+  color: var(--accent, #2E8B8A);
+}
+.rn-sketch-sel-btn.is-danger {
+  color: var(--danger, #C6585A);
+}
+.rn-sketch-sel-color-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 1px rgba(22, 42, 46, 0.22);
+}
+.rn-sketch-sel-colors {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: var(--bg-pill, rgba(232, 239, 239, 0.95));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(46, 139, 138, 0.22);
+  box-shadow: 0 6px 18px rgba(16, 46, 52, 0.14);
+}
+.rn-sketch-sel-colors.is-open {
+  display: inline-flex;
 }
 
 .rn-sketch-btn {
@@ -466,105 +568,3 @@ function injectStyles() {
   cursor: pointer;
   transition: filter 140ms ease, background 140ms ease;
 }
-.rn-sketch-confirm-cancel {
-  background: var(--bg-inset, #F0EFE9);
-  color: var(--text-secondary, #5B6862);
-}
-.rn-sketch-root[data-theme="dark"] .rn-sketch-confirm-cancel {
-  background: var(--bg-inset, #181F1C);
-  color: var(--text-secondary, #9FB0A7);
-}
-.rn-sketch-confirm-ok {
-  background: var(--danger, #C75D57);
-  color: #FCFBF8;
-}
-.rn-sketch-confirm-ok:hover {
-  filter: brightness(1.06);
-}
-`;
-  document.head.appendChild(style);
-}
-
-function uid(prefix = 'sk') {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-function round1(n) {
-  return Math.round(n * 10) / 10;
-}
-
-function round2(n) {
-  return Math.round(n * 100) / 100;
-}
-
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
-}
-
-function resolveColor(color, theme) {
-  const isDark = theme === 'dark';
-  if (!color || color === 'ink') {
-    return isDark ? '#E7EFEA' : '#2B3530';
-  }
-  const lower = String(color).toLowerCase();
-  if (lower === '#2b3530' && isDark) return '#E7EFEA';
-  if (lower === '#e7efea' && !isDark) return '#2B3530';
-  const entry = MORANDI_PALETTE.find((c) => c.id.toLowerCase() === lower);
-  if (entry) return isDark ? entry.dark : entry.light;
-  return color;
-}
-
-function getThemeColors(theme) {
-  if (theme === 'dark') {
-    return {
-      paper: '#212A26',
-      border: 'rgba(220,236,228,0.12)',
-      dot: 'rgba(220,236,228,0.14)',
-      gridMinor: 'rgba(220,236,228,0.05)',
-      gridMajor: 'rgba(220,236,228,0.10)',
-      accent: '#6BB39B',
-      accentFill: 'rgba(107,179,155,0.14)',
-      textMuted: '#74867D',
-    };
-  }
-  return {
-    paper: '#FCFBF8',
-    border: 'rgba(45,58,52,0.10)',
-    dot: 'rgba(45,58,52,0.15)',
-    gridMinor: 'rgba(45,58,52,0.055)',
-    gridMajor: 'rgba(45,58,52,0.105)',
-    accent: '#4B8B78',
-    accentFill: 'rgba(75,139,120,0.12)',
-    textMuted: '#8B9791',
-  };
-}
-
-function normalizePoints(rawPoints) {
-  if (!Array.isArray(rawPoints)) return [];
-  const pts = [];
-  for (const pt of rawPoints) {
-    if (Array.isArray(pt) && pt.length >= 2) {
-      const x = Number(pt[0]);
-      const y = Number(pt[1]);
-      const p = pt.length >= 3 ? Number(pt[2]) : 1;
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        pts.push([round1(x), round1(y), Number.isFinite(p) ? round2(clamp(p, 0.35, 1.5)) : 1]);
-      }
-    } else if (pt && typeof pt === 'object') {
-      const x = Number(pt.x);
-      const y = Number(pt.y);
-      const p = pt.p != null ? Number(pt.p) : (pt.pressure != null ? Number(pt.pressure) : 1);
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        pts.push([round1(x), round1(y), Number.isFinite(p) ? round2(clamp(p, 0.35, 1.5)) : 1]);
-      }
-    }
-  }
-  return pts;
-}
-
-function normalizeShape(raw) {
-  if (!raw || typeof raw !== 'object') return null;

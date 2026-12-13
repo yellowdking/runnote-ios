@@ -62,7 +62,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "4.9.3")
+        let v = VaultManager(appVersion: "4.9.4")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()

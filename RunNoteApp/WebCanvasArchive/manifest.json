@@ -34,8 +34,8 @@
     },
     {
       "target": "vendor/js/editors/sketch-editor.js",
-      "rawBytes": 101343,
-      "sha256": "650175874c9d33bb70b3618948dccf58034e39e7fe4f9e531c29e0b528802baa",
+      "rawBytes": 122608,
+      "sha256": "ccbf980faa0599f185db22d51c41461e8448c85e2850c3f276c0f559040f8c00",
       "encoding": "utf8-concat",
       "chunks": [
         "js__editors__sketch-editor_js.part00.js",
@@ -43,7 +43,8 @@
         "js__editors__sketch-editor_js.part02.js",
         "js__editors__sketch-editor_js.part03.js",
         "js__editors__sketch-editor_js.part04.js",
-        "js__editors__sketch-editor_js.part05.js"
+        "js__editors__sketch-editor_js.part05.js",
+        "js__editors__sketch-editor_js.part06.js"
       ]
     },
     {

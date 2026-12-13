@@ -1,3 +1,112 @@
+  const color = resolveColor(shape.color, theme);
+  ctx2d.save();
+  ctx2d.globalAlpha = ghostAlpha;
+  ctx2d.strokeStyle = color;
+  ctx2d.fillStyle = color;
+  ctx2d.lineWidth = shape.width || 3;
+  ctx2d.lineCap = 'round';
+  ctx2d.lineJoin = 'round';
+
+  if (shape.kind === 'rect') {
+    const x = Math.min(shape.x, shape.x + shape.w);
+    const y = Math.min(shape.y, shape.y + shape.h);
+    const w = Math.abs(shape.w);
+    const h = Math.abs(shape.h);
+    const r = shape.radius ?? 14;
+    drawRoundedRectPath(ctx2d, x, y, w, h, r);
+    if (shape.fill) {
+      ctx2d.save();
+      ctx2d.globalAlpha = hasExplicitAlpha(shape.fill) ? ghostAlpha : 0.12 * ghostAlpha;
+      ctx2d.fillStyle = resolveColor(shape.fill, theme);
+      ctx2d.fill();
+      ctx2d.restore();
+    }
+    ctx2d.stroke();
+  } else if (shape.kind === 'ellipse') {
+    const x = Math.min(shape.x, shape.x + shape.w);
+    const y = Math.min(shape.y, shape.y + shape.h);
+    const w = Math.abs(shape.w);
+    const h = Math.abs(shape.h);
+    ctx2d.beginPath();
+    ctx2d.ellipse(x + w / 2, y + h / 2, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
+    if (shape.fill) {
+      ctx2d.save();
+      ctx2d.globalAlpha = hasExplicitAlpha(shape.fill) ? ghostAlpha : 0.12 * ghostAlpha;
+      ctx2d.fillStyle = resolveColor(shape.fill, theme);
+      ctx2d.fill();
+      ctx2d.restore();
+    }
+    ctx2d.stroke();
+  } else if (shape.kind === 'line' || shape.kind === 'arrow') {
+    ctx2d.beginPath();
+    ctx2d.moveTo(shape.x1, shape.y1);
+    ctx2d.lineTo(shape.x2, shape.y2);
+    ctx2d.stroke();
+
+    if (shape.kind === 'arrow') {
+      const angle = Math.atan2(shape.y2 - shape.y1, shape.x2 - shape.x1);
+      const len = Math.hypot(shape.x2 - shape.x1, shape.y2 - shape.y1);
+      const headLen = Math.min(Math.max(11, (shape.width || 3) * 3.4), Math.max(8, len * 0.45));
+      const spread = Math.PI / 6.2;
+      ctx2d.beginPath();
+      ctx2d.moveTo(shape.x2 - headLen * Math.cos(angle - spread), shape.y2 - headLen * Math.sin(angle - spread));
+      ctx2d.lineTo(shape.x2, shape.y2);
+      ctx2d.lineTo(shape.x2 - headLen * Math.cos(angle + spread), shape.y2 - headLen * Math.sin(angle + spread));
+      ctx2d.stroke();
+    }
+  } else if (shape.kind === 'text') {
+    const fontSize = shape.fontSize || 16;
+    const lineHeight = fontSize * 1.45;
+    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
+    ctx2d.textBaseline = 'top';
+    ctx2d.fillStyle = color;
+    const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(60, shape.w || 240));
+    for (let i = 0; i < lines.length; i++) {
+      ctx2d.fillText(lines[i], shape.x + 6, shape.y + 4 + i * lineHeight);
+    }
+  }
+
+  ctx2d.restore();
+}
+
+function drawBackgroundPattern(ctx2d, width, height, viewport, mode, theme) {
+  const tc = getThemeColors(theme);
+  ctx2d.fillStyle = tc.paper;
+  ctx2d.fillRect(0, 0, width, height);
+  if (mode === 'blank') return;
+
+  const zoom = viewport.zoom;
+  let step = GRID_STEP;
+  if (zoom < 0.45) step = GRID_STEP * 2;
+  const screenStep = step * zoom;
+  if (screenStep < 8) return;
+
+  const startWorldX = Math.floor(-viewport.x / zoom / step) * step;
+  const endWorldX = Math.ceil((width - viewport.x) / zoom / step) * step;
+  const startWorldY = Math.floor(-viewport.y / zoom / step) * step;
+  const endWorldY = Math.ceil((height - viewport.y) / zoom / step) * step;
+
+  ctx2d.save();
+  if (mode === 'dot') {
+    ctx2d.fillStyle = tc.dot;
+    const r = clamp(1.15 * Math.sqrt(zoom), 0.9, 2.0);
+    for (let wx = startWorldX; wx <= endWorldX; wx += step) {
+      const sx = wx * zoom + viewport.x;
+      for (let wy = startWorldY; wy <= endWorldY; wy += step) {
+        const sy = wy * zoom + viewport.y;
+        ctx2d.beginPath();
+        ctx2d.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx2d.fill();
+      }
+    }
+  } else if (mode === 'grid') {
+    const majorStep = step * 4;
+    ctx2d.lineWidth = 1;
+    for (let wx = startWorldX; wx <= endWorldX; wx += step) {
+      const sx = Math.round(wx * zoom + viewport.x) + 0.5;
+      const isMajor = Math.abs(wx % majorStep) < 0.001;
+      ctx2d.strokeStyle = isMajor ? tc.gridMajor : tc.gridMinor;
+      ctx2d.beginPath();
       ctx2d.moveTo(sx, 0);
       ctx2d.lineTo(sx, height);
       ctx2d.stroke();
@@ -54,8 +163,13 @@ export function createEditor(container, note, ctx = {}) {
   let lastStrokeTime = 0;
   let smoothPressure = 1;
   let moveSnapshots = null; // Map of id -> original geometry
-  let resizeInfo = null; // { shapeId, handle, orig }
+  let moveStartScreen = null; // { sx, sy }
+  let moveActivated = false;
+  let activePointerId = null;
+  let activePointerType = 'mouse';
+  let resizeInfo = null; // { shapeId, handle, orig, moved }
   let activeTextEditor = null; // { el, shape, isNew, prevText, blurTimer }
+  let selectionColorStripOpen = false;
   let destroyed = false;
 
   // Undo / Redo history
@@ -168,6 +282,49 @@ export function createEditor(container, note, ctx = {}) {
   vpPill.className = 'rn-sketch-pill rn-sketch-viewport-pill';
   root.appendChild(vpPill);
 
+  // Contextual Floating Selection Action Pill (touch & desktop)
+  const selPill = document.createElement('div');
+  selPill.className = 'rn-sketch-selection-pill';
+  selPill.innerHTML = `
+    <div class="rn-sketch-sel-colors" data-sel-colors></div>
+    <div class="rn-sketch-sel-bar">
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="edit" title="编辑">${ICONS.pen}</button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="color" title="颜色"><span class="rn-sketch-sel-color-dot" data-sel-color-dot></span></button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="fill" title="填充">${ICONS.fill}</button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="duplicate" title="复制">${ICONS.copy}</button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="front" title="置顶">${ICONS.bringFront}</button>
+      <button type="button" class="rn-sketch-sel-btn is-danger" data-sel-act="delete" title="删除">${ICONS.trash}</button>
+    </div>
+  `;
+  selPill.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+  selPill.addEventListener('mousedown', (ev) => ev.stopPropagation());
+  root.appendChild(selPill);
+
+  const selColorsRow = selPill.querySelector('[data-sel-colors]');
+  const selEditBtn = selPill.querySelector('[data-sel-act="edit"]');
+  const selColorBtn = selPill.querySelector('[data-sel-act="color"]');
+  const selColorDot = selPill.querySelector('[data-sel-color-dot]');
+  const selFillBtn = selPill.querySelector('[data-sel-act="fill"]');
+  const selDupBtn = selPill.querySelector('[data-sel-act="duplicate"]');
+  const selFrontBtn = selPill.querySelector('[data-sel-act="front"]');
+  const selDeleteBtn = selPill.querySelector('[data-sel-act="delete"]');
+
+  for (const item of MORANDI_PALETTE) {
+    const dot = document.createElement('button');
+    dot.type = 'button';
+    dot.className = 'rn-sketch-color-chip';
+    dot.title = item.name;
+    dot.dataset.colorId = item.id;
+    dot.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      activeColor = item.id;
+      applyColorToSelection(item.id);
+      selectionColorStripOpen = false;
+      updateToolbarUI();
+    });
+    selColorsRow.appendChild(dot);
+  }
+
   container.appendChild(root);
 
   const ctx2d = canvas.getContext('2d');
@@ -183,6 +340,7 @@ export function createEditor(container, note, ctx = {}) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `rn-sketch-btn ${extraClass}`.trim();
+    btn.dataset.action = key;
     btn.title = title;
     btn.innerHTML = iconSvg;
     toolButtons[key] = btn;
@@ -257,6 +415,7 @@ export function createEditor(container, note, ctx = {}) {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       activeWidth = w.value;
+      applyWidthToSelection(w.value);
       updateToolbarUI();
     });
     widthRow.appendChild(btn);
@@ -317,6 +476,7 @@ export function createEditor(container, note, ctx = {}) {
     root.dataset.tool = tool;
     if (tool !== 'select') {
       selectedIds.clear();
+      selectionColorStripOpen = false;
     }
     if (tool !== 'eraser') {
       eraserCursor.style.display = 'none';
@@ -337,6 +497,7 @@ export function createEditor(container, note, ctx = {}) {
     for (const sh of state.shapes) {
       if (selectedIds.has(sh.id)) {
         sh.color = colorId;
+        if (sh.fill) sh.fill = colorId;
         changed = true;
       }
     }
@@ -346,225 +507,64 @@ export function createEditor(container, note, ctx = {}) {
     }
   }
 
-  function updateToolbarUI() {
-    for (const k of ['select', 'pen', 'highlighter', 'eraser', 'shape', 'text']) {
-      toolButtons[k]?.classList.toggle('is-active', activeTool === k);
-    }
-    toolButtons.shape.innerHTML = ICONS[activeShapeKind] || ICONS.shape;
-    toolButtons.undo.disabled = historyIndex <= 0;
-    toolButtons.redo.disabled = historyIndex >= history.length - 1;
-    toolButtons.clear.disabled = state.strokes.length === 0 && state.shapes.length === 0;
-
-    swatchDot.style.background = resolveColor(activeColor, theme);
-    for (const chip of colorChips) {
-      const id = chip.dataset.colorId;
-      chip.style.background = resolveColor(id, theme);
-      chip.classList.toggle('is-active', id === activeColor);
-    }
-    for (const btn of widthBtns) {
-      btn.classList.toggle('is-active', Number(btn.dataset.width) === activeWidth);
-    }
-    for (const chip of shapeChips) {
-      chip.classList.toggle('is-active', chip.dataset.kind === activeShapeKind);
-    }
-
-    zoomLabelBtn.textContent = `${Math.round(state.viewport.zoom * 100)}%`;
-    const bgInfo = BG_MODES.find((b) => b.id === state.background) || BG_MODES[0];
-    bgBtn.innerHTML = ICONS[bgInfo.id] || ICONS.dot;
-    bgBtn.title = `纸面：${bgInfo.label}（点击切换）`;
-  }
-
-  // Toolbar event handlers
-  toolButtons.select.addEventListener('click', () => { setTool('select'); setPopover(null); });
-  toolButtons.pen.addEventListener('click', () => { setTool('pen'); setPopover(null); });
-  toolButtons.highlighter.addEventListener('click', () => { setTool('highlighter'); setPopover(null); });
-  toolButtons.eraser.addEventListener('click', () => { setTool('eraser'); setPopover(null); });
-  toolButtons.text.addEventListener('click', () => { setTool('text'); setPopover(null); });
-  toolButtons.shape.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (activeTool !== 'shape') {
-      setTool('shape');
-      openPopover = null;
-      setPopover('shape');
-    } else {
-      setPopover('shape');
-    }
-  });
-  swatchTrigger.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setPopover('style');
-  });
-  toolButtons.undo.addEventListener('click', () => { setPopover(null); undo(); });
-  toolButtons.redo.addEventListener('click', () => { setPopover(null); redo(); });
-
-  let sketchOcrPng = '';
-  let sketchOcrFmt = 'text';
-  let sketchOcrCache = {};
-  let sketchOcrBusy = false;
-
-  const syncSketchOcrTabs = () => {
-    ocrPopover.querySelectorAll('[data-ocr-fmt]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.ocrFmt === sketchOcrFmt);
-      b.disabled = sketchOcrBusy;
-    });
-  };
-
-  const runSketchOcrFmt = async (fmt) => {
-    sketchOcrFmt = fmt === 'markdown' ? 'markdown' : 'text';
-    const titleEl = ocrPopover.querySelector('[data-ocr-title]');
-    const textEl = ocrPopover.querySelector('[data-ocr-text]');
-    syncSketchOcrTabs();
-    if (Object.prototype.hasOwnProperty.call(sketchOcrCache, sketchOcrFmt)) {
-      titleEl.textContent = '识字结果';
-      textEl.value = sketchOcrCache[sketchOcrFmt];
-      return;
-    }
-    sketchOcrBusy = true;
-    toolButtons.ocr.disabled = true;
-    syncSketchOcrTabs();
-    titleEl.textContent = '识别中…';
-    textEl.value = '';
-    try {
-      if (!sketchOcrPng) {
-        sketchOcrPng = await renderToPng(3840, false, true);
+  function applyWidthToSelection(widthVal) {
+    if (selectedIds.size === 0) return;
+    let changed = false;
+    for (const s of state.strokes) {
+      if (selectedIds.has(s.id)) {
+        s.width = s.tool === 'highlighter' ? Math.max(14, Math.round(widthVal * 3.2)) : widthVal;
+        changed = true;
       }
-      if (destroyed) return;
-      const res = await ctx.api.ocr_recognize_data_url(sketchOcrPng, note.id, sketchOcrFmt === 'text', sketchOcrFmt);
-      if (destroyed) return;
-      if (!res?.ok) {
-        titleEl.textContent = '识别失败';
-        textEl.value = res?.error || '识别失败';
-        ctx.onNotify?.(res?.error || '识别失败', 'error');
-      } else {
-        const txt = res.text || '';
-        sketchOcrCache[sketchOcrFmt] = txt;
-        if (sketchOcrFmt === 'markdown' && res.format === 'text' && !Object.prototype.hasOwnProperty.call(sketchOcrCache, 'text')) {
-          sketchOcrCache.text = txt;
+    }
+    for (const sh of state.shapes) {
+      if (selectedIds.has(sh.id)) {
+        sh.width = widthVal;
+        if (sh.kind === 'text') {
+          sh.fontSize = widthVal <= 2 ? 14 : widthVal <= 4 ? 17 : widthVal <= 7 ? 21 : 26;
+          const m = measureTextBoxBounds(sh);
+          sh.w = m.w;
+          sh.h = m.h;
         }
-        titleEl.textContent = '识字结果';
-        textEl.value = txt;
-        if (!txt) ctx.onNotify?.('未识别到文字', 'warn');
+        changed = true;
       }
-    } catch {
-      titleEl.textContent = '识别失败';
-      ctx.onNotify?.('识别失败', 'error');
-    } finally {
-      sketchOcrBusy = false;
-      toolButtons.ocr.disabled = false;
-      syncSketchOcrTabs();
     }
-  };
-
-  toolButtons.ocr.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    if (!ctx.api?.ocr_recognize_data_url) {
-      ctx.onNotify?.('未配置识别服务', 'warn');
-      return;
-    }
-    if (state.strokes.length === 0 && state.shapes.length === 0) {
-      ctx.onNotify?.('画布为空', 'warn');
-      return;
-    }
-    sketchOcrPng = '';
-    sketchOcrCache = {};
-    openPopover = null;
-    setPopover('ocr');
-    await runSketchOcrFmt('text');
-  });
-  ocrPopover.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    const fmtBtn = e.target.closest?.('[data-ocr-fmt]');
-    if (fmtBtn) {
-      const nextFmt = fmtBtn.dataset.ocrFmt;
-      if (!sketchOcrBusy && nextFmt && nextFmt !== sketchOcrFmt) {
-        const textEl = ocrPopover.querySelector('[data-ocr-text]');
-        if (Object.prototype.hasOwnProperty.call(sketchOcrCache, sketchOcrFmt) && textEl) {
-          sketchOcrCache[sketchOcrFmt] = textEl.value;
-        }
-        await runSketchOcrFmt(nextFmt);
-      }
-      return;
-    }
-    const act = e.target?.dataset?.ocrAct;
-    if (!act) return;
-    const textVal = (ocrPopover.querySelector('[data-ocr-text]')?.value || '').trim();
-    if (act === 'close') {
-      setPopover(null);
-    } else if (act === 'copy') {
-      if (!textVal) return;
-      try {
-        await navigator.clipboard.writeText(textVal);
-        ctx.onNotify?.('已复制', 'info');
-      } catch {
-        ctx.onNotify?.('复制失败', 'warn');
-      }
-    } else if (act === 'new-note') {
-      if (!textVal) return;
-      setPopover(null);
-      ctx.onCreateTextFromOcr?.(`${note.title || '手写'} · 识字`, textVal, sketchOcrFmt);
-    }
-  });
-  toolButtons.clear.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (state.strokes.length === 0 && state.shapes.length === 0) return;
-    setPopover('clear');
-  });
-  clearPopover.addEventListener('click', (e) => {
-    const act = e.target?.dataset?.act;
-    if (act === 'cancel-clear') {
-      setPopover(null);
-    } else if (act === 'confirm-clear') {
-      state.strokes = [];
-      state.shapes = [];
-      selectedIds.clear();
-      setPopover(null);
+    if (changed) {
       pushHistory(true);
       scheduleRender();
-      ctx.onNotify?.('已清空画布', 'info');
     }
-  });
-
-  zoomOutBtn.addEventListener('click', () => zoomBy(1 / 1.2));
-  zoomInBtn.addEventListener('click', () => zoomBy(1.2));
-  zoomLabelBtn.addEventListener('click', () => {
-    state.viewport.zoom = 1;
-    state.viewport.x = 0;
-    state.viewport.y = 0;
-    updateToolbarUI();
-    scheduleRender();
-  });
-  fitBtn.addEventListener('click', () => fitToContent());
-  bgBtn.addEventListener('click', () => {
-    const idx = BG_MODES.findIndex((b) => b.id === state.background);
-    state.background = BG_MODES[(idx + 1) % BG_MODES.length].id;
-    pushHistory(true);
-    scheduleRender();
-  });
-
-  /* ---------- Coordinate & Viewport Helpers ---------- */
-
-  function screenToWorld(sx, sy) {
-    return {
-      x: (sx - state.viewport.x) / state.viewport.zoom,
-      y: (sy - state.viewport.y) / state.viewport.zoom,
-    };
   }
 
-  function worldToScreen(wx, wy) {
-    return {
-      x: wx * state.viewport.zoom + state.viewport.x,
-      y: wy * state.viewport.zoom + state.viewport.y,
-    };
-  }
-
-  function getPointerLocal(e) {
-    const rect = canvas.getBoundingClientRect();
-    return { sx: e.clientX - rect.left, sy: e.clientY - rect.top };
-  }
-
-  function zoomAround(newZoom, sx, sy) {
-    const clamped = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
-    const ratio = clamped / state.viewport.zoom;
-    state.viewport.x = sx - (sx - state.viewport.x) * ratio;
-    state.viewport.y = sy - (sy - state.viewport.y) * ratio;
-    state.viewport.zoom = round2(clamped);
+  function duplicateSelection() {
+    if (selectedIds.size === 0) return;
+    const nextIds = new Set();
+    const newStrokes = [];
+    const newShapes = [];
+    for (const s of state.strokes) {
+      if (!selectedIds.has(s.id)) continue;
+      const copy = deepClone(s);
+      copy.id = uid('st');
+      copy.points = copy.points.map((pt) => [round1(pt[0] + 16), round1(pt[1] + 16), ...pt.slice(2)]);
+      newStrokes.push(copy);
+      nextIds.add(copy.id);
+    }
+    for (const sh of state.shapes) {
+      if (!selectedIds.has(sh.id)) continue;
+      const copy = deepClone(sh);
+      copy.id = uid('sh');
+      if (copy.kind === 'line' || copy.kind === 'arrow') {
+        copy.x1 = round1(copy.x1 + 16);
+        copy.y1 = round1(copy.y1 + 16);
+        copy.x2 = round1(copy.x2 + 16);
+        copy.y2 = round1(copy.y2 + 16);
+      } else {
+        copy.x = round1(copy.x + 16);
+        copy.y = round1(copy.y + 16);
+      }
+      newShapes.push(copy);
+      nextIds.add(copy.id);
+    }
+    if (nextIds.size === 0) return;
+    state.strokes.push(...newStrokes);
+    state.shapes.push(...newShapes);
+    selectedIds = nextIds;
+    selectionColorStripOpen = false;

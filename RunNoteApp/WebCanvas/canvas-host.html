@@ -53,6 +53,7 @@
     }
     html[data-readonly="true"] .rn-sketch-toolbar,
     html[data-readonly="true"] .rn-sketch-popover,
+    html[data-readonly="true"] .rn-sketch-selection-pill,
     html[data-readonly="true"] .rn-mm-toolbar,
     html[data-readonly="true"] .rn-mm-popover,
     html[data-readonly="true"] .rn-topo-toolbar,
@@ -63,6 +64,13 @@
     html[data-readonly="true"] button[title*="纸面"],
     html[data-readonly="true"] button[title*="快捷键"] {
       display: none !important;
+    }
+    @media (max-width: 679px) {
+      .rn-sketch-toolbar button[data-action="ocr"],
+      .rn-sketch-toolbar button[data-action="undo"],
+      .rn-sketch-toolbar button[data-action="redo"] {
+        display: none !important;
+      }
     }
   </style>
 </head>

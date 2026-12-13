@@ -1,13 +1,117 @@
+.rn-sketch-confirm-cancel {
+  background: var(--bg-inset, #F0EFE9);
+  color: var(--text-secondary, #5B6862);
+}
+.rn-sketch-root[data-theme="dark"] .rn-sketch-confirm-cancel {
+  background: var(--bg-inset, #181F1C);
+  color: var(--text-secondary, #9FB0A7);
+}
+.rn-sketch-confirm-ok {
+  background: var(--danger, #C75D57);
+  color: #FCFBF8;
+}
+.rn-sketch-confirm-ok:hover {
+  filter: brightness(1.06);
+}
+`;
+  document.head.appendChild(style);
+}
+
+function uid(prefix = 'sk') {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function round1(n) {
+  return Math.round(n * 10) / 10;
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function deepClone(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function resolveColor(color, theme) {
+  const isDark = theme === 'dark';
+  if (!color || color === 'ink') {
+    return isDark ? '#E6F4F5' : '#162A2E';
+  }
+  const lower = String(color).toLowerCase();
+  if ((lower === '#2b3530' || lower === '#162a2e') && isDark) return '#E6F4F5';
+  if ((lower === '#e7efea' || lower === '#e6f4f5') && !isDark) return '#162A2E';
+  if (lower === '#4b8b78') return isDark ? '#5CC6C4' : '#2E8B8A';
+  const entry = MORANDI_PALETTE.find((c) => c.id.toLowerCase() === lower);
+  if (entry) return isDark ? entry.dark : entry.light;
+  return color;
+}
+
+function getThemeColors(theme) {
+  if (theme === 'dark') {
+    return {
+      paper: '#212A26',
+      border: 'rgba(220,236,228,0.12)',
+      dot: 'rgba(220,236,228,0.14)',
+      gridMinor: 'rgba(220,236,228,0.05)',
+      gridMajor: 'rgba(220,236,228,0.10)',
+      accent: '#5CC6C4',
+      accentFill: 'rgba(92,198,196,0.14)',
+      textMuted: '#74867D',
+    };
+  }
+  return {
+    paper: '#E8EFEF',
+    border: 'rgba(22,54,58,0.13)',
+    dot: 'rgba(24,72,78,0.15)',
+    gridMinor: 'rgba(24,72,78,0.055)',
+    gridMajor: 'rgba(24,72,78,0.105)',
+    accent: '#2E8B8A',
+    accentFill: 'rgba(46,139,138,0.12)',
+    textMuted: '#688287',
+  };
+}
+
+function normalizePoints(rawPoints) {
+  if (!Array.isArray(rawPoints)) return [];
+  const pts = [];
+  for (const pt of rawPoints) {
+    if (Array.isArray(pt) && pt.length >= 2) {
+      const x = Number(pt[0]);
+      const y = Number(pt[1]);
+      const p = pt.length >= 3 ? Number(pt[2]) : 1;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        pts.push([round1(x), round1(y), Number.isFinite(p) ? round2(clamp(p, 0.35, 1.5)) : 1]);
+      }
+    } else if (pt && typeof pt === 'object') {
+      const x = Number(pt.x);
+      const y = Number(pt.y);
+      const p = pt.p != null ? Number(pt.p) : (pt.pressure != null ? Number(pt.pressure) : 1);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        pts.push([round1(x), round1(y), Number.isFinite(p) ? round2(clamp(p, 0.35, 1.5)) : 1]);
+      }
+    }
+  }
+  return pts;
+}
+
+function normalizeShape(raw) {
+  if (!raw || typeof raw !== 'object') return null;
   let kind = String(raw.kind || raw.type || 'rect').toLowerCase();
   if (kind === 'roundrect' || kind === 'roundedrect' || kind === 'rectangle') kind = 'rect';
   if (kind === 'circle' || kind === 'oval') kind = 'ellipse';
   if (!['rect', 'ellipse', 'line', 'arrow', 'text'].includes(kind)) kind = 'rect';
 
+  const rawW = raw.width != null ? raw.width : raw.strokeWidth;
   const base = {
     id: raw.id || uid('sh'),
     kind,
     color: raw.color || 'ink',
-    width: Number.isFinite(Number(raw.width)) ? Number(raw.width) : 3,
+    width: Number.isFinite(Number(rawW)) ? Number(rawW) : 3,
   };
 
   if (kind === 'line' || kind === 'arrow') {
@@ -48,7 +152,8 @@
 
 function normalizeContent(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const background = ['dot', 'grid', 'blank'].includes(src.background) ? src.background : 'dot';
+  const rawBg = String(src.background || '').toLowerCase();
+  const background = rawBg === 'plain' ? 'blank' : (['dot', 'grid', 'blank'].includes(rawBg) ? rawBg : 'dot');
   const vp = src.viewport && typeof src.viewport === 'object' ? src.viewport : {};
   const viewport = {
     x: Number.isFinite(Number(vp.x)) ? Number(vp.x) : 0,
@@ -302,7 +407,7 @@ function hitTestStrokeSegment(stroke, ax, ay, bx, by, tol) {
   return false;
 }
 
-function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
+function hitTestShapeSegment(shape, ax, ay, bx, by, tol, includeInterior = false) {
   const effTol = tol + (shape.width || 3) * 0.65;
   if (shape.kind === 'line' || shape.kind === 'arrow') {
     return segmentToSegmentDist(ax, ay, bx, by, shape.x1, shape.y1, shape.x2, shape.y2) <= effTol;
@@ -324,7 +429,7 @@ function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
     const cy = ry + rh / 2;
     const radX = Math.max(1, rw / 2);
     const radY = Math.max(1, rh / 2);
-    // Sample 5 points along segment and check proximity to ellipse perimeter (or interior if filled)
+    const hitPad = includeInterior ? tol : 0;
     for (let s = 0; s <= 4; s++) {
       const t = s / 4;
       const px = ax + (bx - ax) * t;
@@ -332,11 +437,13 @@ function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
       const norm = Math.hypot((px - cx) / radX, (py - cy) / radY);
       const radialDist = Math.abs(norm - 1) * Math.min(radX, radY);
       if (radialDist <= effTol + 4) return true;
-      if (shape.fill && norm <= 1) return true;
+      if ((includeInterior || shape.fill) && Math.hypot((px - cx) / (radX + hitPad), (py - cy) / (radY + hitPad)) <= 1) {
+        return true;
+      }
     }
     return false;
   }
-  // Rounded rectangle: hit perimeter edges (or interior if filled)
+  // Rounded rectangle: hit perimeter edges (or interior if filled / includeInterior)
   const edges = [
     [rx, ry, rx + rw, ry],
     [rx + rw, ry, rx + rw, ry + rh],
@@ -346,7 +453,9 @@ function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
   for (const [e1x, e1y, e2x, e2y] of edges) {
     if (segmentToSegmentDist(ax, ay, bx, by, e1x, e1y, e2x, e2y) <= effTol + 2) return true;
   }
-  if (shape.fill && (pointInBBox(ax, ay, { x: rx, y: ry, w: rw, h: rh }) || pointInBBox(bx, by, { x: rx, y: ry, w: rw, h: rh }))) {
+  const rectBox = { x: rx, y: ry, w: rw, h: rh };
+  const hitPad = includeInterior ? tol : 0;
+  if ((includeInterior || shape.fill) && (pointInBBox(ax, ay, rectBox, hitPad) || pointInBBox(bx, by, rectBox, hitPad))) {
     return true;
   }
   return false;
@@ -459,112 +568,3 @@ function hasExplicitAlpha(colorStr) {
 }
 
 function drawShape(ctx2d, shape, theme, ghostAlpha = 1) {
-  const color = resolveColor(shape.color, theme);
-  ctx2d.save();
-  ctx2d.globalAlpha = ghostAlpha;
-  ctx2d.strokeStyle = color;
-  ctx2d.fillStyle = color;
-  ctx2d.lineWidth = shape.width || 3;
-  ctx2d.lineCap = 'round';
-  ctx2d.lineJoin = 'round';
-
-  if (shape.kind === 'rect') {
-    const x = Math.min(shape.x, shape.x + shape.w);
-    const y = Math.min(shape.y, shape.y + shape.h);
-    const w = Math.abs(shape.w);
-    const h = Math.abs(shape.h);
-    const r = shape.radius ?? 14;
-    drawRoundedRectPath(ctx2d, x, y, w, h, r);
-    if (shape.fill) {
-      ctx2d.save();
-      ctx2d.globalAlpha = hasExplicitAlpha(shape.fill) ? ghostAlpha : 0.12 * ghostAlpha;
-      ctx2d.fillStyle = resolveColor(shape.fill, theme);
-      ctx2d.fill();
-      ctx2d.restore();
-    }
-    ctx2d.stroke();
-  } else if (shape.kind === 'ellipse') {
-    const x = Math.min(shape.x, shape.x + shape.w);
-    const y = Math.min(shape.y, shape.y + shape.h);
-    const w = Math.abs(shape.w);
-    const h = Math.abs(shape.h);
-    ctx2d.beginPath();
-    ctx2d.ellipse(x + w / 2, y + h / 2, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
-    if (shape.fill) {
-      ctx2d.save();
-      ctx2d.globalAlpha = hasExplicitAlpha(shape.fill) ? ghostAlpha : 0.12 * ghostAlpha;
-      ctx2d.fillStyle = resolveColor(shape.fill, theme);
-      ctx2d.fill();
-      ctx2d.restore();
-    }
-    ctx2d.stroke();
-  } else if (shape.kind === 'line' || shape.kind === 'arrow') {
-    ctx2d.beginPath();
-    ctx2d.moveTo(shape.x1, shape.y1);
-    ctx2d.lineTo(shape.x2, shape.y2);
-    ctx2d.stroke();
-
-    if (shape.kind === 'arrow') {
-      const angle = Math.atan2(shape.y2 - shape.y1, shape.x2 - shape.x1);
-      const len = Math.hypot(shape.x2 - shape.x1, shape.y2 - shape.y1);
-      const headLen = Math.min(Math.max(11, (shape.width || 3) * 3.4), Math.max(8, len * 0.45));
-      const spread = Math.PI / 6.2;
-      ctx2d.beginPath();
-      ctx2d.moveTo(shape.x2 - headLen * Math.cos(angle - spread), shape.y2 - headLen * Math.sin(angle - spread));
-      ctx2d.lineTo(shape.x2, shape.y2);
-      ctx2d.lineTo(shape.x2 - headLen * Math.cos(angle + spread), shape.y2 - headLen * Math.sin(angle + spread));
-      ctx2d.stroke();
-    }
-  } else if (shape.kind === 'text') {
-    const fontSize = shape.fontSize || 16;
-    const lineHeight = fontSize * 1.45;
-    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
-    ctx2d.textBaseline = 'top';
-    ctx2d.fillStyle = color;
-    const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(60, shape.w || 240));
-    for (let i = 0; i < lines.length; i++) {
-      ctx2d.fillText(lines[i], shape.x + 6, shape.y + 4 + i * lineHeight);
-    }
-  }
-
-  ctx2d.restore();
-}
-
-function drawBackgroundPattern(ctx2d, width, height, viewport, mode, theme) {
-  const tc = getThemeColors(theme);
-  ctx2d.fillStyle = tc.paper;
-  ctx2d.fillRect(0, 0, width, height);
-  if (mode === 'blank') return;
-
-  const zoom = viewport.zoom;
-  let step = GRID_STEP;
-  if (zoom < 0.45) step = GRID_STEP * 2;
-  const screenStep = step * zoom;
-  if (screenStep < 8) return;
-
-  const startWorldX = Math.floor(-viewport.x / zoom / step) * step;
-  const endWorldX = Math.ceil((width - viewport.x) / zoom / step) * step;
-  const startWorldY = Math.floor(-viewport.y / zoom / step) * step;
-  const endWorldY = Math.ceil((height - viewport.y) / zoom / step) * step;
-
-  ctx2d.save();
-  if (mode === 'dot') {
-    ctx2d.fillStyle = tc.dot;
-    const r = clamp(1.15 * Math.sqrt(zoom), 0.9, 2.0);
-    for (let wx = startWorldX; wx <= endWorldX; wx += step) {
-      const sx = wx * zoom + viewport.x;
-      for (let wy = startWorldY; wy <= endWorldY; wy += step) {
-        const sy = wy * zoom + viewport.y;
-        ctx2d.beginPath();
-        ctx2d.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx2d.fill();
-      }
-    }
-  } else if (mode === 'grid') {
-    const majorStep = step * 4;
-    ctx2d.lineWidth = 1;
-    for (let wx = startWorldX; wx <= endWorldX; wx += step) {
-      const sx = Math.round(wx * zoom + viewport.x) + 0.5;
-      const isMajor = Math.abs(wx % majorStep) < 0.001;
-      ctx2d.strokeStyle = isMajor ? tc.gridMajor : tc.gridMinor;
-      ctx2d.beginPath();
