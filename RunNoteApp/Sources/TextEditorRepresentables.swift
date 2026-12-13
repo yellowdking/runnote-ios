@@ -30,8 +30,8 @@ struct MarkdownAccessoryTextView: UIViewRepresentable {
     func updateUIView(_ uiView: PasteAwareTextView, context: Context) {
         context.coordinator.parent = self
         uiView.onPasteImage = onPasteImage
-        uiView.textColor = isDark ? UIColor(red: 0.906, green: 0.937, blue: 0.918, alpha: 1) : UIColor(red: 0.137, green: 0.169, blue: 0.153, alpha: 1)
-        uiView.tintColor = isDark ? UIColor(red: 0.420, green: 0.702, blue: 0.608, alpha: 1) : UIColor(red: 0.294, green: 0.545, blue: 0.471, alpha: 1)
+        uiView.textColor = UIColor(red: 0.086, green: 0.165, blue: 0.180, alpha: 1) // #162A2E
+        uiView.tintColor = UIColor(red: 0.180, green: 0.545, blue: 0.541, alpha: 1) // #2E8B8A
         // Preserve active IME composition (`markedTextRange`) so external state refreshes never drop Pinyin input
         guard uiView.markedTextRange == nil else { return }
         if uiView.text != text {
@@ -77,10 +77,11 @@ struct MarkdownAccessoryTextView: UIViewRepresentable {
 
         func buildFormattingAccessory(for tv: UITextView) -> UIView {
             self.textView = tv
-            let bar = UIScrollView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
+            let initWidth = max(320, tv.window?.bounds.width ?? min(RunNoteAdaptiveLayout.maxReadingWidth, UIScreen.main.bounds.width))
+            let bar = UIScrollView(frame: CGRect(x: 0, y: 0, width: initWidth, height: 44))
             bar.autoresizingMask = [.flexibleWidth]
             bar.showsHorizontalScrollIndicator = false
-            bar.backgroundColor = UIColor.secondarySystemBackground
+            bar.backgroundColor = UIColor(red: 0.820, green: 0.867, blue: 0.871, alpha: 1) // #D1DDDE
 
             let stack = UIStackView()
             stack.axis = .horizontal
@@ -215,12 +216,8 @@ struct InlineSegmentTextView: UIViewRepresentable {
     func updateUIView(_ uiView: SegmentPasteTextView, context: Context) {
         context.coordinator.parent = self
         uiView.onPasteImage = onPasteImage
-        uiView.textColor = isDark
-            ? UIColor(red: 0.906, green: 0.937, blue: 0.918, alpha: 1)
-            : UIColor(red: 0.137, green: 0.169, blue: 0.153, alpha: 1)
-        uiView.tintColor = isDark
-            ? UIColor(red: 0.420, green: 0.702, blue: 0.608, alpha: 1)
-            : UIColor(red: 0.294, green: 0.545, blue: 0.471, alpha: 1)
+        uiView.textColor = UIColor(red: 0.086, green: 0.165, blue: 0.180, alpha: 1) // #162A2E
+        uiView.tintColor = UIColor(red: 0.180, green: 0.545, blue: 0.541, alpha: 1) // #2E8B8A
         if uiView.markedTextRange == nil && uiView.text != text {
             let sel = uiView.selectedRange
             uiView.text = text
@@ -235,7 +232,8 @@ struct InlineSegmentTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SegmentPasteTextView, context: Context) -> CGSize {
-        let fallbackW = max(120, UIScreen.main.bounds.width - 36)
+        let screenFallback = min(RunNoteAdaptiveLayout.maxReadingWidth, max(120, UIScreen.main.bounds.width - 36))
+        let fallbackW = uiView.bounds.width > 40 ? uiView.bounds.width : screenFallback
         let targetW = max(80, proposal.width ?? fallbackW)
         uiView.applyExclusionRect(exclusionRect, referenceWidth: targetW, invalidateSize: false)
         let fitted = uiView.sizeThatFits(CGSize(width: targetW, height: .greatestFiniteMagnitude))
@@ -393,9 +391,7 @@ struct InlineSegmentTextView: UIViewRepresentable {
 
         func updatePlaceholder(text: String, isDark: Bool) {
             placeholderLabel.text = text
-            placeholderLabel.textColor = isDark
-                ? UIColor(white: 1.0, alpha: 0.34)
-                : UIColor(white: 0.0, alpha: 0.32)
+            placeholderLabel.textColor = UIColor(red: 0.408, green: 0.510, blue: 0.529, alpha: 0.72) // #688287
             placeholderLabel.isHidden = text.isEmpty || !(self.text ?? "").isEmpty
         }
 
@@ -445,10 +441,11 @@ struct InlineSegmentTextView: UIViewRepresentable {
 
         func buildFormattingAccessory(for tv: SegmentPasteTextView) -> UIView {
             self.textView = tv
-            let bar = UIScrollView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
+            let initWidth = max(320, tv.window?.bounds.width ?? min(RunNoteAdaptiveLayout.maxReadingWidth, UIScreen.main.bounds.width))
+            let bar = UIScrollView(frame: CGRect(x: 0, y: 0, width: initWidth, height: 44))
             bar.autoresizingMask = [.flexibleWidth]
             bar.showsHorizontalScrollIndicator = false
-            bar.backgroundColor = UIColor.secondarySystemBackground
+            bar.backgroundColor = UIColor(red: 0.820, green: 0.867, blue: 0.871, alpha: 1) // #D1DDDE
 
             let stack = UIStackView()
             stack.axis = .horizontal

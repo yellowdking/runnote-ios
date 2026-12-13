@@ -33,6 +33,43 @@ public enum ImageTranscoder {
         return false
     }
 
+    public static func sniffMimeAndExt(bytes: Data, declaredMime: String = "") -> (mime: String, ext: String) {
+        if bytes.count >= 6 {
+            let b = [UInt8](bytes.prefix(6))
+            // GIF87a / GIF89a
+            if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38
+                && (b[4] == 0x37 || b[4] == 0x39) && b[5] == 0x61 {
+                return ("image/gif", "gif")
+            }
+        }
+        if bytes.count >= 4 {
+            let b = [UInt8](bytes.prefix(4))
+            // PNG: 89 50 4E 47
+            if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 {
+                return ("image/png", "png")
+            }
+            // JPEG: FF D8 FF
+            if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+                return ("image/jpeg", "jpg")
+            }
+        }
+        if bytes.count >= 12 {
+            let b = [UInt8](bytes.prefix(12))
+            // RIFF....WEBP
+            if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
+                && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 {
+                return ("image/webp", "webp")
+            }
+        }
+        let clean = declaredMime.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if clean.contains("gif") { return ("image/gif", "gif") }
+        if clean.contains("jpeg") || clean.contains("jpg") { return ("image/jpeg", "jpg") }
+        if clean.contains("webp") { return ("image/webp", "webp") }
+        return ("image/png", "png")
+    }
+
     /// Reads oriented `(width, height)` from image header metadata without full pixel bitmap decoding.
     public static func orientedDimensions(of rawData: Data) -> (width: Int, height: Int)? {
         guard !rawData.isEmpty, !isPdfBytes(rawData) else { return nil }
@@ -272,5 +309,75 @@ public enum ImageTranscoder {
         default:
             break
         }
+    }
+}
+
+// MARK: - Fullscreen Image Preview Transform Math
+
+public enum PreviewTransformMath {
+    public struct TransformState: Sendable, Equatable {
+        public var scale: Double
+        public var offsetX: Double
+        public var offsetY: Double
+
+        public init(scale: Double, offsetX: Double, offsetY: Double) {
+            self.scale = scale
+            self.offsetX = offsetX
+            self.offsetY = offsetY
+        }
+    }
+
+    public static func clampOffset(
+        rawX: Double,
+        rawY: Double,
+        targetScale: Double,
+        stageWidth: Double,
+        stageHeight: Double
+    ) -> (x: Double, y: Double) {
+        if targetScale <= 1.0 || stageWidth <= 0.0 || stageHeight <= 0.0 {
+            return (0.0, 0.0)
+        }
+        let maxX = stageWidth * (targetScale - 1.0) * 0.5
+        let maxY = stageHeight * (targetScale - 1.0) * 0.5
+        let cx = min(max(rawX, -maxX), maxX)
+        let cy = min(max(rawY, -maxY), maxY)
+        return (cx, cy)
+    }
+
+    public static func computePinchTransform(
+        currentScale: Double,
+        currentOffsetX: Double,
+        currentOffsetY: Double,
+        centroidX: Double,
+        centroidY: Double,
+        panX: Double,
+        panY: Double,
+        zoom: Double,
+        stageWidth: Double,
+        stageHeight: Double,
+        minScale: Double = 1.0,
+        maxScale: Double = 5.0
+    ) -> TransformState {
+        let safePrev = min(max(currentScale, minScale), maxScale)
+        let safeZoom = (zoom.isFinite && zoom > 0.0) ? zoom : 1.0
+        let nextScale = min(max(safePrev * safeZoom, minScale), maxScale)
+        if nextScale <= 1.01 || stageWidth <= 0.0 || stageHeight <= 0.0 {
+            return TransformState(scale: nextScale, offsetX: 0.0, offsetY: 0.0)
+        }
+        let actualZoom = nextScale / safePrev
+        let centerX = stageWidth * 0.5
+        let centerY = stageHeight * 0.5
+        let relX = centroidX - centerX - currentOffsetX
+        let relY = centroidY - centerY - currentOffsetY
+        let rawX = currentOffsetX + panX - relX * (actualZoom - 1.0)
+        let rawY = currentOffsetY + panY - relY * (actualZoom - 1.0)
+        let clamped = clampOffset(
+            rawX: rawX,
+            rawY: rawY,
+            targetScale: nextScale,
+            stageWidth: stageWidth,
+            stageHeight: stageHeight
+        )
+        return TransformState(scale: nextScale, offsetX: clamped.x, offsetY: clamped.y)
     }
 }

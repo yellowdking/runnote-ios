@@ -147,6 +147,7 @@ struct InlineDocAttachmentCard: View {
 
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showModal: Bool = false
     @State private var startInEdit: Bool = false
     @State private var shareItem: DocShareItem?
@@ -466,6 +467,7 @@ struct DocPreviewAndEditSheet: View {
 
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var activeDoc: DocAttachmentData
     @State private var loading: Bool = true
     @State private var loadError: String?
@@ -718,6 +720,7 @@ struct DocPreviewAndEditSheet: View {
                         .strokeBorder(palette.borderSubtle, lineWidth: 1)
                 )
                 .onChange(of: draftText) { _ in viewModel.recordUserActivity() }
+                .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxReadingWidth, isRegular: horizontalSizeClass == .regular)
         } else {
             wordPreviewScroll(blocks: p.blocks)
         }
@@ -743,6 +746,7 @@ struct DocPreviewAndEditSheet: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(palette.borderSubtle, lineWidth: 1)
             )
+            .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxReadingWidth, isRegular: horizontalSizeClass == .regular)
         }
     }
 

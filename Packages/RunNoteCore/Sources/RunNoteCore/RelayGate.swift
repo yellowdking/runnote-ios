@@ -66,12 +66,12 @@ public enum RelayGate {
         case modeOffline:
             return "本地离线"
         case modeBuiltinCn:
-            return "真·官方中继"
+            return "官方默认中继"
         case modeCustom:
             let cleanEndpoint = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-            return cleanEndpoint.isEmpty ? "未配置自定义中继" : "自定义中继"
+            return cleanEndpoint.isEmpty ? "未配置中继" : "自定义中继"
         default:
-            return "官方中继"
+            return "未配置中继"
         }
     }
 }

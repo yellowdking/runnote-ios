@@ -45,11 +45,11 @@ public struct PdfInlineAnnotatorSheet: View {
     @State private var basePanOffset: CGSize = .zero
 
     private let penHexes: [String] = [
-        "#D94B4B",
-        "#E08A2E",
-        "#4B8B78",
-        "#3B7DD8",
-        "#232B27",
+        "#C6585A",
+        "#C4884E",
+        "#2E8B8A",
+        "#387CA6",
+        "#162A2E",
     ]
 
     private let highlighterHexes: [String] = [

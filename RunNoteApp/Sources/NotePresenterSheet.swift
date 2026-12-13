@@ -33,11 +33,11 @@ public struct NotePresenterSheet: View {
     @State private var previewAssetId: String?
 
     private let penColors: [Color] = [
-        Color(red: 0.851, green: 0.294, blue: 0.294),
-        Color(red: 0.878, green: 0.541, blue: 0.180),
-        Color(red: 0.294, green: 0.545, blue: 0.471),
-        Color(red: 0.231, green: 0.490, blue: 0.847),
-        Color(red: 0.137, green: 0.169, blue: 0.153),
+        Color(red: 0.776, green: 0.345, blue: 0.353), // #C6585A
+        Color(red: 0.769, green: 0.533, blue: 0.306), // #C4884E
+        Color(red: 0.180, green: 0.545, blue: 0.541), // #2E8B8A
+        Color(red: 0.220, green: 0.486, blue: 0.651), // #387CA6
+        Color(red: 0.086, green: 0.165, blue: 0.180), // #162A2E
     ]
 
     public init(note: Note) {
@@ -86,7 +86,7 @@ public struct NotePresenterSheet: View {
                     WebCanvasView(
                         controller: canvasController,
                         vault: viewModel.vault,
-                        theme: viewModel.config.theme
+                        theme: "light"
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(palette.bgSurface)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency pure-Python generator for RunNote iOS `Assets.xcassets` (1024x1024 AppIcon + AccentColor)."""
+"""Zero-dependency pure-Python generator for RunNote iOS `Assets.xcassets` (1024x1024 Glacial-Jade AppIcon + AccentColor)."""
 
 from __future__ import annotations
 
@@ -22,14 +22,6 @@ def _encode_rgb_png(width: int, height: int, rows: list[bytes]) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
 
 
-def _sd_rounded_box(px: float, py: float, cx: float, cy: float, hw: float, hh: float, r: float) -> float:
-    dx = abs(px - cx) - (hw - r)
-    dy = abs(py - cy) - (hh - r)
-    out_d = math.hypot(max(dx, 0.0), max(dy, 0.0))
-    in_d = min(max(dx, dy), 0.0)
-    return out_d + in_d - r
-
-
 def _sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
     vx, vy = bx - ax, by - ay
     wx, wy = px - ax, py - ay
@@ -40,7 +32,39 @@ def _sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float
     return math.hypot(px - proj_x, py - proj_y)
 
 
-def _smooth_alpha(sd: float, aa: float = 1.6) -> float:
+def _sample_qbez(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    segments: int = 48,
+) -> list[tuple[float, float, float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(segments + 1):
+        t = i / float(segments)
+        mt = 1.0 - t
+        pts.append(
+            (
+                mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
+                mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
+            )
+        )
+    return [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(segments)]
+
+
+def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _smooth_alpha(sd: float, aa: float = 1.5) -> float:
     if sd <= -aa:
         return 1.0
     if sd >= aa:
@@ -59,62 +83,91 @@ def _blend(bg: tuple[float, float, float], fg: tuple[float, float, float], alpha
 
 
 def render_app_icon_png(size: int = 1024) -> bytes:
-    """Render a crisp celadon-jade & warm-porcelain 1024x1024 icon (< 35 KB PNG via quantized smooth gradient)."""
-    porcelain = (252.0, 251.0, 248.0)   # #FCFBF8
-    jade_line = (75.0, 139.0, 120.0)    # #4B8B78
-    amber_dot = (200.0, 138.0, 82.0)    # #C88A52
+    """Render a crisp 1024x1024 Glacial-Jade monogram icon matching Desktop & Android v4.9.x."""
+    scale = float(size) / 108.0
+    lx, rx = 44.5 * scale, 63.5 * scale
+    ty, by = 26.5 * scale, 81.5 * scale
+    hx0, hx1, hy = 27.5 * scale, 80.5 * scale, 54.0 * scale
+    c1 = (73.8 * scale, 38.8 * scale)
+    c2 = (34.2 * scale, 69.2 * scale)
+    stroke_r = 2.7 * scale
+    shadow_dy = 1.6 * scale
 
+    top_curve_segs = _sample_qbez((rx, ty), c1, (hx1, hy), segments=40)
+    bot_curve_segs = _sample_qbez((hx0, hy), c2, (lx, by), segments=40)
+    all_segs: list[tuple[float, float, float, float]] = [
+        (lx, ty, lx, by),
+        (rx, ty, rx, by),
+        (hx0, hy, hx1, hy),
+        *top_curve_segs,
+        *bot_curve_segs,
+    ]
+    top_wing_poly = [(s[0], s[1]) for s in top_curve_segs] + [(hx1, hy), (rx, hy)]
+    bot_wing_poly = [(s[0], s[1]) for s in bot_curve_segs] + [(lx, by), (lx, hy)]
+
+    min_x = hx0 - stroke_r - 12.0
+    max_x = hx1 + stroke_r + 12.0
+    min_y = ty - stroke_r - 12.0
+    max_y = by + stroke_r + shadow_dy + 12.0
+
+    wing_top_col = (230.0, 253.0, 253.0)
+    wing_bot_col = (208.0, 248.0, 250.0)
+    shadow_col = (7.0, 30.0, 36.0)
+    stroke_col = (244.0, 254.0, 254.0)
+
+    inv_s = 1.0 / float(size)
     rows: list[bytes] = []
-    inv_n = 1.0 / float(size - 1)
 
     for y in range(size):
-        ty = y * inv_n
-        row = bytearray(size * 3)
-        # Quantize background slightly to 2-level steps so 1024x1024 PNG compresses cleanly under 30 KB
-        bg_top = (82.0, 150.0, 130.0)
-        bg_bot = (54.0, 108.0, 92.0)
-        base_r = round(bg_top[0] * (1.0 - ty) + bg_bot[0] * ty)
-        base_g = round(bg_top[1] * (1.0 - ty) + bg_bot[1] * ty)
-        base_b = round(bg_top[2] * (1.0 - ty) + bg_bot[2] * ty)
-        bg_col = (float(base_r), float(base_g), float(base_b))
-
         fy = float(y)
-        # Fast Y-bounds check: outside central motif [200..824], entire scanline is pure celadon background!
-        if fy < 196.0 or fy > 828.0:
-            unit = bytes((base_r, base_g, base_b))
-            rows.append(unit * size)
-            continue
-
+        ny = fy * inv_s
+        in_y = min_y <= fy <= max_y
+        row = bytearray(size * 3)
         idx = 0
         for x in range(size):
             fx = float(x)
-            if fx < 220.0 or fx > 804.0:
-                row[idx] = base_r
-                row[idx + 1] = base_g
-                row[idx + 2] = base_b
-                idx += 3
-                continue
+            nx = fx * inv_s
 
-            col = bg_col
+            # Glacial-jade gradient: #7DD0CE -> #2E8B8A -> #154752
+            t_diag = min(1.0, max(0.0, (nx + ny * 1.08) / 2.08))
+            glow_d = math.hypot((nx - 0.28) / 0.62, (ny - 0.22) / 0.56)
+            glow = max(0.0, 1.0 - glow_d) ** 1.9
 
-            # Soft Porcelain Notebook Card (centered at 512, 512, half-size 256 x 284, corner radius 88)
-            sd_card = _sd_rounded_box(fx, fy, 512.0, 512.0, 256.0, 284.0, 88.0)
-            a_card = _smooth_alpha(sd_card)
-            if a_card > 0.0:
-                col = _blend(col, porcelain, a_card)
+            r_bg = 96.0 * (1.0 - t_diag) + 21.0 * t_diag + 34.0 * glow
+            g_bg = 192.0 * (1.0 - t_diag) + 76.0 * t_diag + 32.0 * glow
+            b_bg = 190.0 * (1.0 - t_diag) + 86.0 * t_diag + 30.0 * glow
 
-                # Three minimalist rounded celadon note lines inside the card
-                for ly, x_end in ((412.0, 636.0), (512.0, 636.0), (612.0, 548.0)):
-                    sd_line = _sd_segment(fx, fy, 376.0, ly, x_end, ly) - 21.0
-                    a_line = _smooth_alpha(sd_line)
-                    if a_line > 0.0:
-                        col = _blend(col, jade_line, a_line)
+            sheen_base = max(0.0, 1.0 - (nx + ny * 0.85) / 1.15)
+            sheen = (sheen_base ** 2.4) * 0.14
+            r_bg = r_bg * (1.0 - sheen) + 230.0 * sheen
+            g_bg = g_bg * (1.0 - sheen) + 252.0 * sheen
+            b_bg = b_bg * (1.0 - sheen) + 252.0 * sheen
+            col = (r_bg, g_bg, b_bg)
 
-                # Warm amber seal accent dot at bottom-right of third line
-                sd_dot = math.hypot(fx - 618.0, fy - 612.0) - 24.0
-                a_dot = _smooth_alpha(sd_dot)
-                if a_dot > 0.0:
-                    col = _blend(col, amber_dot, a_dot)
+            if in_y and min_x <= fx <= max_x:
+                if rx <= fx <= hx1 and ty <= fy <= hy and _point_in_polygon(fx, fy, top_wing_poly):
+                    col = _blend(col, wing_top_col, 0.28)
+                elif hx0 <= fx <= lx and hy <= fy <= by and _point_in_polygon(fx, fy, bot_wing_poly):
+                    col = _blend(col, wing_bot_col, 0.22)
+
+                min_d = 1e9
+                min_sh_d = 1e9
+                sh_fy = fy - shadow_dy
+                for ax, ay, bx, by_seg in all_segs:
+                    d = _sd_segment(fx, fy, ax, ay, bx, by_seg)
+                    if d < min_d:
+                        min_d = d
+                    ds = _sd_segment(fx, sh_fy, ax, ay, bx, by_seg)
+                    if ds < min_sh_d:
+                        min_sh_d = ds
+
+                sh_alpha = _smooth_alpha(min_sh_d - (stroke_r + 1.8), aa=6.0) * 0.26
+                if sh_alpha > 0.0:
+                    col = _blend(col, shadow_col, sh_alpha)
+
+                st_alpha = _smooth_alpha(min_d - stroke_r, aa=1.5)
+                if st_alpha > 0.0:
+                    col = _blend(col, stroke_col, st_alpha)
 
             row[idx] = max(0, min(255, int(col[0] + 0.5)))
             row[idx + 1] = max(0, min(255, int(col[1] + 0.5)))
@@ -140,15 +193,7 @@ def generate_assets(assets_dir: Path) -> Path:
             {
                 "color": {
                     "color-space": "srgb",
-                    "components": {"alpha": "1.000", "blue": "0.471", "green": "0.545", "red": "0.294"},
-                },
-                "idiom": "universal",
-            },
-            {
-                "appearances": [{"appearance": "luminosity", "value": "dark"}],
-                "color": {
-                    "color-space": "srgb",
-                    "components": {"alpha": "1.000", "blue": "0.608", "green": "0.702", "red": "0.420"},
+                    "components": {"alpha": "1.000", "blue": "0.541", "green": "0.545", "red": "0.180"},
                 },
                 "idiom": "universal",
             },

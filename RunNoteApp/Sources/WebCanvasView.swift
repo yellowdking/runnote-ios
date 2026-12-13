@@ -362,9 +362,7 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
         switch action {
         case "bridgeReady":
             bridgeReady = true
-            if let vm = viewModel {
-                currentTheme = vm.config.theme
-            }
+            currentTheme = "light"
             mountNoteIfReady()
             return ["ok": true]
 
@@ -618,7 +616,7 @@ public struct WebCanvasEditorScreen: View {
             WebCanvasView(
                 controller: controller,
                 vault: viewModel.vault,
-                theme: viewModel.config.theme
+                theme: "light"
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.bgSurface)

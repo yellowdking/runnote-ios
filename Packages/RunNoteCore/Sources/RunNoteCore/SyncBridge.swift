@@ -526,7 +526,7 @@ public final class SyncBridge: @unchecked Sendable {
                 deviceId: "",
                 deviceCount: 0,
                 configured: false,
-                statusText: "官方中继"
+                statusText: "未配置中继"
             )
         }
         let customSet = !cfg.customUri.isEmpty
@@ -563,7 +563,7 @@ public final class SyncBridge: @unchecked Sendable {
         do {
             try await keyStore.setRelayMode(mode: .builtin, customUri: "", deviceLabel: deviceLabel)
             await invalidateCachedClient()
-            return RelayPingResult(ok: true, latencyMs: 0, statusText: "官方中继")
+            return RelayPingResult(ok: true, latencyMs: 0, statusText: "未配置中继")
         } catch {
             let mapped = Self.mapError(error, fallback: "切换默认中继失败")
             return RelayPingResult(ok: false, error: mapped.message)

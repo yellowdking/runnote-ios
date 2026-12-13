@@ -27,6 +27,7 @@ public struct SettingsSheet: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     // Password state
     @State private var currentPassword: String = ""
@@ -39,11 +40,12 @@ public struct SettingsSheet: View {
 
     // Sync Relay state
     @State private var relayStatus: SyncBridge.RelayStatus?
-    @State private var relayChoice: String = RelayGate.modeBuiltin
+    @State private var relayMode: SyncBridge.RelayMode = .builtin
     @State private var deviceLabelDraft: String = SyncBridge.defaultDeviceLabel
     @State private var customRelayUriDraft: String = ""
     @State private var relayPingText: String = ""
     @State private var relayPingOk: Bool?
+    @State private var relayBusy: Bool = false
 
     // Backup export / import & local snapshots
     @State private var exportDocument: BackupArchiveDocument?
@@ -64,7 +66,6 @@ public struct SettingsSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    appearanceCard
                     securityCard
                     ocrCard
                     syncRelayCard
@@ -72,6 +73,7 @@ public struct SettingsSheet: View {
                     backupCard
                 }
                 .padding(16)
+                .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxFormWidth, isRegular: horizontalSizeClass == .regular)
             }
             .background(palette.bgApp.ignoresSafeArea())
             .navigationTitle("设置")
@@ -150,19 +152,6 @@ public struct SettingsSheet: View {
     }
 
     // MARK: - Sections
-
-    private var appearanceCard: some View {
-        settingsCard(title: "外观") {
-            PillSegmentedControl(
-                options: [("light", "羊脂浅色"), ("dark", "墨玉深色")],
-                selectedKey: viewModel.config.theme
-            ) { nextTheme in
-                if let updated = try? viewModel.vault.saveConfig({ $0.theme = nextTheme }) {
-                    viewModel.config = updated
-                }
-            }
-        }
-    }
 
     private var securityCard: some View {
         settingsCard(title: isProtected ? "修改密码" : "设置密码") {
@@ -269,82 +258,36 @@ public struct SettingsSheet: View {
     }
 
     private var syncRelayCard: some View {
-        let savedRelayMode = relayStatus?.mode.rawValue ?? RelayGate.modeBuiltin
-        let isCustomSaved = relayStatus?.mode == .custom
-        let isCnSaved = relayStatus?.mode == .builtinCn
-        let defaultBuiltinLabel = RelayGate.statusLabel(mode: isCnSaved ? RelayGate.modeBuiltinCn : RelayGate.modeBuiltin)
-        let computedStatusText = !relayPingText.isEmpty
-            ? relayPingText
-            : (relayChoice == RelayGate.modeBuiltin ? defaultBuiltinLabel : (isCustomSaved ? "自定义中继" : "未配置"))
-
-        return settingsCard(title: "同步中继") {
-            RelayServiceSectionView(
-                selectedChoice: $relayChoice,
-                savedMode: savedRelayMode,
-                statusText: computedStatusText,
+        settingsCard(title: "多端同步") {
+            SyncRelayConfigCard(
+                mode: relayMode,
+                customUriSet: relayStatus?.customUriSet ?? false,
+                deviceLabel: deviceLabelDraft,
+                pingText: relayPingText,
                 pingOk: relayPingOk,
-                hostDraft: $customRelayUriDraft,
-                portBinding: nil,
-                hostPlaceholder: "粘贴中继链接",
-                saveButtonTitle: "保存中继",
-                deployCommandTitle: "部署命令",
-                deployCommand: SyncBridge.relayDeployCommand,
-                onCopyDeployCommand: {
-                    UIPasteboard.general.string = SyncBridge.relayDeployCommand
-                    viewModel.showToast("已复制")
+                busy: relayBusy,
+                customUriDraft: $customRelayUriDraft,
+                onTestClick: { draftUri in
+                    pingSyncRelayAction(draftUri: draftUri)
                 },
-                onSelectBuiltin: {
-                    selectBuiltinSyncRelayAction()
+                onSaveCustomRelay: { rawUri in
+                    saveCustomSyncRelayAction(rawUri: rawUri)
                 },
-                onSelectCustom: {
-                    relayPingText = ""
-                    relayPingOk = nil
+                onClearRelay: {
+                    clearSyncRelayAction()
                 },
-                onResetCnToDefault: {
-                    restoreDefaultSyncRelayAction()
-                },
-                onUnlockCnPasscode: { pass in
+                onUnlockCnRelay: { pass in
                     unlockSyncCnPasscodeAction(pass)
                 },
                 onInvalidPasscode: {
                     viewModel.showToast("口令错误")
                 },
-                onPing: {
-                    pingSyncRelayAction()
+                onSaveDeviceLabel: { newLabel in
+                    saveDeviceLabelAction(newLabel)
                 },
-                onSaveCustom: {
-                    saveCustomSyncRelayAction()
-                },
-                onRestoreDefault: {
-                    restoreDefaultSyncRelayAction()
-                },
-                middleContent: {
-                    HStack(spacing: 8) {
-                        TextField("本机名称", text: $deviceLabelDraft)
-                            .textFieldStyle(.plain)
-                            .modifier(RunInputBoxModifier())
-
-                        Button {
-                            let clean = deviceLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else {
-                                viewModel.showToast("请输入本机名称")
-                                return
-                            }
-                            Task {
-                                let saved = await viewModel.syncBridge.setDeviceLabel(clean)
-                                deviceLabelDraft = saved
-                                relayStatus = await viewModel.syncBridge.getRelayStatus()
-                                viewModel.showToast("已保存")
-                            }
-                        } label: {
-                            Text("保存")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(palette.onAccent)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(palette.accent, in: Capsule())
-                        }
-                    }
+                onCopyDeployCmd: {
+                    UIPasteboard.general.string = SyncBridge.relayDeployCommand
+                    viewModel.showToast("已复制命令")
                 }
             )
         }
@@ -476,7 +419,7 @@ public struct SettingsSheet: View {
                 }
 
                 Button {
-                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "4.9.2")
+                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "4.9.3")
                     viewModel.showToast("已复制诊断信息")
                 } label: {
                     Text("导出诊断")
@@ -502,7 +445,7 @@ public struct SettingsSheet: View {
         Task {
             let st = await viewModel.syncBridge.getRelayStatus()
             relayStatus = st
-            relayChoice = st.mode == .custom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+            relayMode = st.mode
             deviceLabelDraft = st.deviceLabel
         }
     }
@@ -560,99 +503,93 @@ public struct SettingsSheet: View {
 
     // MARK: - Sync Relay Actions
 
-    private func selectBuiltinSyncRelayAction() {
-        relayPingText = ""
-        relayPingOk = nil
-        if relayStatus?.mode == .custom {
-            restoreDefaultSyncRelayAction()
-        }
-    }
-
-    private func restoreDefaultSyncRelayAction() {
+    private func clearSyncRelayAction() {
+        let wasCn = relayStatus?.mode == .builtinCn
         Task {
-            _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
-            relayStatus = await viewModel.syncBridge.getRelayStatus()
-            relayChoice = RelayGate.modeBuiltin
+            relayBusy = true
             relayPingOk = nil
+            _ = await viewModel.syncBridge.useDefaultRelay(deviceLabel: deviceLabelDraft)
+            let st = await viewModel.syncBridge.getRelayStatus()
+            relayStatus = st
+            relayMode = st.mode
+            relayBusy = false
             relayPingText = ""
-            viewModel.showToast("已切换为官方中继")
+            viewModel.showToast(wasCn ? "已取消官方默认中继" : "已清除中继配置")
         }
     }
 
     private func unlockSyncCnPasscodeAction(_ pass: String) {
         Task {
+            relayBusy = true
             let res = await viewModel.syncBridge.useCnBuiltinRelay(passcode: pass, deviceLabel: deviceLabelDraft)
             let st = await viewModel.syncBridge.getRelayStatus()
             relayStatus = st
-            relayChoice = st.mode == .custom ? RelayGate.modeCustom : RelayGate.modeBuiltin
+            relayMode = st.mode
+            relayBusy = false
             if res.ok || st.mode == .builtinCn {
-                relayPingOk = res.ok
-                relayPingText = ""
-                viewModel.showToast("已切换为真·官方中继")
+                relayPingOk = res.ok ? true : nil
+                relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : ""
+                viewModel.showToast("已切换为官方默认中继")
             } else {
                 viewModel.showToast(res.error.isEmpty ? "口令错误" : res.error)
             }
         }
     }
 
-    private func pingSyncRelayAction() {
-        let isCustomSaved = relayStatus?.mode == .custom
+    private func pingSyncRelayAction(draftUri: String?) {
         Task {
-            if relayChoice == RelayGate.modeCustom {
-                let draftUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !draftUri.isEmpty {
-                    relayPingText = "测试中…"
-                    let res = await viewModel.syncBridge.pingRelayDraft(rawUri: draftUri)
-                    relayPingOk = res.ok
-                    relayPingText = res.ok
-                        ? (res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText)
-                        : (res.error.isEmpty ? "连接失败" : res.error)
-                    return
-                } else if !isCustomSaved {
-                    relayPingOk = false
-                    relayPingText = "请粘贴中继链接"
-                    return
-                }
-            }
+            relayBusy = true
             relayPingText = "测试中…"
-            let res = await viewModel.syncBridge.ping()
-            relayPingOk = res.ok
-            if res.ok {
-                let base = res.statusText.isEmpty ? "已连通 \(res.latencyMs)ms" : res.statusText
-                relayPingText = (relayStatus?.mode == .builtinCn && relayChoice == RelayGate.modeBuiltin)
-                    ? "真·官方中继 · \(base)"
-                    : base
-            } else {
-                relayPingText = res.error.isEmpty ? "连接失败" : res.error
+            if let draftUri = draftUri?.trimmingCharacters(in: .whitespacesAndNewlines), !draftUri.isEmpty {
+                let res = await viewModel.syncBridge.pingRelayDraft(rawUri: draftUri)
+                relayBusy = false
+                relayPingOk = res.ok
+                relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : (res.error.isEmpty ? "连接失败" : res.error)
+                return
             }
+            let res = await viewModel.syncBridge.ping()
+            relayBusy = false
+            relayPingOk = res.ok
+            relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : (res.error.isEmpty ? "连接失败" : res.error)
         }
     }
 
-    private func saveCustomSyncRelayAction() {
-        let isCustomSaved = relayStatus?.mode == .custom
+    private func saveCustomSyncRelayAction(rawUri: String) {
+        let cleanUri = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUri.isEmpty else {
+            viewModel.showToast("请粘贴中继链接")
+            return
+        }
         Task {
-            let cleanUri = customRelayUriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleanUri.isEmpty && isCustomSaved {
-                await viewModel.syncBridge.setDeviceLabel(deviceLabelDraft)
-                relayStatus = await viewModel.syncBridge.getRelayStatus()
-                viewModel.showToast("已保存")
-                return
-            }
-            guard !cleanUri.isEmpty else {
-                viewModel.showToast("请粘贴中继链接")
-                return
-            }
+            relayBusy = true
             let res = await viewModel.syncBridge.configureCustomRelay(
                 rawUri: cleanUri,
                 deviceLabel: deviceLabelDraft
             )
+            let st = await viewModel.syncBridge.getRelayStatus()
+            relayStatus = st
+            relayMode = st.mode
+            relayBusy = false
             relayPingOk = res.ok
             relayPingText = res.ok ? "已连通 \(res.latencyMs)ms" : (res.error.isEmpty ? "配置失败" : res.error)
-            relayStatus = await viewModel.syncBridge.getRelayStatus()
             if res.ok {
                 customRelayUriDraft = ""
                 viewModel.showToast("已保存自定义中继")
             }
+        }
+    }
+
+    private func saveDeviceLabelAction(_ newLabel: String) {
+        deviceLabelDraft = newLabel
+        Task {
+            relayBusy = true
+            let saved = await viewModel.syncBridge.setDeviceLabel(newLabel)
+            let st = await viewModel.syncBridge.getRelayStatus()
+            relayStatus = st
+            relayMode = st.mode
+            deviceLabelDraft = saved
+            relayBusy = false
+            viewModel.showToast("已保存")
         }
     }
 

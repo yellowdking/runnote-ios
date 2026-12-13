@@ -676,6 +676,11 @@ struct TextEmbedThumbCard: View {
                     Label("区域矫正", systemImage: "crop")
                 }
             }
+            Button {
+                saveVaultImageAssetToPhotos(assetId: assetId, vault: vault, fallbackImage: uiImage) { _ in }
+            } label: {
+                Label("保存图片", systemImage: "arrow.down.to.line")
+            }
             if let onTapDelete {
                 Divider()
                 Button(role: .destructive, action: onTapDelete) {
@@ -1395,7 +1400,8 @@ struct InlineVaultImageView: View {
 
     var body: some View {
         let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
-        let refWidth = max(240, availableWidth ?? (localMeasuredWidth > 0 ? localMeasuredWidth : (UIScreen.main.bounds.width - 36)))
+        let fallbackW = min(RunNoteAdaptiveLayout.maxReadingWidth, max(240, UIScreen.main.bounds.width - 36))
+        let refWidth = max(240, availableWidth ?? (localMeasuredWidth > 0 ? localMeasuredWidth : fallbackW))
         let effectivePct: Double = isPinching
             ? livePinchPct
             : Double(min(maxAllowed, max(20, widthPercent)))
@@ -1602,7 +1608,8 @@ struct InlineEditableImageCard: View {
 
     var body: some View {
         let maxAllowed = (wrapMode == "left" || wrapMode == "right") ? 65 : 100
-        let fullRefWidth = max(240, availableWidth ?? (UIScreen.main.bounds.width - 36))
+        let fallbackW = min(RunNoteAdaptiveLayout.maxReadingWidth, max(240, UIScreen.main.bounds.width - 36))
+        let fullRefWidth = max(240, availableWidth ?? fallbackW)
         let effectivePct: Double = isPinching
             ? livePinchPct
             : Double(min(maxAllowed, max(20, widthPercent)))
@@ -1893,6 +1900,40 @@ struct InteractiveTableEditorSheet: View {
     }
 }
 
+private func saveVaultImageAssetToPhotos(
+    assetId: String,
+    vault: VaultManager,
+    fallbackImage: UIImage?,
+    onResult: @escaping (String) -> Void
+) {
+    Task { @MainActor in
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            onResult("请在系统设置开启相册权限")
+            return
+        }
+        let fetched: (Data, String)? = await Task.detached(priority: .userInitiated) {
+            try? vault.getAssetBytes(assetId: assetId)
+        }.value
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                if let (rawBytes, declaredMime) = fetched, !rawBytes.isEmpty {
+                    let (_, ext) = ImageTranscoder.sniffMimeAndExt(bytes: rawBytes, declaredMime: declaredMime)
+                    let req = PHAssetCreationRequest.forAsset()
+                    let opts = PHAssetResourceCreationOptions()
+                    opts.originalFilename = "runnote_\(assetId.prefix(8)).\(ext)"
+                    req.addResource(with: .photo, data: rawBytes, options: opts)
+                } else if let fallbackImage {
+                    PHAssetChangeRequest.creationRequestForAsset(from: fallbackImage)
+                }
+            }
+            onResult("已保存到相册")
+        } catch {
+            onResult("保存失败")
+        }
+    }
+}
+
 struct FullscreenAssetImageViewer: View {
     let assetId: String
     let vault: VaultManager
@@ -1902,151 +1943,216 @@ struct FullscreenAssetImageViewer: View {
 
     @State private var uiImage: UIImage?
     @State private var isAnimatedGif: Bool = false
-    @State private var rawGifData: Data?
+    @State private var rawAssetBytes: Data?
+    @State private var rawAssetMime: String = ""
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
+    @State private var stageSize: CGSize = .zero
+    @State private var pendingSingleTapTask: Task<Void, Never>?
     @State private var sharePayload: ActivityShareItem?
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let currentStageSize = geo.size
+            ZStack(alignment: .topTrailing) {
+                Color(hex: 0x081418, alpha: 0.94)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        scheduleSingleTapDismiss()
+                    }
 
-            if let uiImage {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .offset(offset)
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { val in
-                                scale = min(max(0.5, lastScale * val), 4.5)
-                            }
-                            .onEnded { _ in
-                                if scale < 1.0 {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        scale = 1.0
-                                        offset = .zero
-                                    }
-                                    lastScale = 1.0
-                                    lastOffset = .zero
-                                } else {
-                                    lastScale = scale
+                if let uiImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .frame(width: currentStageSize.width, height: currentStageSize.height)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            MagnificationGesture()
+                                .onChanged { val in
+                                    cancelPendingSingleTap()
+                                    let next = min(max(0.5, lastScale * val), 5.0)
+                                    scale = next
+                                    let clamped = PreviewTransformMath.clampOffset(
+                                        rawX: Double(lastOffset.width),
+                                        rawY: Double(lastOffset.height),
+                                        targetScale: Double(next),
+                                        stageWidth: Double(currentStageSize.width),
+                                        stageHeight: Double(currentStageSize.height)
+                                    )
+                                    offset = CGSize(width: clamped.x, height: clamped.y)
+                                }
+                                .onEnded { _ in
                                     if scale <= 1.02 {
                                         withAnimation(.easeOut(duration: 0.16)) {
+                                            scale = 1.0
                                             offset = .zero
                                         }
+                                        lastScale = 1.0
                                         lastOffset = .zero
+                                    } else {
+                                        let clamped = PreviewTransformMath.clampOffset(
+                                            rawX: Double(offset.width),
+                                            rawY: Double(offset.height),
+                                            targetScale: Double(scale),
+                                            stageWidth: Double(currentStageSize.width),
+                                            stageHeight: Double(currentStageSize.height)
+                                        )
+                                        withAnimation(.easeOut(duration: 0.16)) {
+                                            offset = CGSize(width: clamped.x, height: clamped.y)
+                                        }
+                                        lastScale = scale
+                                        lastOffset = CGSize(width: clamped.x, height: clamped.y)
                                     }
                                 }
-                            }
-                    )
-                    .simultaneousGesture(
-                        DragGesture()
-                            .onChanged { value in
-                                guard scale > 1.02 else { return }
-                                offset = CGSize(
-                                    width: lastOffset.width + value.translation.width,
-                                    height: lastOffset.height + value.translation.height
-                                )
-                            }
-                            .onEnded { _ in
-                                lastOffset = offset
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            if scale > 1.1 {
-                                scale = 1.0
-                                lastScale = 1.0
-                                offset = .zero
-                                lastOffset = .zero
-                            } else {
-                                scale = 2.4
-                                lastScale = 2.4
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+                        )
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    guard scale > 1.02 else { return }
+                                    cancelPendingSingleTap()
+                                    let clamped = PreviewTransformMath.clampOffset(
+                                        rawX: Double(lastOffset.width + value.translation.width),
+                                        rawY: Double(lastOffset.height + value.translation.height),
+                                        targetScale: Double(scale),
+                                        stageWidth: Double(currentStageSize.width),
+                                        stageHeight: Double(currentStageSize.height)
+                                    )
+                                    offset = CGSize(width: clamped.x, height: clamped.y)
+                                }
+                                .onEnded { _ in
+                                    lastOffset = offset
+                                }
+                        )
+                        .simultaneousGesture(
+                            TapGesture(count: 2)
+                                .onEnded {
+                                    cancelPendingSingleTap()
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        if scale > 1.08 {
+                                            scale = 1.0
+                                            lastScale = 1.0
+                                            offset = .zero
+                                            lastOffset = .zero
+                                        } else {
+                                            scale = 2.4
+                                            lastScale = 2.4
+                                            offset = .zero
+                                            lastOffset = .zero
+                                        }
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            TapGesture(count: 1)
+                                .onEnded {
+                                    scheduleSingleTapDismiss()
+                                }
+                        )
+                }
 
-            HStack(spacing: 10) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(.white.opacity(0.18), in: Circle())
-                }
-                Spacer()
                 if let uiImage {
-                    if let onRequestRectify, !isAnimatedGif {
-                        Button {
-                            dismiss()
-                            onRequestRectify()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "crop")
-                                Text("区域矫正")
+                    HStack(spacing: 6) {
+                        if let onRequestRectify, !isAnimatedGif {
+                            Button {
+                                cancelPendingSingleTap()
+                                dismiss()
+                                onRequestRectify()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "crop")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("区域矫正")
+                                        .font(.system(size: 13, weight: .medium))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .frame(height: 36)
                             }
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(.white.opacity(0.18), in: Capsule())
+                            .buttonStyle(.plain)
                         }
-                    }
-                    Button {
-                        saveImageToPhotos(fallbackImage: uiImage)
-                    } label: {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.white.opacity(0.18), in: Circle())
-                    }
-                    Button {
-                        if isAnimatedGif, let gifBytes = rawGifData {
-                            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_\(assetId.prefix(8)).gif")
-                            try? gifBytes.write(to: tmp, options: .atomic)
-                            sharePayload = ActivityShareItem(items: [tmp])
-                        } else {
-                            sharePayload = ActivityShareItem(items: [uiImage])
+                        Button {
+                            cancelPendingSingleTap()
+                            saveImageToPhotos(fallbackImage: uiImage)
+                        } label: {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
                         }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.white.opacity(0.18), in: Circle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("下载")
+
+                        Button {
+                            cancelPendingSingleTap()
+                            shareCurrentMedia(fallbackImage: uiImage)
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("分享")
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color(hex: 0x10252A, alpha: 0.74), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color(hex: 0x9EE4E4, alpha: 0.24), lineWidth: 1)
+                    )
+                    .padding(.top, 14)
+                    .padding(.trailing, 16)
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
+            .onAppear { stageSize = currentStageSize }
+            .onChange(of: currentStageSize) { nextSize in
+                stageSize = nextSize
+                if scale > 1.02 {
+                    let clamped = PreviewTransformMath.clampOffset(
+                        rawX: Double(offset.width),
+                        rawY: Double(offset.height),
+                        targetScale: Double(scale),
+                        stageWidth: Double(nextSize.width),
+                        stageHeight: Double(nextSize.height)
+                    )
+                    offset = CGSize(width: clamped.x, height: clamped.y)
+                    lastOffset = offset
+                }
+            }
         }
         .sheet(item: $sharePayload) { payload in
             ActivityShareSheet(items: payload.items)
         }
+        .onDisappear {
+            cancelPendingSingleTap()
+        }
         .task(id: assetId) {
             let v = vault
-            let loadedPayload: DecodedVaultImagePayload? = await Task.detached(priority: .userInitiated) {
-                guard let (data, _) = try? v.getAssetBytes(assetId: assetId) else { return nil }
-                return decodeVaultImagePayload(from: data, maxPixelSize: 4096)
+            let loaded: (DecodedVaultImagePayload, String)? = await Task.detached(priority: .userInitiated) {
+                guard let (data, mime) = try? v.getAssetBytes(assetId: assetId),
+                      let payload = decodeVaultImagePayload(from: data, maxPixelSize: 4096) else {
+                    return nil
+                }
+                return (payload, mime)
             }.value
-            guard let payload = loadedPayload else {
+            guard let (payload, mime) = loaded else {
                 uiImage = nil
                 isAnimatedGif = false
-                rawGifData = nil
+                rawAssetBytes = nil
+                rawAssetMime = ""
                 return
             }
             uiImage = payload.frames.first
             isAnimatedGif = payload.isAnimatedGif
-            rawGifData = payload.isAnimatedGif ? payload.rawData : nil
+            rawAssetBytes = payload.rawData
+            rawAssetMime = mime
             guard payload.isAnimatedGif else { return }
             var fIdx = 0
             while !Task.isCancelled {
@@ -2059,32 +2165,34 @@ struct FullscreenAssetImageViewer: View {
         }
     }
 
-    private func saveImageToPhotos(fallbackImage: UIImage) {
-        let aid = assetId
-        let v = vault
-        Task { @MainActor in
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                onToast("请在系统设置开启相册权限")
+    private func cancelPendingSingleTap() {
+        pendingSingleTapTask?.cancel()
+        pendingSingleTapTask = nil
+    }
+
+    private func scheduleSingleTapDismiss() {
+        cancelPendingSingleTap()
+        pendingSingleTapTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled else { return }
+            dismiss()
+        }
+    }
+
+    private func shareCurrentMedia(fallbackImage: UIImage) {
+        if let rawBytes = rawAssetBytes, !rawBytes.isEmpty {
+            let (_, ext) = ImageTranscoder.sniffMimeAndExt(bytes: rawBytes, declaredMime: rawAssetMime)
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_\(assetId.prefix(8)).\(ext)")
+            if (try? rawBytes.write(to: tmp, options: .atomic)) != nil {
+                sharePayload = ActivityShareItem(items: [tmp])
                 return
             }
-            let rawBytes: Data? = await Task.detached(priority: .userInitiated) {
-                try? v.getAssetBytes(assetId: aid).0
-            }.value
-            do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    if let rawBytes, !rawBytes.isEmpty {
-                        let req = PHAssetCreationRequest.forAsset()
-                        req.addResource(with: .photo, data: rawBytes, options: nil)
-                    } else {
-                        PHAssetChangeRequest.creationRequestForAsset(from: fallbackImage)
-                    }
-                }
-                onToast("已保存到相册")
-            } catch {
-                onToast("保存失败")
-            }
         }
+        sharePayload = ActivityShareItem(items: [fallbackImage])
+    }
+
+    private func saveImageToPhotos(fallbackImage: UIImage) {
+        saveVaultImageAssetToPhotos(assetId: assetId, vault: vault, fallbackImage: fallbackImage, onResult: onToast)
     }
 }
 
@@ -2135,7 +2243,9 @@ struct WrappedMarkdownExclusionTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ExclusionPreviewTextView, context: Context) -> CGSize {
-        let fallbackW = max(120, UIScreen.main.bounds.width - 36)
+        let maxReading = RunNoteAdaptiveLayout.maxReadingWidth
+        let screenFallback = min(maxReading, max(120, UIScreen.main.bounds.width - 36))
+        let fallbackW = uiView.bounds.width > 40 ? uiView.bounds.width : screenFallback
         let targetW = max(80, proposal.width ?? fallbackW)
         uiView.applyExclusionRect(exclusionRect, referenceWidth: targetW, invalidateSize: false)
         let fitted = uiView.sizeThatFits(CGSize(width: targetW, height: .greatestFiniteMagnitude))
@@ -2259,18 +2369,10 @@ struct WrappedMarkdownExclusionTextView: UIViewRepresentable {
             isDark: Bool,
             accentColor: UIColor
         ) -> NSAttributedString {
-            let primaryColor = isDark
-                ? UIColor(red: 0.906, green: 0.937, blue: 0.918, alpha: 1)
-                : UIColor(red: 0.137, green: 0.169, blue: 0.153, alpha: 1)
-            let secondaryColor = isDark
-                ? UIColor(red: 0.690, green: 0.745, blue: 0.714, alpha: 1)
-                : UIColor(red: 0.365, green: 0.420, blue: 0.392, alpha: 1)
-            let codeBgColor = isDark
-                ? UIColor(white: 1.0, alpha: 0.10)
-                : UIColor(white: 0.0, alpha: 0.06)
-            let highlightBgColor = isDark
-                ? UIColor(red: 0.85, green: 0.68, blue: 0.20, alpha: 0.28)
-                : UIColor(red: 0.98, green: 0.86, blue: 0.35, alpha: 0.42)
+            let primaryColor = UIColor(red: 0.086, green: 0.165, blue: 0.180, alpha: 1) // #162A2E
+            let secondaryColor = UIColor(red: 0.255, green: 0.357, blue: 0.376, alpha: 1) // #415B60
+            let codeBgColor = UIColor(red: 0.086, green: 0.212, blue: 0.227, alpha: 0.08)
+            let highlightBgColor = UIColor(red: 0.769, green: 0.533, blue: 0.306, alpha: 0.28) // #C4884E 28%
 
             let result = NSMutableAttributedString()
             let lines = rawMarkdown.components(separatedBy: "\n")
@@ -2542,7 +2644,7 @@ struct TextMarkdownPreviewPane: View {
                         let basePct = (livePl?.isWrapped == true) ? (livePl?.widthPercent ?? wPct) : wPct
                         let activePct = livePinchPctByKey[blockKey] ?? Double(min(maxAllowed, max(20, basePct)))
                         let frac = CGFloat(min(Double(maxAllowed), max(20.0, activePct)) / 100.0)
-                        let fullW = max(240, previewWidth > 0 ? previewWidth : (UIScreen.main.bounds.width - 36))
+                        let fullW = max(240, previewWidth > 0 ? previewWidth : min(RunNoteAdaptiveLayout.maxReadingWidth, UIScreen.main.bounds.width - 36))
                         let imgW = max(72, fullW * frac)
                         let imgH = max(84, wrappedPreviewImageHeightByKey[blockKey] ?? 136)
                         let effXPct: Double? = (livePl?.isWrapped == true) ? livePl?.wrapXPct : wrapXPct

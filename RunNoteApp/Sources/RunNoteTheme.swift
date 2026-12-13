@@ -21,46 +21,25 @@ public struct RunNotePalette: Sendable, Equatable {
     public let border: Color
     public let borderSubtle: Color
 
-    public static let celadonLight = RunNotePalette(
+    public static let mistyGlacialJade = RunNotePalette(
         isDark: false,
-        bgApp: Color(hex: 0xF4F2EC),
-        bgSidebar: Color(hex: 0xECEAE2),
-        bgSurface: Color(hex: 0xFCFBF8),
-        bgSurfaceHover: Color(hex: 0xF5F3ED),
-        bgInset: Color(hex: 0xF0EFE9),
-        textPrimary: Color(hex: 0x232B27),
-        textSecondary: Color(hex: 0x5B6862),
-        textMuted: Color(hex: 0x8B9791),
-        accent: Color(hex: 0x4B8B78),
-        accentSoft: Color(hex: 0xE5F1EC),
-        onAccent: Color.white,
-        amber: Color(hex: 0xC88A52),
-        danger: Color(hex: 0xC75D57),
-        info: Color(hex: 0x4D7FA8),
-        success: Color(hex: 0x4F9473),
-        border: Color(hex: 0xE0DDD3),
-        borderSubtle: Color(hex: 0xEAE7DF)
-    )
-
-    public static let inkJadeDark = RunNotePalette(
-        isDark: true,
-        bgApp: Color(hex: 0x161B19),
-        bgSidebar: Color(hex: 0x1B221F),
-        bgSurface: Color(hex: 0x212A26),
-        bgSurfaceHover: Color(hex: 0x28332E),
-        bgInset: Color(hex: 0x181F1C),
-        textPrimary: Color(hex: 0xE7EFEA),
-        textSecondary: Color(hex: 0x9FB0A7),
-        textMuted: Color(hex: 0x6B7D74),
-        accent: Color(hex: 0x6BB39B),
-        accentSoft: Color(hex: 0x22362F),
-        onAccent: Color(hex: 0x0F1715),
-        amber: Color(hex: 0xDFA26A),
-        danger: Color(hex: 0xE07B75),
-        info: Color(hex: 0x6EA1CB),
-        success: Color(hex: 0x6BB39B),
-        border: Color(hex: 0x2D3833),
-        borderSubtle: Color(hex: 0x252F2B)
+        bgApp: Color(hex: 0xDCE5E6),
+        bgSidebar: Color(hex: 0xD1DDDE),
+        bgSurface: Color(hex: 0xE8EFEF),
+        bgSurfaceHover: Color(hex: 0xDFE9EA),
+        bgInset: Color(hex: 0xD5E1E2),
+        textPrimary: Color(hex: 0x162A2E),
+        textSecondary: Color(hex: 0x415B60),
+        textMuted: Color(hex: 0x688287),
+        accent: Color(hex: 0x2E8B8A),
+        accentSoft: Color(hex: 0xCBE4E3),
+        onAccent: Color(hex: 0xEFF7F7),
+        amber: Color(hex: 0xC4884E),
+        danger: Color(hex: 0xC6585A),
+        info: Color(hex: 0x387CA6),
+        success: Color(hex: 0x2E8E7A),
+        border: Color(hex: 0xAABEC1),
+        borderSubtle: Color(hex: 0xC0D0D2)
     )
 }
 
@@ -71,6 +50,21 @@ public enum RunNoteRadii {
     public static let card: CGFloat = 16
     public static let sheet: CGFloat = 18
     public static let modal: CGFloat = 24
+}
+
+public enum RunNoteAdaptiveLayout {
+    public static let maxReadingWidth: CGFloat = 820
+    public static let maxFormWidth: CGFloat = 640
+    public static let sidebarMinWidth: CGFloat = 280
+    public static let sidebarIdealWidth: CGFloat = 330
+    public static let sidebarMaxWidth: CGFloat = 390
+}
+
+public extension View {
+    func runAdaptiveColumn(maxWidth: CGFloat, isRegular: Bool) -> some View {
+        frame(maxWidth: isRegular ? maxWidth : .infinity)
+            .frame(maxWidth: .infinity)
+    }
 }
 
 public struct MorandiSwatch: Identifiable, Sendable {
@@ -84,14 +78,14 @@ public struct MorandiSwatch: Identifiable, Sendable {
 }
 
 public let MorandiSwatches: [MorandiSwatch] = [
-    MorandiSwatch(id: "jade", name: "青", lightHex: "#4B8B78", darkHex: "#6BB39B"),
-    MorandiSwatch(id: "blue", name: "蓝", lightHex: "#4E7FA8", darkHex: "#6FA2CC"),
-    MorandiSwatch(id: "amber", name: "琥", lightHex: "#C88A52", darkHex: "#DFA26A"),
+    MorandiSwatch(id: "ink", name: "墨", lightHex: "#162A2E", darkHex: "#E6F4F5"),
+    MorandiSwatch(id: "jade", name: "玉", lightHex: "#2E8B8A", darkHex: "#5CC6C4"),
+    MorandiSwatch(id: "blue", name: "蓝", lightHex: "#387CA6", darkHex: "#66B0DC"),
+    MorandiSwatch(id: "amber", name: "琥", lightHex: "#C4884E", darkHex: "#E0A36A"),
     MorandiSwatch(id: "rose", name: "绛", lightHex: "#C4686D", darkHex: "#DC8388"),
     MorandiSwatch(id: "plum", name: "梅", lightHex: "#8772A8", darkHex: "#A893C7"),
-    MorandiSwatch(id: "bamboo", name: "竹", lightHex: "#6C9A5E", darkHex: "#86B778"),
-    MorandiSwatch(id: "stone", name: "石", lightHex: "#8F9994", darkHex: "#9FAEA7"),
-    MorandiSwatch(id: "ink", name: "墨", lightHex: "#2B3530", darkHex: "#E7EFEA"),
+    MorandiSwatch(id: "bamboo", name: "竹", lightHex: "#549674", darkHex: "#7BC29E"),
+    MorandiSwatch(id: "stone", name: "石", lightHex: "#7B999E", darkHex: "#94B5BA"),
 ]
 
 public extension Color {
@@ -102,7 +96,7 @@ public extension Color {
         self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
     }
 
-    init(hexString: String, fallback: Color = Color(hex: 0x4B8B78)) {
+    init(hexString: String, fallback: Color = Color(hex: 0x2E8B8A)) {
         let trimmed = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
         if let named = MorandiSwatches.first(where: { $0.id == trimmed }) {
             self = Color(hexString: named.lightHex, fallback: fallback)
@@ -118,7 +112,7 @@ public extension Color {
 }
 
 private struct RunNotePaletteKey: EnvironmentKey {
-    static let defaultValue: RunNotePalette = .celadonLight
+    static let defaultValue: RunNotePalette = .mistyGlacialJade
 }
 
 public extension EnvironmentValues {
@@ -129,25 +123,104 @@ public extension EnvironmentValues {
 }
 
 public struct RunNoteThemedRoot<Content: View>: View {
-    public let theme: String
     @ViewBuilder public let content: () -> Content
 
-    public init(theme: String, @ViewBuilder content: @escaping () -> Content) {
-        self.theme = theme
+    public init(@ViewBuilder content: @escaping () -> Content) {
         self.content = content
     }
 
     public var body: some View {
-        let isDark = theme == "dark"
-        let palette = isDark ? RunNotePalette.inkJadeDark : RunNotePalette.celadonLight
+        let palette = RunNotePalette.mistyGlacialJade
         content()
             .environment(\.runPalette, palette)
-            .preferredColorScheme(isDark ? .dark : .light)
+            .preferredColorScheme(.light)
             .tint(palette.accent)
     }
 }
 
-// MARK: - Shared Minimalist UI Components
+// MARK: - Brand Mark & Shared Minimalist UI Components
+
+public struct RunNoteBrandMark: View {
+    public var tint: Color? = nil
+    public var onBadge: Bool = false
+    @Environment(\.runPalette) private var palette
+
+    public init(tint: Color? = nil, onBadge: Bool = false) {
+        self.tint = tint
+        self.onBadge = onBadge
+    }
+
+    public var body: some View {
+        let resolvedTint = tint ?? palette.accent
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let sx = w / 108.0
+            let sy = h / 108.0
+
+            if onBadge {
+                let badgeRect = CGRect(origin: .zero, size: size)
+                let badgePath = Path(roundedRect: badgeRect, cornerRadius: 24.0 * min(sx, sy), style: .continuous)
+                let gradient = Gradient(colors: [
+                    Color(hex: 0x7DD0CE),
+                    Color(hex: 0x2E8B8A),
+                    Color(hex: 0x154752),
+                ])
+                context.fill(
+                    badgePath,
+                    with: .linearGradient(gradient, startPoint: .zero, endPoint: CGPoint(x: w, y: h))
+                )
+            }
+
+            let strokeCol = onBadge ? Color(hex: 0xF4FEFE) : resolvedTint
+
+            var wingRight = Path()
+            wingRight.move(to: CGPoint(x: 63.5 * sx, y: 26.5 * sy))
+            wingRight.addQuadCurve(
+                to: CGPoint(x: 80.5 * sx, y: 54.0 * sy),
+                control: CGPoint(x: 73.8 * sx, y: 38.8 * sy)
+            )
+            wingRight.addLine(to: CGPoint(x: 63.5 * sx, y: 54.0 * sy))
+            wingRight.closeSubpath()
+            context.fill(wingRight, with: .color(strokeCol.opacity(onBadge ? 0.28 : 0.22)))
+
+            var wingLeft = Path()
+            wingLeft.move(to: CGPoint(x: 27.5 * sx, y: 54.0 * sy))
+            wingLeft.addQuadCurve(
+                to: CGPoint(x: 44.5 * sx, y: 81.5 * sy),
+                control: CGPoint(x: 34.2 * sx, y: 69.2 * sy)
+            )
+            wingLeft.addLine(to: CGPoint(x: 44.5 * sx, y: 54.0 * sy))
+            wingLeft.closeSubpath()
+            context.fill(wingLeft, with: .color(strokeCol.opacity(onBadge ? 0.22 : 0.16)))
+
+            var strokes = Path()
+            strokes.move(to: CGPoint(x: 44.5 * sx, y: 26.5 * sy))
+            strokes.addLine(to: CGPoint(x: 44.5 * sx, y: 81.5 * sy))
+            strokes.move(to: CGPoint(x: 63.5 * sx, y: 26.5 * sy))
+            strokes.addLine(to: CGPoint(x: 63.5 * sx, y: 81.5 * sy))
+            strokes.move(to: CGPoint(x: 27.5 * sx, y: 54.0 * sy))
+            strokes.addLine(to: CGPoint(x: 80.5 * sx, y: 54.0 * sy))
+            strokes.move(to: CGPoint(x: 63.5 * sx, y: 26.5 * sy))
+            strokes.addQuadCurve(
+                to: CGPoint(x: 80.5 * sx, y: 54.0 * sy),
+                control: CGPoint(x: 73.8 * sx, y: 38.8 * sy)
+            )
+            strokes.move(to: CGPoint(x: 27.5 * sx, y: 54.0 * sy))
+            strokes.addQuadCurve(
+                to: CGPoint(x: 44.5 * sx, y: 81.5 * sy),
+                control: CGPoint(x: 34.2 * sx, y: 69.2 * sy)
+            )
+
+            let lw = (onBadge ? 5.6 : 6.4) * min(sx, sy)
+            context.stroke(
+                strokes,
+                with: .color(strokeCol),
+                style: StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round)
+            )
+        }
+    }
+}
 
 public func noteTypeLabel(_ type: String) -> String {
     switch type {
@@ -268,7 +341,7 @@ public struct QrMatrixView: View {
             let quiet = 3
             let total = CGFloat(max(rows, cols) + quiet * 2)
             let cell = min(canvasSize.width, canvasSize.height) / total
-            let fg = Color(hex: 0x232B27)
+            let fg = Color(hex: 0x162A2E)
 
             context.fill(Path(CGRect(origin: .zero, size: canvasSize)), with: .color(.white))
             for r in 0..<rows {
@@ -303,7 +376,22 @@ public struct ActivityShareSheet: UIViewControllerRepresentable {
     public init(items: [Any]) { self.items = items }
 
     public func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = vc.popoverPresentationController {
+            popover.permittedArrowDirections = []
+            if popover.sourceView == nil {
+                let activeWindow = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })?
+                    .windows
+                    .first(where: { $0.isKeyWindow })
+                if let win = activeWindow {
+                    popover.sourceView = win
+                    popover.sourceRect = CGRect(x: win.bounds.midX, y: win.bounds.midY, width: 1, height: 1)
+                }
+            }
+        }
+        return vc
     }
 
     public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

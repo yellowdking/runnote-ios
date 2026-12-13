@@ -38,17 +38,17 @@ public enum PdfAndImageExporter {
     private static let maxLongPngHeightPx: Int = 24_000
     private static let renderBandMaxHeightPx: Int = 8_192
 
-    // Warm-paper celadon palette (sRGB)
-    private static let paperRGB: (UInt8, UInt8, UInt8) = (250, 248, 243) // #FAF8F3
-    private static let insetRGB: (CGFloat, CGFloat, CGFloat) = (0.945, 0.937, 0.914) // #F1EFE9
-    private static let surfaceRGB: (CGFloat, CGFloat, CGFloat) = (0.992, 0.988, 0.976) // #FDFCF9
-    private static let inkPrimaryRGB: (CGFloat, CGFloat, CGFloat) = (0.137, 0.169, 0.153) // #232B27
-    private static let inkSecondaryRGB: (CGFloat, CGFloat, CGFloat) = (0.357, 0.408, 0.384) // #5B6862
-    private static let inkMutedRGB: (CGFloat, CGFloat, CGFloat) = (0.545, 0.592, 0.569) // #8B9791
-    private static let accentRGB: (CGFloat, CGFloat, CGFloat) = (0.294, 0.545, 0.471) // #4B8B78
-    private static let accentSoftRGB: (CGFloat, CGFloat, CGFloat) = (0.898, 0.945, 0.925) // #E5F1EC
-    private static let borderRGB: (CGFloat, CGFloat, CGFloat) = (0.878, 0.867, 0.827) // #E0DDD3
-    private static let pdfCoralRGB: (CGFloat, CGFloat, CGFloat) = (0.855, 0.318, 0.294) // #DA514B
+    // Misty glacial-jade palette (sRGB)
+    private static let paperRGB: (UInt8, UInt8, UInt8) = (232, 239, 239) // #E8EFEF
+    private static let insetRGB: (CGFloat, CGFloat, CGFloat) = (0.835, 0.882, 0.886) // #D5E1E2
+    private static let surfaceRGB: (CGFloat, CGFloat, CGFloat) = (0.910, 0.937, 0.937) // #E8EFEF
+    private static let inkPrimaryRGB: (CGFloat, CGFloat, CGFloat) = (0.086, 0.165, 0.180) // #162A2E
+    private static let inkSecondaryRGB: (CGFloat, CGFloat, CGFloat) = (0.255, 0.357, 0.376) // #415B60
+    private static let inkMutedRGB: (CGFloat, CGFloat, CGFloat) = (0.408, 0.510, 0.529) // #688287
+    private static let accentRGB: (CGFloat, CGFloat, CGFloat) = (0.180, 0.545, 0.541) // #2E8B8A
+    private static let accentSoftRGB: (CGFloat, CGFloat, CGFloat) = (0.796, 0.894, 0.890) // #CBE4E3
+    private static let borderRGB: (CGFloat, CGFloat, CGFloat) = (0.667, 0.745, 0.757) // #AABEC1
+    private static let pdfCoralRGB: (CGFloat, CGFloat, CGFloat) = (0.776, 0.345, 0.353) // #C6585A
 
     // MARK: - 1. PDF Metadata Inspection & Vector + Ink Rendering
 

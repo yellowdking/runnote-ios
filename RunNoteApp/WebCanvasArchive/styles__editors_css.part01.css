@@ -410,8 +410,8 @@
 
 .ocr-dark-btn:hover,
 .ocr-dark-btn.active {
-  background: rgba(75, 139, 120, 0.32) !important;
-  border-color: #4B8B78 !important;
+  background: rgba(46, 139, 138, 0.34) !important;
+  border-color: #5CC6C4 !important;
   color: #FFFFFF !important;
 }
 
@@ -457,7 +457,7 @@
 
 .ocr-crop-poly {
   fill: none;
-  stroke: #4B8B78;
+  stroke: #5CC6C4;
   stroke-width: 3;
   vector-effect: non-scaling-stroke;
 }
@@ -480,7 +480,7 @@
   transform: translate(-50%, -50%);
   border-radius: 50%;
   border: 2.5px solid #FFFFFF;
-  background: rgba(75, 139, 120, 0.85);
+  background: rgba(46, 139, 138, 0.88);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
   cursor: grab;
 }
@@ -491,7 +491,7 @@
   height: 8px;
   border-radius: 6px;
   border: 1.5px solid #FFFFFF;
-  background: rgba(75, 139, 120, 0.85);
+  background: rgba(46, 139, 138, 0.88);
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
   cursor: move;
 }
@@ -524,7 +524,7 @@
 }
 
 .ocr-dark-tabs .ocr-fmt-btn.active {
-  background: #4B8B78;
+  background: #2E8B8A;
   color: #FFFFFF;
 }
 

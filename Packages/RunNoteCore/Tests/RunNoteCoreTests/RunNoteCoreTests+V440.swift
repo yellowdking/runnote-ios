@@ -245,6 +245,6 @@ extension RunNoteCoreTests {
         XCTAssertEqual(st.mode, .builtin)
         XCTAssertFalse(st.configured)
         XCTAssertTrue(st.hasBuiltin)
-        XCTAssertEqual(st.statusText, "官方中继")
+        XCTAssertEqual(st.statusText, "未配置中继")
     }
 }

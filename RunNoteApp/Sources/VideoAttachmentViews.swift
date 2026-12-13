@@ -111,10 +111,12 @@ public struct InlineVideoAttachmentCard: View {
     public var onToast: ((String) -> Void)? = nil
 
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var posterImage: UIImage?
     @State private var showPlayerSheet: Bool = false
     @State private var initialSeekMs: Int64?
     @State private var subtitleBusy: Bool = false
+    @State private var shareVideoItem: ActivityShareItem?
 
     public init(
         video: VideoAttachmentItem,
@@ -140,18 +142,19 @@ public struct InlineVideoAttachmentCard: View {
                 showPlayerSheet = true
             } label: {
                 ZStack {
+                    let isRegular = horizontalSizeClass == .regular
                     if let posterImage {
                         Image(uiImage: posterImage)
                             .resizable()
                             .scaledToFill()
                             .frame(maxWidth: .infinity)
-                            .frame(height: 186)
+                            .frame(height: isRegular ? 280 : 186)
                             .clipped()
                     } else {
                         Rectangle()
                             .fill(palette.bgInset)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 156)
+                            .frame(height: isRegular ? 220 : 156)
                     }
 
                     Color.black.opacity(0.18)
@@ -246,6 +249,18 @@ public struct InlineVideoAttachmentCard: View {
                     .disabled(subtitleBusy)
                 }
 
+                Button {
+                    exportVideoAsset()
+                } label: {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 28, height: 28)
+                        .background(palette.bgInset, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("导出视频")
+
                 if !readOnly, let onRemoveVideo {
                     Button(action: onRemoveVideo) {
                         Image(systemName: "xmark")
@@ -317,6 +332,9 @@ public struct InlineVideoAttachmentCard: View {
                 return downsampledUIImage(from: bytes, maxPixelSize: 960)
             }.value
         }
+        .sheet(item: $shareVideoItem) { item in
+            ActivityShareSheet(items: item.items)
+        }
         .sheet(isPresented: $showPlayerSheet) {
             VideoAttachmentPlayerSheet(
                 video: video,
@@ -329,6 +347,35 @@ public struct InlineVideoAttachmentCard: View {
                 onToast: onToast
             )
             .environment(\.runPalette, palette)
+        }
+    }
+
+    private func exportVideoAsset() {
+        let v = vault
+        let curVideo = video
+        Task {
+            guard let (rawBytes, storedMime) = try? v.getAssetBytes(assetId: curVideo.assetId), !rawBytes.isEmpty else {
+                await MainActor.run { onToast?("读取视频失败") }
+                return
+            }
+            let ext = VideoAttachmentHelper.fileExtension(
+                forMime: curVideo.mime.isEmpty ? storedMime : curVideo.mime,
+                fileName: curVideo.fileName
+            )
+            let base = AppViewModel.sanitizeExportFilename(curVideo.fileName, fallback: "视频.\(ext)")
+            let hasExt = (base as NSString).pathExtension.lowercased() == ext.lowercased()
+            let finalName = hasExt ? base : "\(base).\(ext)"
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_doc_share", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let outURL = tmpDir.appendingPathComponent(finalName)
+            do {
+                try rawBytes.write(to: outURL, options: .atomic)
+                await MainActor.run {
+                    shareVideoItem = ActivityShareItem(items: [outURL])
+                }
+            } catch {
+                await MainActor.run { onToast?("导出视频失败") }
+            }
         }
     }
 
@@ -379,19 +426,22 @@ private struct VideoAttachmentPlayerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var player: AVPlayer?
     @State private var tempVideoURL: URL?
     @State private var markerDraft: String = ""
     @State private var subtitleBusy: Bool = false
     @State private var loadError: String = ""
+    @State private var shareVideoItem: ActivityShareItem?
 
     var body: some View {
+        let isRegular = horizontalSizeClass == .regular
         NavigationStack {
             VStack(spacing: 12) {
                 if let player {
                     VideoPlayer(player: player)
-                        .frame(height: 236)
+                        .frame(height: isRegular ? 380 : 236)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .padding(.horizontal, 16)
                 } else if !loadError.isEmpty {
@@ -548,20 +598,61 @@ private struct VideoAttachmentPlayerSheet: View {
                     .padding(.bottom, 20)
                 }
             }
+            .runAdaptiveColumn(maxWidth: 760, isRegular: isRegular)
             .padding(.top, 8)
             .background(palette.bgApp.ignoresSafeArea())
             .navigationTitle(video.fileName.isEmpty ? "视频" : video.fileName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        exportVideoFromSheet()
+                    } label: {
+                        Image(systemName: "arrow.down.to.line")
+                    }
+                    .accessibilityLabel("导出视频")
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .sheet(item: $shareVideoItem) { item in
+                ActivityShareSheet(items: item.items)
             }
             .onAppear {
                 loadAndPreparePlayer()
             }
             .onDisappear {
                 cleanupTempPlayer()
+            }
+        }
+    }
+
+    private func exportVideoFromSheet() {
+        let v = vault
+        let cur = video
+        Task {
+            guard let (rawBytes, storedMime) = try? v.getAssetBytes(assetId: cur.assetId), !rawBytes.isEmpty else {
+                await MainActor.run { onToast?("读取视频失败") }
+                return
+            }
+            let ext = VideoAttachmentHelper.fileExtension(
+                forMime: cur.mime.isEmpty ? storedMime : cur.mime,
+                fileName: cur.fileName
+            )
+            let base = AppViewModel.sanitizeExportFilename(cur.fileName, fallback: "视频.\(ext)")
+            let hasExt = (base as NSString).pathExtension.lowercased() == ext.lowercased()
+            let finalName = hasExt ? base : "\(base).\(ext)"
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("runnote_doc_share", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let outURL = tmpDir.appendingPathComponent(finalName)
+            do {
+                try rawBytes.write(to: outURL, options: .atomic)
+                await MainActor.run {
+                    shareVideoItem = ActivityShareItem(items: [outURL])
+                }
+            } catch {
+                await MainActor.run { onToast?("导出视频失败") }
             }
         }
     }

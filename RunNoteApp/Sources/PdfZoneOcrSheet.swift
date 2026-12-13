@@ -29,9 +29,9 @@ struct PdfZoneOcrSheet: View {
 
         var color: Color {
             switch self {
-            case .main: return Color(red: 0.294, green: 0.545, blue: 0.471) // #4B8B78
-            case .header: return Color(red: 0.773, green: 0.545, blue: 0.263) // #C58B43
-            case .footer: return Color(red: 0.357, green: 0.498, blue: 0.651) // #5B7FA6
+            case .main: return Color(red: 0.180, green: 0.545, blue: 0.541) // #2E8B8A
+            case .header: return Color(red: 0.769, green: 0.533, blue: 0.306) // #C4884E
+            case .footer: return Color(red: 0.220, green: 0.486, blue: 0.651) // #387CA6
             }
         }
     }

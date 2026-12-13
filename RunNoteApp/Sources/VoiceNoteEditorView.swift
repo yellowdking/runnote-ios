@@ -586,6 +586,7 @@ public struct VoiceNoteEditorView: View {
     public let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var currentNote: Note
     @State private var title: String
@@ -676,6 +677,7 @@ public struct VoiceNoteEditorView: View {
                     )
                 }
                 .padding(18)
+                .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxReadingWidth, isRegular: horizontalSizeClass == .regular)
             }
             .scrollDismissesKeyboard(.interactively)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -980,6 +982,7 @@ struct VoiceNoteReadOnlyPreviewPane: View {
     let note: Note
     let vault: VaultManager
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         let clip = parseVoiceNoteContent(note.content)
@@ -1020,6 +1023,7 @@ struct VoiceNoteReadOnlyPreviewPane: View {
                 }
             }
             .padding(18)
+            .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxReadingWidth, isRegular: horizontalSizeClass == .regular)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.bgApp)

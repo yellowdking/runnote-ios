@@ -136,6 +136,7 @@ function syncVisualViewport() {
 }
 window.visualViewport?.addEventListener('resize', syncVisualViewport);
 window.visualViewport?.addEventListener('scroll', syncVisualViewport);
+window.addEventListener('resize', syncVisualViewport, { passive: true });
 window.addEventListener('scroll', () => {
   if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
 }, { passive: true });
@@ -143,6 +144,25 @@ syncVisualViewport();
 
 /* ---------- 4. Active Editor State ---------- */
 const mountEl = document.getElementById('canvas-stage-mount');
+let resizeRafId = 0;
+let lastObservedSize = { w: 0, h: 0 };
+if (typeof ResizeObserver === 'function' && mountEl) {
+  const ro = new ResizeObserver((entries) => {
+    const rect = entries[0]?.contentRect;
+    if (!rect) return;
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    if (w <= 0 || h <= 0 || (w === lastObservedSize.w && h === lastObservedSize.h)) return;
+    lastObservedSize = { w, h };
+    syncVisualViewport();
+    if (resizeRafId) cancelAnimationFrame(resizeRafId);
+    resizeRafId = requestAnimationFrame(() => {
+      resizeRafId = 0;
+      window.dispatchEvent(new Event('resize'));
+    });
+  });
+  ro.observe(mountEl);
+}
 let currentNote = null;
 let currentType = 'sketch';
 let currentTheme = 'light';
@@ -591,9 +611,9 @@ let resetGestureOrchestrator = () => {};
 /* ---------- 6. Global Entry Points Called by Swift `WebCanvasView` ---------- */
 window.__runnoteMountNote = async function mountNote(notePayload, theme = 'light', opts = {}) {
   resetGestureOrchestrator();
-  currentTheme = theme === 'dark' ? 'dark' : 'light';
+  currentTheme = 'light';
   currentReadOnly = Boolean(opts && opts.readOnly);
-  document.documentElement.setAttribute('data-theme', currentTheme);
+  document.documentElement.setAttribute('data-theme', 'light');
   document.documentElement.setAttribute('data-readonly', currentReadOnly ? 'true' : 'false');
 
   if (changeDebounceTimer) {
@@ -637,9 +657,9 @@ window.__runnoteMountNote = async function mountNote(notePayload, theme = 'light
 };
 
 window.__runnoteSetTheme = function setTheme(theme) {
-  currentTheme = theme === 'dark' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', currentTheme);
-  editorInstance?.setTheme?.(currentTheme);
+  currentTheme = 'light';
+  document.documentElement.setAttribute('data-theme', 'light');
+  editorInstance?.setTheme?.('light');
   return true;
 };
 

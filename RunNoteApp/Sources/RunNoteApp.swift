@@ -11,7 +11,7 @@ public struct RunNoteApp: App {
 
     public var body: some Scene {
         WindowGroup {
-            RunNoteThemedRoot(theme: viewModel.config.theme) {
+            RunNoteThemedRoot {
                 MainShellView()
                     .environmentObject(viewModel)
                     .onOpenURL { url in

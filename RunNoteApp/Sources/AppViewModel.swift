@@ -13,13 +13,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var isInitializing: Bool = true
     @Published public var initErrorMessage: String?
     @Published public var vaultStatus: VaultStatus
-    @Published public var config: AppConfig = AppConfig() {
-        didSet {
-            if config.theme != oldValue.theme {
-                PrivacyCurtainWindowManager.shared.update(visible: isPrivacyCurtainVisible, theme: config.theme)
-            }
-        }
-    }
+    @Published public var config: AppConfig = AppConfig()
 
     @Published public var notes: [NoteSummary] = []
     @Published public var activeNote: Note?
@@ -51,7 +45,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var shareSheetPayload: ActivityShareItem?
     @Published public var isPrivacyCurtainVisible: Bool = false {
         didSet {
-            PrivacyCurtainWindowManager.shared.update(visible: isPrivacyCurtainVisible, theme: config.theme)
+            PrivacyCurtainWindowManager.shared.update(visible: isPrivacyCurtainVisible)
         }
     }
 
@@ -68,7 +62,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
 
     public init() {
-        let v = VaultManager(appVersion: "4.9.2")
+        let v = VaultManager(appVersion: "4.9.3")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -711,7 +705,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func addNotebook(name: String, color: String = "#4B8B78") {
+    public func addNotebook(name: String, color: String = "#2E8B8A") {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         if (try? vault.addNotebook(name: clean, color: color)) != nil {

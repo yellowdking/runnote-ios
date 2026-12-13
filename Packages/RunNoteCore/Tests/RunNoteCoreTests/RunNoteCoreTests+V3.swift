@@ -517,7 +517,7 @@ extension RunNoteCoreTests {
         XCTAssertEqual(defRelaySt.mode, .builtin)
         XCTAssertFalse(defRelaySt.configured)
         XCTAssertTrue(defRelaySt.hasBuiltin)
-        XCTAssertEqual(defRelaySt.statusText, "官方中继")
+        XCTAssertEqual(defRelaySt.statusText, "未配置中继")
 
         let syncPingDefault = await bridge.ping()
         XCTAssertFalse(syncPingDefault.ok)
@@ -526,7 +526,7 @@ extension RunNoteCoreTests {
         let useDefaultRes = await bridge.useDefaultRelay(deviceLabel: "测试设备")
         XCTAssertTrue(useDefaultRes.ok)
         XCTAssertEqual(useDefaultRes.latencyMs, 0)
-        XCTAssertEqual(useDefaultRes.statusText, "官方中继")
+        XCTAssertEqual(useDefaultRes.statusText, "未配置中继")
 
         var pullBlockedErr = ""
         do {

@@ -26,9 +26,9 @@
 
 .pdf-zone-box {
   position: absolute;
-  border: 2px solid var(--z-color, #4B8B78);
-  background: rgba(75, 139, 120, 0.14);
-  background: color-mix(in srgb, var(--z-color, #4B8B78) 14%, transparent);
+  border: 2px solid var(--z-color, #2E8B8A);
+  background: rgba(46, 139, 138, 0.14);
+  background: color-mix(in srgb, var(--z-color, #2E8B8A) 14%, transparent);
   box-sizing: border-box;
   cursor: move;
 }
@@ -39,7 +39,7 @@
   left: 2px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--z-color, #4B8B78);
+  background: var(--z-color, #2E8B8A);
   color: #fff;
   font-size: 10.5px;
   font-weight: 600;
@@ -52,7 +52,7 @@
   height: 9px;
   border-radius: 50%;
   background: #fff;
-  border: 2px solid var(--z-color, #4B8B78);
+  border: 2px solid var(--z-color, #2E8B8A);
 }
 .pdf-zone-grip[data-dir="nw"] { top: -5px; left: -5px; cursor: nwse-resize; }
 .pdf-zone-grip[data-dir="n"]  { top: -5px; left: calc(50% - 4.5px); cursor: ns-resize; }
@@ -111,7 +111,7 @@
 }
 
 .pdf-zone-chip.active {
-  background: var(--accent-soft, rgba(75, 139, 120, 0.14));
+  background: var(--accent-soft, rgba(46, 139, 138, 0.14));
   background: color-mix(in srgb, var(--z-color) 16%, var(--bg-surface));
   border-color: var(--z-color);
   color: var(--z-color);

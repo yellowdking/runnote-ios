@@ -59,9 +59,9 @@ extension RunNoteCoreTests {
 
         // Concise minimalist status labels
         XCTAssertEqual(RelayGate.statusLabel(mode: "offline"), "本地离线")
-        XCTAssertEqual(RelayGate.statusLabel(mode: "builtin"), "官方中继")
-        XCTAssertEqual(RelayGate.statusLabel(mode: "builtin_cn"), "真·官方中继")
-        XCTAssertEqual(RelayGate.statusLabel(mode: "custom", customEndpoint: ""), "未配置自定义中继")
+        XCTAssertEqual(RelayGate.statusLabel(mode: "builtin"), "未配置中继")
+        XCTAssertEqual(RelayGate.statusLabel(mode: "builtin_cn"), "官方默认中继")
+        XCTAssertEqual(RelayGate.statusLabel(mode: "custom", customEndpoint: ""), "未配置中继")
         XCTAssertEqual(RelayGate.statusLabel(mode: "custom", customEndpoint: "127.0.0.1:18620"), "自定义中继")
 
         // Offline config propagation in OcrConfig / VoiceConfig (`v3.6.0` built-in offline engine active)

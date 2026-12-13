@@ -22,8 +22,8 @@ final class PrivacyCurtainWindowManager {
         return fallback
     }
 
-    func update(visible: Bool, theme: String) {
-        let palette = theme == "dark" ? RunNotePalette.inkJadeDark : RunNotePalette.celadonLight
+    func update(visible: Bool) {
+        let palette = RunNotePalette.mistyGlacialJade
         if visible {
             if overlayWindow == nil, let scene = resolveWindowScene() {
                 let win = UIWindow(windowScene: scene)
@@ -53,14 +53,8 @@ struct PrivacyCurtainView: View {
         ZStack {
             palette.bgApp.ignoresSafeArea()
             VStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                        .fill(palette.accentSoft)
-                        .frame(width: 54, height: 54)
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                }
+                RunNoteBrandMark(onBadge: true)
+                    .frame(width: 54, height: 54)
                 Text("润记")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
@@ -115,7 +109,9 @@ public struct MainShellView: View {
                     UnlockVaultView()
                 }
             } else {
-                workspaceContent
+                GeometryReader { geo in
+                    workspaceContent(containerSize: geo.size)
+                }
             }
 
             if viewModel.isPrivacyCurtainVisible {
@@ -142,6 +138,7 @@ public struct MainShellView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
+        .background(keyboardShortcutsHost)
         .sheet(isPresented: $viewModel.showQuickCaptureSheet) {
             QuickCaptureSheetView(
                 initialMode: viewModel.quickCaptureLaunchMode,
@@ -149,15 +146,19 @@ public struct MainShellView: View {
             )
             .environmentObject(viewModel)
             .environment(\.runPalette, palette)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .modifier(CompactOnlyDetentsModifier(
+                isRegular: horizontalSizeClass == .regular,
+                detents: [.medium, .large]
+            ))
         }
         .sheet(isPresented: $viewModel.showTodoBoardSheet) {
             TodoBoardSheetView()
                 .environmentObject(viewModel)
                 .environment(\.runPalette, palette)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+                .modifier(CompactOnlyDetentsModifier(
+                    isRegular: horizontalSizeClass == .regular,
+                    detents: [.large]
+                ))
         }
         .sheet(isPresented: $viewModel.showKnowledgeGraphSheet) {
             KnowledgeGraphSheetView()
@@ -193,13 +194,10 @@ public struct MainShellView: View {
             ActivityShareSheet(items: item.items)
         }
         .onAppear {
-            PrivacyCurtainWindowManager.shared.update(
-                visible: viewModel.isPrivacyCurtainVisible,
-                theme: viewModel.config.theme
-            )
+            PrivacyCurtainWindowManager.shared.update(visible: viewModel.isPrivacyCurtainVisible)
         }
         .onChange(of: viewModel.isPrivacyCurtainVisible) { visible in
-            PrivacyCurtainWindowManager.shared.update(visible: visible, theme: viewModel.config.theme)
+            PrivacyCurtainWindowManager.shared.update(visible: visible)
         }
         .onChange(of: viewModel.vaultStatus.unlocked) { unlocked in
             if !unlocked {
@@ -217,27 +215,80 @@ public struct MainShellView: View {
     }
 
     @ViewBuilder
-    private var workspaceContent: some View {
+    private var keyboardShortcutsHost: some View {
+        if viewModel.vaultStatus.unlocked {
+            Group {
+                Button("") {
+                    Task { await viewModel.createNewNote(type: "text") }
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("") {
+                    viewModel.showSearchSheet = true
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button("") {
+                    viewModel.showSettingsSheet = true
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
+                if horizontalSizeClass == .regular {
+                    Button("") {
+                        toggleSplitSidebar(containerSize: nil)
+                    }
+                    .keyboardShortcut("\\", modifiers: .command)
+                }
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0.001)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceContent(containerSize: CGSize) -> some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView(columnVisibility: $splitVisibility) {
                 NoteListView(isSplitSidebar: true)
+                    .navigationSplitViewColumnWidth(
+                        min: RunNoteAdaptiveLayout.sidebarMinWidth,
+                        ideal: RunNoteAdaptiveLayout.sidebarIdealWidth,
+                        max: RunNoteAdaptiveLayout.sidebarMaxWidth
+                    )
             } detail: {
                 if let note = viewModel.activeNote {
                     ActiveEditorContainer(
                         note: note,
                         showBackButton: false,
-                        onToggleSidebar: toggleSplitSidebar
+                        onToggleSidebar: { toggleSplitSidebar(containerSize: containerSize) }
                     )
                     .id(note.id)
                 } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 32))
-                            .foregroundStyle(palette.textMuted)
+                    VStack(spacing: 14) {
+                        RunNoteBrandMark(onBadge: true)
+                            .frame(width: 52, height: 52)
                         Text("选择或新建笔记")
                             .font(.system(size: 15))
                             .foregroundStyle(palette.textMuted)
                         HStack(spacing: 10) {
+                            Button {
+                                Task { await viewModel.createNewNote(type: "text") }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("新建")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .foregroundStyle(palette.onAccent)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(palette.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
                             Button {
                                 viewModel.presentQuickCapture(mode: .text)
                             } label: {
@@ -299,10 +350,10 @@ public struct MainShellView: View {
                     .background(palette.bgApp)
                 }
             }
+            .navigationSplitViewStyle(.balanced)
             .onChange(of: viewModel.activeNote?.id) { nextId in
                 guard nextId != nil else { return }
-                let bounds = UIScreen.main.bounds
-                if bounds.height > bounds.width && splitVisibility == .all {
+                if containerSize.height > containerSize.width && splitVisibility == .all {
                     splitVisibility = .automatic
                 }
             }
@@ -320,15 +371,15 @@ public struct MainShellView: View {
         }
     }
 
-    private func toggleSplitSidebar() {
+    private func toggleSplitSidebar(containerSize: CGSize?) {
         withAnimation(.easeInOut(duration: 0.2)) {
             if splitVisibility == .detailOnly {
                 splitVisibility = .all
             } else if splitVisibility == .all || splitVisibility == .doubleColumn {
                 splitVisibility = .detailOnly
             } else {
-                let bounds = UIScreen.main.bounds
-                splitVisibility = (bounds.height > bounds.width) ? .all : .detailOnly
+                let isPortrait = containerSize.map { $0.height > $0.width } ?? false
+                splitVisibility = isPortrait ? .all : .detailOnly
             }
         }
     }
@@ -366,6 +417,8 @@ private struct InitRetryView: View {
 
     var body: some View {
         VStack(spacing: 16) {
+            RunNoteBrandMark(onBadge: true)
+                .frame(width: 48, height: 48)
             Text("润记")
                 .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(palette.textPrimary)
@@ -400,14 +453,8 @@ private struct UnlockVaultView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                    .fill(palette.accentSoft)
-                    .frame(width: 54, height: 54)
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-            }
+            RunNoteBrandMark(onBadge: true)
+                .frame(width: 54, height: 54)
 
             Text("解锁润记")
                 .font(.system(size: 21, weight: .semibold))
@@ -489,6 +536,21 @@ private struct UnlockVaultView: View {
                 errorText = "密码错误"
             }
             busy = false
+        }
+    }
+}
+
+private struct CompactOnlyDetentsModifier: ViewModifier {
+    let isRegular: Bool
+    let detents: Set<PresentationDetent>
+
+    func body(content: Content) -> some View {
+        if isRegular {
+            content
+        } else {
+            content
+                .presentationDetents(detents)
+                .presentationDragIndicator(.visible)
         }
     }
 }

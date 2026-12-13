@@ -345,7 +345,7 @@ private struct HistoryVersionPreviewSheet: View {
             WebCanvasView(
                 controller: canvasController,
                 vault: viewModel.vault,
-                theme: viewModel.config.theme
+                theme: "light"
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.bgSurface)

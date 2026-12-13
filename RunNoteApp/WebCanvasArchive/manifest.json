@@ -5,8 +5,8 @@
   "files": [
     {
       "target": "vendor/styles/tokens.css",
-      "rawBytes": 4207,
-      "sha256": "a8a4d6080933824ff494207f6ca331d183ed68a27383b24d002e2b6a9474e900",
+      "rawBytes": 2526,
+      "sha256": "73290488460499feabb361829d066c7000217310fc4e12934f3835027a5c5a05",
       "encoding": "utf8-concat",
       "chunks": [
         "styles__tokens_css.part00.css"
@@ -15,7 +15,7 @@
     {
       "target": "vendor/styles/editors.css",
       "rawBytes": 27098,
-      "sha256": "4e3dd6353ea01de4c30298f6724b7b5fec8a857c28ff7390c6a43a1eea036c5e",
+      "sha256": "b751c3b7c7ba9abf137a1d313afb6f745612a24ba3bbef87e26439a55167b9cc",
       "encoding": "utf8-concat",
       "chunks": [
         "styles__editors_css.part00.css",
@@ -25,8 +25,8 @@
     },
     {
       "target": "vendor/js/icons.js",
-      "rawBytes": 17202,
-      "sha256": "1daa08cd1665f23d9fb0790a0dd015b166d0a3cd89cc1d5026fec4ebd649db1b",
+      "rawBytes": 17262,
+      "sha256": "fd66f14c81a3a7666d3e6b008af7d1afd1f474ede07f0ed4135c187718e18087",
       "encoding": "utf8-concat",
       "chunks": [
         "js__icons_js.part00.js"

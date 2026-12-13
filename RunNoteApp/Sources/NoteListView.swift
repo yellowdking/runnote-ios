@@ -278,7 +278,7 @@ public struct NoteListView: View {
                     .scrollContentBackground(.hidden)
                 }
             }
-            .background(palette.bgApp)
+            .background(isSplitSidebar ? palette.bgSidebar : palette.bgApp)
 
             // Floating New Note Menu
             if !viewModel.trashedOnly {
@@ -323,36 +323,47 @@ public struct NoteListView: View {
                 .padding(.bottom, 20)
             }
         }
-        .navigationTitle("润记")
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    Task { await viewModel.openKnowledgeGraph() }
-                } label: {
-                    Image(systemName: "circle.hexagongrid")
-                        .font(.system(size: 15, weight: .medium))
+            ToolbarItem(placement: .topBarLeading) {
+                HStack(spacing: 7) {
+                    RunNoteBrandMark()
+                        .frame(width: 20, height: 20)
+                    Text("润记")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
                 }
-                .accessibilityLabel("图谱")
-
-                Button {
-                    Task { await viewModel.openTodoBoard() }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "checklist")
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !isSplitSidebar {
+                    Button {
+                        Task { await viewModel.openKnowledgeGraph() }
+                    } label: {
+                        Image(systemName: "circle.hexagongrid")
                             .font(.system(size: 15, weight: .medium))
-                        if viewModel.pendingTodoCount > 0 {
-                            Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(palette.onAccent)
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 15, minHeight: 15)
-                                .background(palette.accent, in: Capsule())
-                                .offset(x: 7, y: -6)
+                    }
+                    .accessibilityLabel("图谱")
+
+                    Button {
+                        Task { await viewModel.openTodoBoard() }
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "checklist")
+                                .font(.system(size: 15, weight: .medium))
+                            if viewModel.pendingTodoCount > 0 {
+                                Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(palette.onAccent)
+                                    .padding(.horizontal, 4)
+                                    .frame(minWidth: 15, minHeight: 15)
+                                    .background(palette.accent, in: Capsule())
+                                    .offset(x: 7, y: -6)
+                            }
                         }
                     }
+                    .accessibilityLabel("待办")
                 }
-                .accessibilityLabel("待办")
 
                 Button {
                     viewModel.presentQuickCapture(mode: .text)

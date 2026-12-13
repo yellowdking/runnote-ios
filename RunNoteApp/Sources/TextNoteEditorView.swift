@@ -27,6 +27,7 @@ public struct TextNoteEditorView: View {
     public let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private enum EditableSegmentItem: Identifiable, Equatable {
         case text(id: UUID, content: String)
@@ -330,7 +331,7 @@ public struct TextNoteEditorView: View {
                                 let maxAllowed = isWrapped ? 65 : 100
                                 let activePct = livePinchPctBySegmentId[imgId] ?? Double(min(maxAllowed, max(20, wPct)))
                                 let frac = CGFloat(min(Double(maxAllowed), max(20.0, activePct)) / 100.0)
-                                let fullW = max(240, refW ?? (UIScreen.main.bounds.width - 36))
+                                let fullW = max(240, refW ?? min(RunNoteAdaptiveLayout.maxReadingWidth, UIScreen.main.bounds.width - 36))
                                 let imgW = max(72, fullW * frac)
                                 let imgH = max(84, wrappedImageHeightById[imgId] ?? 136)
                                 let maxLeftPct = max(0.0, 100.0 - Double(frac * 100.0))
@@ -578,6 +579,7 @@ public struct TextNoteEditorView: View {
                     .measureContainerWidth(into: $editorContentWidth)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
+                    .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxReadingWidth, isRegular: horizontalSizeClass == .regular)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -668,6 +670,7 @@ public struct TextNoteEditorView: View {
                         }
                     }
                     .padding(18)
+                    .runAdaptiveColumn(maxWidth: RunNoteAdaptiveLayout.maxReadingWidth, isRegular: horizontalSizeClass == .regular)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(palette.bgSurface)
@@ -1542,7 +1545,7 @@ public struct TextNoteEditorView: View {
                     Button("取消") { showOcrPicker = false }
                 }
             }
-            .presentationDetents([.height(270)])
+            .modifier(CompactOcrPickerDetentModifier(isRegular: horizontalSizeClass == .regular))
         }
     }
 
@@ -3261,4 +3264,16 @@ public struct TextNoteEditorView: View {
 
 private struct IdentifiableAsset: Identifiable {
     let id: String
+}
+
+private struct CompactOcrPickerDetentModifier: ViewModifier {
+    let isRegular: Bool
+
+    func body(content: Content) -> some View {
+        if isRegular {
+            content
+        } else {
+            content.presentationDetents([.height(270)])
+        }
+    }
 }
