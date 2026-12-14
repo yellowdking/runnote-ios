@@ -102,6 +102,10 @@ function injectStyles() {
   width: 100%;
   height: 100%;
   cursor: crosshair;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .rn-sketch-root[data-tool="select"] .rn-sketch-canvas { cursor: default; }
 .rn-sketch-root[data-tool="eraser"] .rn-sketch-canvas { cursor: none; }
@@ -564,7 +568,3 @@ function injectStyles() {
   padding: 0 12px;
   border-radius: 999px;
   border: none;
-  font-size: 12.5px;
-  cursor: pointer;
-  transition: filter 140ms ease, background 140ms ease;
-}

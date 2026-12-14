@@ -1,3 +1,7 @@
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: filter 140ms ease, background 140ms ease;
+}
 .rn-sketch-confirm-cancel {
   background: var(--bg-inset, #F0EFE9);
   color: var(--text-secondary, #5B6862);
@@ -564,7 +568,3 @@ function wrapTextLines(ctx2d, text, maxWidth) {
 }
 
 function hasExplicitAlpha(colorStr) {
-  return /^(rgba|hsla)\s*\(/i.test(String(colorStr || '').trim());
-}
-
-function drawShape(ctx2d, shape, theme, ghostAlpha = 1) {

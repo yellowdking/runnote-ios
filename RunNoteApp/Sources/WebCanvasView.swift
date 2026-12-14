@@ -166,6 +166,16 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
     private var currentTheme: String = "light"
     private var bridgeReady: Bool = false
     private var kbHideObserver: NSObjectProtocol?
+    public private(set) var isSelfSaving: Bool = false
+    public private(set) var lastSelfSavedContentHash: String = ""
+
+    public func isSelfOriginatedNoteUpdate(_ nextNote: Note) -> Bool {
+        if isSelfSaving { return true }
+        if !lastSelfSavedContentHash.isEmpty {
+            return NoteCodec.computeNoteContentHash(nextNote) == lastSelfSavedContentHash
+        }
+        return false
+    }
 
     public init(note: Note, readOnly: Bool = false) {
         self.currentNote = note
@@ -287,9 +297,13 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
         }
         currentNote = toSave
         guard !readOnly, !isDeleted, let vm = viewModel, vm.vaultStatus.unlocked else { return }
+        isSelfSaving = true
+        lastSelfSavedContentHash = NoteCodec.computeNoteContentHash(toSave)
+        defer { isSelfSaving = false }
         if vm.saveNote(toSave, skipAutoHistory: true) != nil {
             if let latest = try? vm.vault.getNote(noteId: toSave.id) {
                 currentNote = latest
+                lastSelfSavedContentHash = NoteCodec.computeNoteContentHash(latest)
             }
             saveStatus = "已保存"
         }
@@ -330,10 +344,14 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
         guard !isDeleted, vm.vaultStatus.unlocked else { return }
 
         if shouldSave {
+            isSelfSaving = true
+            lastSelfSavedContentHash = NoteCodec.computeNoteContentHash(noteToSave)
+            defer { isSelfSaving = false }
             currentNote = noteToSave
             if vm.saveNote(noteToSave) != nil {
                 if let latest = try? vm.vault.getNote(noteId: noteToSave.id) {
                     currentNote = latest
+                    lastSelfSavedContentHash = NoteCodec.computeNoteContentHash(latest)
                 }
                 saveStatus = "已保存"
             }
@@ -384,9 +402,13 @@ public final class WebCanvasBridgeController: NSObject, ObservableObject, WKScri
                 noteType: currentNote.type
             )
             titleDirty = false
+            isSelfSaving = true
+            lastSelfSavedContentHash = NoteCodec.computeNoteContentHash(currentNote)
+            defer { isSelfSaving = false }
             if vm.saveNote(currentNote) != nil {
                 if let latest = try? vm.vault.getNote(noteId: currentNote.id) {
                     currentNote = latest
+                    lastSelfSavedContentHash = NoteCodec.computeNoteContentHash(latest)
                 }
                 saveStatus = "已保存"
             }
@@ -658,10 +680,11 @@ public struct WebCanvasEditorScreen: View {
         }
         .onChange(of: viewModel.activeNote) { nextNote in
             guard let nextNote, nextNote.id == controller.currentNote.id else { return }
+            let isSelfOriginated = controller.isSelfOriginatedNoteUpdate(nextNote)
             let curCanvasOnly = NoteLinkGraphEngine.strippingNodeLinks(controller.currentNote.content)
             let nextCanvasOnly = NoteLinkGraphEngine.strippingNodeLinks(nextNote.content)
-            // When restored from HistorySheet or pulled by remote sync, remount updated canvas geometry in WebCanvas
-            if nextCanvasOnly != curCanvasOnly {
+            // Only remount WebCanvas on external updates (e.g. HistorySheet restore or remote sync pull)
+            if !isSelfOriginated && nextCanvasOnly != curCanvasOnly {
                 controller.currentNote = nextNote
                 title = nextNote.title
                 controller.titleDraft = nextNote.title

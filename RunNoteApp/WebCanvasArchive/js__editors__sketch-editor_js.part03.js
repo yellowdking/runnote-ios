@@ -1,3 +1,9 @@
+    }
+    if (nextIds.size === 0) return;
+    state.strokes.push(...newStrokes);
+    state.shapes.push(...newShapes);
+    selectedIds = nextIds;
+    selectionColorStripOpen = false;
     pushHistory(true);
     scheduleRender();
   }
@@ -450,6 +456,82 @@
     ];
   }
 
+  function isClosedStroke(stroke) {
+    const pts = stroke?.points;
+    if (!pts || pts.length < 4) return false;
+    const b = getStrokeBBox(stroke);
+    if (!b || b.w < 16 || b.h < 16) return false;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const closeDist = Math.hypot(first[0] - last[0], first[1] - last[1]);
+    return closeDist <= Math.max(28, Math.max(b.w, b.h) * 0.38);
+  }
+
+  function pointInStrokePolygon(wx, wy, pts) {
+    if (!pts || pts.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i][0];
+      const yi = pts[i][1];
+      const xj = pts[j][0];
+      const yj = pts[j][1];
+      const intersect = (yi > wy) !== (yj > wy) && wx < ((xj - xi) * (wy - yi)) / ((yj - yi) || 1e-9) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function hitTestShapeResizeHandle(shape, wx, wy, handleTol) {
+    if (!shape) return null;
+    if (shape.kind === 'line' || shape.kind === 'arrow') {
+      const len = Math.hypot(shape.x2 - shape.x1, shape.y2 - shape.y1);
+      const midX = (shape.x1 + shape.x2) * 0.5;
+      const midY = (shape.y1 + shape.y2) * 0.5;
+      const distMid = Math.hypot(wx - midX, wy - midY);
+      const effTol = distMid < Math.max(12, len * 0.25) ? Math.min(handleTol, len * 0.32) : handleTol;
+      let bestHandle = null;
+      let bestDist = Infinity;
+      for (const h of getShapeResizeHandles(shape)) {
+        const d = Math.hypot(wx - h.x, wy - h.y);
+        if (d <= effTol && d < bestDist) {
+          bestDist = d;
+          bestHandle = h;
+        }
+      }
+      return bestHandle;
+    }
+
+    const rx = Math.min(shape.x, shape.x + shape.w);
+    const ry = Math.min(shape.y, shape.y + shape.h);
+    const rw = Math.abs(shape.w);
+    const rh = Math.abs(shape.h);
+    const coreInsetX = Math.min(rw * 0.25, handleTol * 0.65);
+    const coreInsetY = Math.min(rh * 0.25, handleTol * 0.65);
+    if (
+      wx > rx + coreInsetX &&
+      wx < rx + rw - coreInsetX &&
+      wy > ry + coreInsetY &&
+      wy < ry + rh - coreInsetY
+    ) {
+      return null;
+    }
+
+    const insideBox = wx >= rx && wx <= rx + rw && wy >= ry && wy <= ry + rh;
+    const effTol = insideBox
+      ? Math.min(handleTol, Math.max(8 / state.viewport.zoom, Math.min(rw, rh) * 0.26))
+      : handleTol;
+    let bestHandle = null;
+    let bestDist = Infinity;
+    for (const h of getShapeResizeHandles(shape)) {
+      const d = Math.hypot(wx - h.x, wy - h.y);
+      if (d <= effTol && d < bestDist) {
+        bestDist = d;
+        bestHandle = h;
+      }
+    }
+    return bestHandle;
+  }
+
   function getTouchTolerance(pointerType) {
     if (pointerType === 'touch') {
       return { strokeTol: 20 / state.viewport.zoom, boxPad: 14 / state.viewport.zoom, handleTol: 24 / state.viewport.zoom, dragSlop: 6 };
@@ -478,7 +560,7 @@
       const st = state.strokes[i];
       if (hitTestStrokeSegment(st, wx, wy, wx, wy, strokeTol)) return st.id;
     }
-    // 4. Hollow rect/ellipse interior fallback (smallest area wins)
+    // 4. Hollow rect/ellipse OR closed hand-drawn stroke interior fallback (smallest area wins)
     let bestInteriorId = null;
     let bestArea = Infinity;
     for (let i = state.shapes.length - 1; i >= 0; i--) {
@@ -486,85 +568,3 @@
       if (sh.kind !== 'rect' && sh.kind !== 'ellipse') continue;
       if (hitTestShapeSegment(sh, wx, wy, wx, wy, boxPad, true)) {
         const area = Math.abs(sh.w) * Math.abs(sh.h);
-        if (area < bestArea) {
-          bestArea = area;
-          bestInteriorId = sh.id;
-        }
-      }
-    }
-    return bestInteriorId;
-  }
-
-  /* ---------- Inline Text Box Editor ---------- */
-
-  function openTextEditor(shape, isNew) {
-    commitTextEditor();
-    selectionColorStripOpen = false;
-    const pos = worldToScreen(shape.x, shape.y);
-    const ta = document.createElement('textarea');
-    ta.className = 'rn-sketch-text-editor';
-    ta.value = shape.text || '';
-    ta.placeholder = '输入文字...';
-    const fontSize = Math.round((shape.fontSize || 16) * state.viewport.zoom);
-    const boxW = Math.max(120, Math.round((shape.w || 180) * state.viewport.zoom));
-    const clampedLeft = clamp(pos.x, 8, Math.max(8, viewWidth - boxW - 8));
-    const clampedTop = clamp(pos.y, 8, Math.max(8, viewHeight - 96));
-    ta.style.left = `${Math.round(clampedLeft)}px`;
-    ta.style.top = `${Math.round(clampedTop)}px`;
-    ta.style.fontSize = `${clamp(fontSize, 11, 56)}px`;
-    ta.style.color = resolveColor(shape.color, theme);
-    ta.style.width = `${boxW}px`;
-
-    const autoGrow = () => {
-      ta.style.height = 'auto';
-      ta.style.height = `${Math.max(30, ta.scrollHeight)}px`;
-    };
-
-    const emitLiveDraft = () => {
-      if (destroyed || !activeTextEditor || activeTextEditor.el !== ta) return;
-      activeTextEditor.dirty = true;
-      ctx.onChange?.(getContent());
-    };
-
-    ta.addEventListener('input', (e) => {
-      autoGrow();
-      if (!e.isComposing) emitLiveDraft();
-    });
-    ta.addEventListener('compositionend', () => {
-      autoGrow();
-      emitLiveDraft();
-    });
-    ta.addEventListener('keydown', (e) => {
-      if (e.isComposing || e.keyCode === 229) {
-        e.stopPropagation();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        const k = e.key.toLowerCase();
-        if (k === 's' || k === 'l' || k === 'k' || k === ',' || k === 'n') {
-          return;
-        }
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        cancelTextEditor();
-        return;
-      }
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        e.stopPropagation();
-        commitTextEditor(true);
-        return;
-      }
-      e.stopPropagation();
-    });
-    ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
-    ta.addEventListener('mousedown', (ev) => ev.stopPropagation());
-    ta.addEventListener('blur', (ev) => {
-      if (!activeTextEditor || activeTextEditor.el !== ta) return;
-      if (!ev.relatedTarget && document.hasFocus() && performance.now() - activeTextEditor.openedAt < 120) {
-        ta.focus({ preventScroll: true });
-        return;
-      }
-      activeTextEditor.blurPending = true;

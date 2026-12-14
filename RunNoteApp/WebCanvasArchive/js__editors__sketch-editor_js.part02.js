@@ -1,3 +1,7 @@
+  return /^(rgba|hsla)\s*\(/i.test(String(colorStr || '').trim());
+}
+
+function drawShape(ctx2d, shape, theme, ghostAlpha = 1) {
   const color = resolveColor(shape.color, theme);
   ctx2d.save();
   ctx2d.globalAlpha = ghostAlpha;
@@ -165,6 +169,7 @@ export function createEditor(container, note, ctx = {}) {
   let moveSnapshots = null; // Map of id -> original geometry
   let moveStartScreen = null; // { sx, sy }
   let moveActivated = false;
+  let moveWasAlreadySelected = false;
   let activePointerId = null;
   let activePointerType = 'mouse';
   let resizeInfo = null; // { shapeId, handle, orig, moved }
@@ -481,6 +486,7 @@ export function createEditor(container, note, ctx = {}) {
     if (tool !== 'eraser') {
       eraserCursor.style.display = 'none';
     }
+    canvas.style.cursor = '';
     updateToolbarUI();
     scheduleRender();
   }
@@ -562,9 +568,3 @@ export function createEditor(container, note, ctx = {}) {
       }
       newShapes.push(copy);
       nextIds.add(copy.id);
-    }
-    if (nextIds.size === 0) return;
-    state.strokes.push(...newStrokes);
-    state.shapes.push(...newShapes);
-    selectedIds = nextIds;
-    selectionColorStripOpen = false;

@@ -538,6 +538,21 @@ let resetGestureOrchestrator = () => {};
     { capture: true, passive: false }
   );
 
+  mountEl.addEventListener(
+    'touchmove',
+    (e) => {
+      if (currentReadOnly) {
+        if (!isReadOnlyViewportControl(e.target) && e.cancelable) e.preventDefault();
+        return;
+      }
+      if (isInteractiveUiControl(e.target)) return;
+      if (currentType === 'sketch' || e.target?.tagName === 'CANVAS') {
+        if (e.cancelable) e.preventDefault();
+      }
+    },
+    { capture: true, passive: false }
+  );
+
   function handlePointerEnd(e) {
     if (isReplaying) return;
     const rec = activePointers.get(e.pointerId);

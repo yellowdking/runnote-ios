@@ -38,8 +38,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yellowdking.runnote
         PRODUCT_NAME: RunNote
-        MARKETING_VERSION: "4.9.4"
-        CURRENT_PROJECT_VERSION: "40904"
+        MARKETING_VERSION: "4.9.5"
+        CURRENT_PROJECT_VERSION: "40905"
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         GENERATE_INFOPLIST_FILE: NO

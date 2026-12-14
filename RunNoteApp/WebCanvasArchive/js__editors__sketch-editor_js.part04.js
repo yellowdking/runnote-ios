@@ -1,3 +1,97 @@
+        if (area < bestArea) {
+          bestArea = area;
+          bestInteriorId = sh.id;
+        }
+      }
+    }
+    for (let i = state.strokes.length - 1; i >= 0; i--) {
+      const st = state.strokes[i];
+      if (!isClosedStroke(st)) continue;
+      const b = getStrokeBBox(st);
+      if (b && pointInStrokePolygon(wx, wy, st.points)) {
+        const area = Math.max(1, b.w) * Math.max(1, b.h);
+        if (area < bestArea) {
+          bestArea = area;
+          bestInteriorId = st.id;
+        }
+      }
+    }
+    return bestInteriorId;
+  }
+
+  /* ---------- Inline Text Box Editor ---------- */
+
+  function openTextEditor(shape, isNew) {
+    commitTextEditor();
+    selectionColorStripOpen = false;
+    const pos = worldToScreen(shape.x, shape.y);
+    const ta = document.createElement('textarea');
+    ta.className = 'rn-sketch-text-editor';
+    ta.value = shape.text || '';
+    ta.placeholder = '输入文字...';
+    const fontSize = Math.round((shape.fontSize || 16) * state.viewport.zoom);
+    const boxW = Math.max(120, Math.round((shape.w || 180) * state.viewport.zoom));
+    const clampedLeft = clamp(pos.x, 8, Math.max(8, viewWidth - boxW - 8));
+    const clampedTop = clamp(pos.y, 8, Math.max(8, viewHeight - 96));
+    ta.style.left = `${Math.round(clampedLeft)}px`;
+    ta.style.top = `${Math.round(clampedTop)}px`;
+    ta.style.fontSize = `${clamp(fontSize, 11, 56)}px`;
+    ta.style.color = resolveColor(shape.color, theme);
+    ta.style.width = `${boxW}px`;
+
+    const autoGrow = () => {
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.max(30, ta.scrollHeight)}px`;
+    };
+
+    const emitLiveDraft = () => {
+      if (destroyed || !activeTextEditor || activeTextEditor.el !== ta) return;
+      activeTextEditor.dirty = true;
+      ctx.onChange?.(getContent());
+    };
+
+    ta.addEventListener('input', (e) => {
+      autoGrow();
+      if (!e.isComposing) emitLiveDraft();
+    });
+    ta.addEventListener('compositionend', () => {
+      autoGrow();
+      emitLiveDraft();
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) {
+        e.stopPropagation();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 's' || k === 'l' || k === 'k' || k === ',' || k === 'n') {
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelTextEditor();
+        return;
+      }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        commitTextEditor(true);
+        return;
+      }
+      e.stopPropagation();
+    });
+    ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    ta.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    ta.addEventListener('blur', (ev) => {
+      if (!activeTextEditor || activeTextEditor.el !== ta) return;
+      if (!ev.relatedTarget && document.hasFocus() && performance.now() - activeTextEditor.openedAt < 120) {
+        ta.focus({ preventScroll: true });
+        return;
+      }
+      activeTextEditor.blurPending = true;
       activeTextEditor.blurTimer = setTimeout(() => {
         if (activeTextEditor && activeTextEditor.el === ta) {
           commitTextEditor(true);
@@ -142,6 +236,7 @@
       return;
     }
 
+    e.preventDefault();
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {}
@@ -205,18 +300,10 @@
 
     if (activeTool === 'select') {
       const { boxPad, handleTol } = getTouchTolerance(e.pointerType);
-      // Check resize handle on single selected shape first (pick closest handle)
+      // Check resize handle on single selected shape first (protecting inner box body for move)
       const single = getSingleSelectedShape();
       if (single) {
-        let bestHandle = null;
-        let bestDist = Infinity;
-        for (const h of getShapeResizeHandles(single)) {
-          const d = Math.hypot(world.x - h.x, world.y - h.y);
-          if (d <= handleTol && d < bestDist) {
-            bestDist = d;
-            bestHandle = h;
-          }
-        }
+        const bestHandle = hitTestShapeResizeHandle(single, world.x, world.y, handleTol);
         if (bestHandle) {
           activePointerId = e.pointerId;
           activePointerType = e.pointerType || 'mouse';
@@ -230,6 +317,7 @@
 
       const hitId = hitTestTopItem(world.x, world.y, e.pointerType);
       if (hitId) {
+        const wasAlreadySelected = selectedIds.has(hitId);
         if (e.shiftKey) {
           if (selectedIds.has(hitId)) selectedIds.delete(hitId);
           else selectedIds.add(hitId);
@@ -240,17 +328,17 @@
         }
         activePointerId = e.pointerId;
         activePointerType = e.pointerType || 'mouse';
-        startMovingSelection(sx, sy);
+        startMovingSelection(sx, sy, wasAlreadySelected);
         scheduleRender();
         return;
       }
 
-      // If clicking inside current multi-selection bbox, allow dragging selection
+      // If clicking inside current selection bbox, allow dragging selection
       const selBox = getSelectionBBox();
       if (selBox && pointInBBox(world.x, world.y, selBox, boxPad)) {
         activePointerId = e.pointerId;
         activePointerType = e.pointerType || 'mouse';
-        startMovingSelection(sx, sy);
+        startMovingSelection(sx, sy, true);
         scheduleRender();
         return;
       }
@@ -268,10 +356,11 @@
     }
   });
 
-  function startMovingSelection(sx = 0, sy = 0) {
+  function startMovingSelection(sx = 0, sy = 0, alreadySelected = false) {
     dragMode = 'move';
     moveStartScreen = { sx, sy };
     moveActivated = false;
+    moveWasAlreadySelected = alreadySelected;
     moveSnapshots = new Map();
     for (const s of state.strokes) {
       if (selectedIds.has(s.id)) moveSnapshots.set(s.id, deepClone(s.points));
@@ -309,6 +398,10 @@
       eraserCursor.style.display = 'none';
     }
 
+    if (isPanning || dragMode) {
+      if (e.cancelable) e.preventDefault();
+    }
+
     if (isPanning && panStart) {
       state.viewport.x = round1(panStart.vx + (sx - panStart.sx));
       state.viewport.y = round1(panStart.vy + (sy - panStart.sy));
@@ -316,7 +409,28 @@
       return;
     }
 
-    if (!dragMode) return;
+    if (!dragMode) {
+      if (activeTool === 'select' && e.pointerType !== 'touch') {
+        const w = screenToWorld(sx, sy);
+        const { boxPad, handleTol } = getTouchTolerance(e.pointerType);
+        const single = getSingleSelectedShape();
+        const overHandle = single ? hitTestShapeResizeHandle(single, w.x, w.y, handleTol) : null;
+        if (overHandle) {
+          canvas.style.cursor =
+            overHandle.id === 'nw' || overHandle.id === 'se'
+              ? 'nwse-resize'
+              : overHandle.id === 'ne' || overHandle.id === 'sw'
+                ? 'nesw-resize'
+                : 'grab';
+        } else {
+          const selBox = getSelectionBBox();
+          const overItem =
+            (selBox && pointInBBox(w.x, w.y, selBox, boxPad)) || hitTestTopItem(w.x, w.y, e.pointerType);
+          canvas.style.cursor = overItem ? 'move' : 'default';
+        }
+      }
+      return;
+    }
     const world = screenToWorld(sx, sy);
 
     if (dragMode === 'draw' && activeDraftStroke) {
@@ -391,7 +505,8 @@
     if (dragMode === 'move' && moveSnapshots && dragStartWorld) {
       if (!moveActivated && moveStartScreen) {
         const { dragSlop } = getTouchTolerance(activePointerType);
-        if (Math.hypot(sx - moveStartScreen.sx, sy - moveStartScreen.sy) < dragSlop) {
+        const effSlop = moveWasAlreadySelected ? Math.min(dragSlop, activePointerType === 'touch' ? 4 : 1) : dragSlop;
+        if (Math.hypot(sx - moveStartScreen.sx, sy - moveStartScreen.sy) < effSlop) {
           return;
         }
         moveActivated = true;
@@ -453,118 +568,3 @@
         sh.w = round1(Math.max(minW, Math.abs(x2 - x1)));
         sh.h = round1(Math.max(minH, Math.abs(y2 - y1)));
         if (sh.kind === 'text') {
-          const origFs = o.fontSize || 16;
-          const ratio = Math.max(0.4, Math.min(3.0, sh.h / Math.max(20, oh)));
-          sh.fontSize = Math.round(clamp(origFs * ratio, 12, 48));
-          const measured = measureTextBoxBounds(sh);
-          sh.h = measured.h;
-        }
-      }
-      scheduleRender();
-    }
-  }
-
-  canvas.addEventListener('pointermove', handleActivePointerMove);
-  const onWindowPointerMove = (e) => {
-    if ((isPanning || dragMode) && e.target !== canvas) {
-      handleActivePointerMove(e);
-    }
-  };
-  const onWindowPointerUp = (e) => {
-    if ((isPanning || dragMode) && (activePointerId === null || e.pointerId === activePointerId)) {
-      finishPointerInteraction(e);
-    }
-  };
-  const onWindowPointerCancel = (e) => {
-    if ((isPanning || dragMode) && (activePointerId === null || e.pointerId === activePointerId)) {
-      cancelPointerInteraction(e);
-    }
-  };
-  window.addEventListener('pointermove', onWindowPointerMove);
-  window.addEventListener('pointerup', onWindowPointerUp);
-  window.addEventListener('pointercancel', onWindowPointerCancel);
-
-  canvas.addEventListener('pointerleave', () => {
-    eraserCursor.style.display = 'none';
-  });
-
-  function cancelPointerInteraction(e) {
-    if (e && typeof e.pointerId === 'number') {
-      try {
-        if (!canvas.hasPointerCapture || canvas.hasPointerCapture(e.pointerId)) {
-          canvas.releasePointerCapture(e.pointerId);
-        }
-      } catch {}
-    }
-    activePointerId = null;
-    if (isPanning) {
-      isPanning = false;
-      panStart = null;
-      root.dataset.panning = isSpaceDown ? 'ready' : '';
-      return;
-    }
-    if (!dragMode) return;
-    const mode = dragMode;
-    dragMode = null;
-
-    if (mode === 'draw') {
-      activeDraftStroke = null;
-    } else if (mode === 'erase') {
-      hoveredEraseIds.clear();
-    } else if (mode === 'shape') {
-      activeDraftShape = null;
-    } else if (mode === 'marquee') {
-      marqueeRect = null;
-    } else if (mode === 'move' && moveSnapshots) {
-      for (const s of state.strokes) {
-        const origPts = moveSnapshots.get(s.id);
-        if (origPts) s.points = origPts;
-      }
-      for (const sh of state.shapes) {
-        const orig = moveSnapshots.get(sh.id);
-        if (orig) Object.assign(sh, orig);
-      }
-      moveSnapshots = null;
-      moveStartScreen = null;
-      moveActivated = false;
-    } else if (mode === 'resize' && resizeInfo) {
-      const sh = state.shapes.find((s) => s.id === resizeInfo.shapeId);
-      if (sh) Object.assign(sh, resizeInfo.orig);
-      resizeInfo = null;
-    }
-    dragStartWorld = null;
-    lastWorldPt = null;
-    scheduleRender();
-  }
-
-  function finishPointerInteraction(e) {
-    if (e && typeof e.pointerId === 'number') {
-      try {
-        if (!canvas.hasPointerCapture || canvas.hasPointerCapture(e.pointerId)) {
-          canvas.releasePointerCapture(e.pointerId);
-        }
-      } catch {}
-    }
-    activePointerId = null;
-    if (isPanning) {
-      isPanning = false;
-      panStart = null;
-      root.dataset.panning = isSpaceDown ? 'ready' : '';
-      return;
-    }
-
-    if (!dragMode) return;
-    const mode = dragMode;
-    dragMode = null;
-
-    if (mode === 'draw' && activeDraftStroke) {
-      const stroke = activeDraftStroke;
-      activeDraftStroke = null;
-      state.strokes.push(stroke);
-      pushHistory(true);
-    } else if (mode === 'erase') {
-      if (hoveredEraseIds.size > 0) {
-        state.strokes = state.strokes.filter((s) => !hoveredEraseIds.has(s.id));
-        state.shapes = state.shapes.filter((sh) => !hoveredEraseIds.has(sh.id));
-        for (const id of hoveredEraseIds) selectedIds.delete(id);
-        hoveredEraseIds.clear();
