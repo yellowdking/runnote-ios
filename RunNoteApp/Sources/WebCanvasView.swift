@@ -736,7 +736,7 @@ public struct WebCanvasEditorScreen: View {
         .sheet(isPresented: $showMetaSheet) {
             EditorMetaSheetView(
                 note: $controller.currentNote,
-                notebooks: viewModel.config.notebooks
+                notebooks: viewModel.localNotebooks
             ) { updated in
                 controller.saveMetadataUpdate(updated)
             }

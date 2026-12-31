@@ -47,13 +47,11 @@ public struct SettingsSheet: View {
     @State private var relayPingOk: Bool?
     @State private var relayBusy: Bool = false
 
-    // Backup export / import & local snapshots
+    // Backup export / import
     @State private var exportDocument: BackupArchiveDocument?
     @State private var showExporter: Bool = false
     @State private var showImporter: Bool = false
     @State private var exportingBackup: Bool = false
-    @State private var creatingSnapshot: Bool = false
-    @State private var pendingRestoreSnapshot: LocalSnapshotInfo?
     @State private var suppressOcrAutoIndexSave: Bool = false
 
     public init() {}
@@ -69,7 +67,6 @@ public struct SettingsSheet: View {
                     securityCard
                     ocrCard
                     syncRelayCard
-                    localSnapshotsCard
                     backupCard
                 }
                 .padding(16)
@@ -85,26 +82,6 @@ public struct SettingsSheet: View {
             }
             .onAppear {
                 loadInitialStates()
-            }
-            .confirmationDialog(
-                "恢复此快照？",
-                isPresented: Binding(
-                    get: { pendingRestoreSnapshot != nil },
-                    set: { if !$0 { pendingRestoreSnapshot = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let snap = pendingRestoreSnapshot {
-                    Button("恢复", role: .destructive) {
-                        let targetId = snap.id
-                        pendingRestoreSnapshot = nil
-                        dismiss()
-                        Task { await viewModel.restoreLocalSnapshotAsync(id: targetId) }
-                    }
-                }
-                Button("取消", role: .cancel) {
-                    pendingRestoreSnapshot = nil
-                }
             }
             .background(backupExporterAnchor)
             .background(backupImporterAnchor)
@@ -290,81 +267,30 @@ public struct SettingsSheet: View {
                     viewModel.showToast("已复制命令")
                 }
             )
-        }
-    }
 
-    private var localSnapshotsCard: some View {
-        settingsCard(title: "本地快照") {
+            Divider().overlay(palette.borderSubtle)
+
             Button {
-                guard !creatingSnapshot else { return }
-                creatingSnapshot = true
-                Task {
-                    do {
-                        _ = try await viewModel.createLocalSnapshotAsync()
-                        viewModel.showToast("已创建快照")
-                    } catch {
-                        viewModel.showToast(error.localizedDescription)
-                    }
-                    creatingSnapshot = false
-                }
+                dismiss()
+                Task { await viewModel.openWebShareSheet(forNote: nil) }
             } label: {
-                Text(creatingSnapshot ? "创建中…" : "创建快照")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.onAccent)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(palette.accent, in: Capsule())
-            }
-            .disabled(creatingSnapshot)
-
-            if !viewModel.localSnapshots.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(viewModel.localSnapshots) { snap in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(formatSnapshotTime(snap.createdAt))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(palette.textPrimary)
-                                Text(OfficeCodec.formatDocSize(snap.sizeBytes))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.textMuted)
-                            }
-                            Spacer()
-                            Button {
-                                pendingRestoreSnapshot = snap
-                            } label: {
-                                Text("恢复")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(palette.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(palette.bgSurface, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                do {
-                                    try viewModel.deleteLocalSnapshot(id: snap.id)
-                                    viewModel.showToast("已删除")
-                                } catch {
-                                    viewModel.showToast(error.localizedDescription)
-                                }
-                            } label: {
-                                Text("删除")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(palette.danger)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(palette.bgSurface, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(palette.bgInset, in: RoundedRectangle(cornerRadius: RunNoteRadii.sm))
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "link")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.accent)
+                        Text("网页链接")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
                     }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textMuted)
                 }
+                .padding(.vertical, 2)
             }
+            .buttonStyle(.plain)
         }
     }
 
@@ -435,7 +361,6 @@ public struct SettingsSheet: View {
     // MARK: - Actions & Helpers
 
     private func loadInitialStates() {
-        viewModel.refreshLocalSnapshots()
         let ocr = viewModel.config.ocr
         if ocrAutoIndex != ocr.autoIndex {
             suppressOcrAutoIndexSave = true
@@ -597,19 +522,6 @@ public struct SettingsSheet: View {
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd-HHmm"
         return "runnote-\(df.string(from: Date())).rnbak"
-    }
-
-    private func formatSnapshotTime(_ iso: String) -> String {
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        guard let date = f1.date(from: iso) ?? f2.date(from: iso) else {
-            return String(iso.prefix(19))
-        }
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return df.string(from: date)
     }
 
     @ViewBuilder

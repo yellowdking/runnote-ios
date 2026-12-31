@@ -176,7 +176,26 @@ public struct MainShellView: View {
                 .environment(\.runPalette, palette)
         }
         .sheet(isPresented: $viewModel.showSyncSheet) {
-            SyncCenterSheet(initialNote: viewModel.syncShareNote)
+            SyncCenterSheet(
+                initialNote: viewModel.syncShareNote,
+                initialTab: viewModel.syncInitialTab,
+                autoCreateSpace: viewModel.syncAutoCreateSpace
+            )
+            .environmentObject(viewModel)
+            .environment(\.runPalette, palette)
+        }
+        .sheet(isPresented: $viewModel.showWebShareSheet) {
+            WebShareSheetView(note: viewModel.webShareTargetNote)
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
+        .sheet(item: $viewModel.spacePickerNote) { noteItem in
+            SpacePickerSheetView(note: noteItem)
+                .environmentObject(viewModel)
+                .environment(\.runPalette, palette)
+        }
+        .sheet(item: $viewModel.batchAddSpaceTarget) { spaceNb in
+            BatchAddSpaceNotesSheetView(space: spaceNb)
                 .environmentObject(viewModel)
                 .environment(\.runPalette, palette)
         }
@@ -207,6 +226,10 @@ public struct MainShellView: View {
                 viewModel.historyTargetNoteId = nil
                 viewModel.noteLockSetupTargetId = nil
                 viewModel.showSyncSheet = false
+                viewModel.showWebShareSheet = false
+                viewModel.webShareTargetNote = nil
+                viewModel.spacePickerNote = nil
+                viewModel.batchAddSpaceTarget = nil
                 viewModel.showSearchSheet = false
                 viewModel.showSettingsSheet = false
                 viewModel.shareSheetPayload = nil
@@ -328,22 +351,6 @@ public struct MainShellView: View {
                                 .background(palette.accentSoft, in: Capsule())
                             }
                             .buttonStyle(.plain)
-
-                            Button {
-                                Task { await viewModel.openKnowledgeGraph() }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "circle.hexagongrid")
-                                        .font(.system(size: 14, weight: .semibold))
-                                    Text("图谱")
-                                        .font(.system(size: 13, weight: .semibold))
-                                }
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(palette.accentSoft, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -390,21 +397,63 @@ private struct ActiveEditorContainer: View {
     let showBackButton: Bool
     let onToggleSidebar: (() -> Void)?
     @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.runPalette) private var palette
 
     var body: some View {
-        Group {
-            if viewModel.isCurrentNoteLocked {
-                LockedNoteGateView(
-                    note: note,
-                    showBackButton: showBackButton,
-                    onToggleSidebar: onToggleSidebar
-                )
-            } else if note.type == "text" {
-                TextNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
-            } else if note.type == "voice" {
-                VoiceNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
-            } else {
-                WebCanvasEditorScreen(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
+        let inSpace = !note.trashed && VaultManager.isSpaceId(note.notebookId)
+        let readOnly = viewModel.isReadOnlySpaceNote(note)
+        VStack(spacing: 0) {
+            if inSpace && !viewModel.isCurrentNoteLocked {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.accent)
+                    Text(viewModel.spaceOwnerBannerText(for: note))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("复制到笔记本") {
+                        Task { await viewModel.copySpaceNoteToLocal(noteId: note.id) }
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(palette.bgSurface, in: Capsule())
+                    .buttonStyle(.plain)
+
+                    if !readOnly {
+                        Button("取消共享") {
+                            Task { await viewModel.unshareSpaceNote(noteId: note.id) }
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.danger)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(palette.bgSurface, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(palette.accentSoft)
+            }
+
+            Group {
+                if viewModel.isCurrentNoteLocked {
+                    LockedNoteGateView(
+                        note: note,
+                        showBackButton: showBackButton,
+                        onToggleSidebar: onToggleSidebar
+                    )
+                } else if note.type == "text" {
+                    TextNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
+                } else if note.type == "voice" {
+                    VoiceNoteEditorView(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
+                } else {
+                    WebCanvasEditorScreen(note: note, showBackButton: showBackButton, onToggleSidebar: onToggleSidebar)
+                }
             }
         }
     }

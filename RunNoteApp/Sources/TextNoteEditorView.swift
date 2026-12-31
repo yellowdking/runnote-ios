@@ -735,7 +735,7 @@ public struct TextNoteEditorView: View {
             .sheet(isPresented: $showMetaSheet) {
                 EditorMetaSheetView(
                     note: $currentNote,
-                    notebooks: viewModel.config.notebooks
+                    notebooks: viewModel.localNotebooks
                 ) { updatedMeta in
                     currentNote = updatedMeta
                     isDirty = true

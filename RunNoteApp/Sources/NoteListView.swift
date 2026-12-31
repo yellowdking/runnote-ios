@@ -107,24 +107,7 @@ public struct NoteListView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        Task { await viewModel.openKnowledgeGraph() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "circle.hexagongrid")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                            Text("图谱")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(palette.bgInset, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                        ForEach(viewModel.config.notebooks) { nb in
+                        ForEach(viewModel.localNotebooks) { nb in
                             let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == nb.id
                             filterChip(
                                 selected: selected,
@@ -143,13 +126,48 @@ public struct NoteListView: View {
                                 } label: {
                                     Label("重命名", systemImage: "pencil")
                                 }
-                                if viewModel.config.notebooks.count > 1 {
+                                if viewModel.localNotebooks.count > 1 {
                                     Button(role: .destructive) {
                                         viewModel.deleteNotebook(id: nb.id)
                                     } label: {
                                         Label("删除笔记本", systemImage: "trash")
                                     }
                                 }
+                            }
+                        }
+
+                        if !viewModel.spaceNotebooks.isEmpty {
+                            Rectangle()
+                                .fill(palette.borderSubtle)
+                                .frame(width: 1, height: 16)
+
+                            ForEach(viewModel.spaceNotebooks) { sp in
+                                let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == sp.id
+                                Button {
+                                    viewModel.trashedOnly = false
+                                    viewModel.favoriteOnly = false
+                                    viewModel.selectedNotebookId = selected ? nil : sp.id
+                                    viewModel.refreshNotes()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "person.2.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(selected ? palette.onAccent : palette.accent)
+                                        Text(sp.name)
+                                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? palette.onAccent : palette.accent)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? palette.accent : palette.accentSoft, in: Capsule())
+                                    .overlay(
+                                        Capsule().strokeBorder(
+                                            selected ? palette.accent : palette.accent.opacity(0.28),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
 
@@ -205,32 +223,106 @@ public struct NoteListView: View {
                     .padding(.bottom, 6)
                 }
 
+                if let activeSpace = viewModel.activeSpaceNotebook {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.2.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.accent)
+                        Text(activeSpace.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                        Spacer()
+                        Button {
+                            viewModel.batchAddSpaceTarget = activeSpace
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("共享笔记")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 6)
+                }
+
                 // Notes List
                 if viewModel.notes.isEmpty {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         Spacer()
-                        Image(systemName: viewModel.trashedOnly ? "trash" : "note.text")
-                            .font(.system(size: 30))
-                            .foregroundStyle(palette.textMuted.opacity(0.6))
-                        Text(viewModel.trashedOnly ? "废纸篓为空" : "点击右下角 + 新建笔记")
-                            .font(.system(size: 14))
-                            .foregroundStyle(palette.textMuted)
+                        if let activeSpace = viewModel.activeSpaceNotebook {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(palette.accent.opacity(0.7))
+                            Text("暂无笔记")
+                                .font(.system(size: 14))
+                                .foregroundStyle(palette.textMuted)
+                            HStack(spacing: 10) {
+                                Button {
+                                    Task { await viewModel.createNewNote(type: "text") }
+                                } label: {
+                                    Text("新建")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(palette.onAccent)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .background(palette.accent, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    viewModel.batchAddSpaceTarget = activeSpace
+                                } label: {
+                                    Text("共享笔记")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .background(palette.accentSoft, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else {
+                            Image(systemName: viewModel.trashedOnly ? "trash" : "note.text")
+                                .font(.system(size: 30))
+                                .foregroundStyle(palette.textMuted.opacity(0.6))
+                            Text(viewModel.trashedOnly ? "废纸篓为空" : "点击右下角 + 新建笔记")
+                                .font(.system(size: 14))
+                                .foregroundStyle(palette.textMuted)
+                        }
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
                         ForEach(viewModel.notes) { summary in
+                            let inSpace = !summary.trashed && VaultManager.isSpaceId(summary.notebookId)
+                            let readOnly = viewModel.isReadOnlySpaceNote(summary)
                             NoteSummaryRow(
                                 summary: summary,
-                                isSelected: isSplitSidebar && viewModel.selectedNoteId == summary.id
+                                isSelected: isSplitSidebar && viewModel.selectedNoteId == summary.id,
+                                inSpace: inSpace,
+                                spaceBadge: viewModel.spaceOwnerBadge(for: summary)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 Task { await viewModel.openNote(id: summary.id) }
                             }
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if !summary.trashed {
+                                if inSpace {
+                                    Button {
+                                        Task { await viewModel.copySpaceNoteToLocal(noteId: summary.id) }
+                                    } label: {
+                                        Label("复制到笔记本", systemImage: "doc.on.doc")
+                                    }
+                                    .tint(palette.accent)
+                                } else if !summary.trashed {
                                     Button {
                                         Task { await viewModel.openSyncSheet(forNote: summary) }
                                     } label: {
@@ -240,7 +332,15 @@ public struct NoteListView: View {
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if summary.trashed {
+                                if inSpace {
+                                    if !readOnly {
+                                        Button(role: .destructive) {
+                                            Task { await viewModel.unshareSpaceNote(noteId: summary.id) }
+                                        } label: {
+                                            Label("取消共享", systemImage: "person.2.slash")
+                                        }
+                                    }
+                                } else if summary.trashed {
                                     Button(role: .destructive) {
                                         viewModel.deleteNote(summary, permanent: true)
                                     } label: {
@@ -338,14 +438,6 @@ public struct NoteListView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !isSplitSidebar {
                     Button {
-                        Task { await viewModel.openKnowledgeGraph() }
-                    } label: {
-                        Image(systemName: "circle.hexagongrid")
-                            .font(.system(size: 15, weight: .medium))
-                    }
-                    .accessibilityLabel("图谱")
-
-                    Button {
                         Task { await viewModel.openTodoBoard() }
                     } label: {
                         ZStack(alignment: .topTrailing) {
@@ -379,8 +471,8 @@ public struct NoteListView: View {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 16, weight: .medium))
-                        if viewModel.inboxCount > 0 {
-                            Text(viewModel.inboxCount > 9 ? "9+" : "\(viewModel.inboxCount)")
+                        if viewModel.pendingSyncBadgeCount > 0 {
+                            Text(viewModel.pendingSyncBadgeCount > 9 ? "9+" : "\(viewModel.pendingSyncBadgeCount)")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(palette.onAccent)
                                 .padding(.horizontal, 4)
@@ -487,8 +579,47 @@ public struct NoteListView: View {
 
     @ViewBuilder
     private func noteContextMenu(for summary: NoteSummary) -> some View {
-        if !summary.trashed {
+        let inSpace = !summary.trashed && VaultManager.isSpaceId(summary.notebookId)
+        let readOnly = viewModel.isReadOnlySpaceNote(summary)
+        if inSpace {
+            Button {
+                Task { await viewModel.copySpaceNoteToLocal(noteId: summary.id) }
+            } label: {
+                Label("复制到笔记本", systemImage: "doc.on.doc")
+            }
+            if !summary.noteLocked {
+                Button {
+                    Task { await viewModel.openWebShareSheet(forNote: summary) }
+                } label: {
+                    Label("网页链接", systemImage: "link")
+                }
+            }
+            if !readOnly {
+                Divider()
+                Button(role: .destructive) {
+                    Task { await viewModel.unshareSpaceNote(noteId: summary.id) }
+                } label: {
+                    Label("取消共享", systemImage: "person.2.slash")
+                }
+            }
+        } else if !summary.trashed {
             let lockedEffective = viewModel.isNoteLockedEffective(summary.id)
+            if !summary.noteLocked {
+                Button {
+                    if viewModel.spaceNotebooks.isEmpty {
+                        Task { await viewModel.openSpacesTab(autoCreate: true) }
+                    } else {
+                        viewModel.spacePickerNote = summary
+                    }
+                } label: {
+                    Label("共享到空间", systemImage: "person.2.fill")
+                }
+                Button {
+                    Task { await viewModel.openWebShareSheet(forNote: summary) }
+                } label: {
+                    Label("网页链接", systemImage: "link")
+                }
+            }
             if lockedEffective {
                 Button {
                     Task { await viewModel.openNote(id: summary.id) }
@@ -581,26 +712,36 @@ public struct NoteListView: View {
 private struct NoteSummaryRow: View {
     let summary: NoteSummary
     let isSelected: Bool
+    var inSpace: Bool = false
+    var spaceBadge: String? = nil
     @Environment(\.runPalette) private var palette
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 NoteTypeBadgeView(type: summary.type)
-                if summary.pinned {
+                if inSpace, let badge = spaceBadge, !badge.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.2.fill")
+                            .font(.system(size: 10))
+                        Text(badge)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(palette.accentSoft, in: Capsule())
+                }
+                if !inSpace && summary.pinned {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(palette.accent)
                 }
-                if summary.favorite {
+                if !inSpace && summary.favorite {
                     Image(systemName: "star.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(palette.amber)
-                }
-                if summary.syncBadge != "none" {
-                    Circle()
-                        .fill(summary.syncBadge == "synced" ? palette.success : palette.amber)
-                        .frame(width: 7, height: 7)
                 }
                 Spacer()
                 Text(formatRelativeIso(summary.updatedAt))
@@ -645,9 +786,20 @@ private struct NoteSummaryRow: View {
             RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
                 .fill(isSelected ? palette.accentSoft : palette.bgSurface)
         )
+        .overlay(alignment: .leading) {
+            if inSpace {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(palette.accent)
+                    .frame(width: 3)
+                    .padding(.vertical, 10)
+            }
+        }
         .overlay(
             RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
-                .strokeBorder(isSelected ? palette.accent.opacity(0.45) : palette.borderSubtle, lineWidth: 1)
+                .strokeBorder(
+                    isSelected ? palette.accent.opacity(0.45) : (inSpace ? palette.accent.opacity(0.28) : palette.borderSubtle),
+                    lineWidth: 1
+                )
         )
     }
 }

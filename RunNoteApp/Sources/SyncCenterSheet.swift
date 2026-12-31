@@ -63,6 +63,8 @@ private struct LiveIncomingPreview: Equatable {
 
 public struct SyncCenterSheet: View {
     public let initialNote: NoteSummary?
+    public let initialTab: String?
+    public let autoCreateSpace: Bool
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.runPalette) private var palette
@@ -91,8 +93,14 @@ public struct SyncCenterSheet: View {
     @State private var sessionGeneration: UInt64 = 0
     @State private var activeSessionTask: Task<Void, Never>?
 
-    public init(initialNote: NoteSummary? = nil) {
+    public init(
+        initialNote: NoteSummary? = nil,
+        initialTab: String? = nil,
+        autoCreateSpace: Bool = false
+    ) {
         self.initialNote = initialNote
+        self.initialTab = initialTab
+        self.autoCreateSpace = autoCreateSpace
     }
 
     public var body: some View {
@@ -132,6 +140,13 @@ public struct SyncCenterSheet: View {
                         if let note = initialNote {
                             sendNoteSection(note)
                         }
+                    case "spaces":
+                        SharedSpacesTabView(
+                            devices: devices,
+                            autoCreateOnAppear: autoCreateSpace,
+                            onStatusMessage: { statusHint = $0 },
+                            onRefreshAll: { await refreshAll() }
+                        )
                     case "pair":
                         pairAndDevicesSection
                     default:
@@ -153,7 +168,11 @@ public struct SyncCenterSheet: View {
                 }
             }
             .onAppear {
-                activeTab = initialNote != nil ? "send" : "recv"
+                if let explicit = initialTab, !explicit.isEmpty {
+                    activeTab = explicit
+                } else {
+                    activeTab = initialNote != nil ? "send" : "recv"
+                }
                 Task { await refreshAllAndPing() }
             }
             .onDisappear {
@@ -177,6 +196,9 @@ public struct SyncCenterSheet: View {
         }
         let recvTitle = inboxItems.isEmpty ? "接收" : "接收 (\(inboxItems.count))"
         list.append(("recv", recvTitle))
+        let invCount = viewModel.spacesSnapshot.invites.count
+        let spaceTitle = invCount > 0 ? "空间 (\(invCount))" : "空间"
+        list.append(("spaces", spaceTitle))
         list.append(("pair", "设备"))
         return list
     }
@@ -552,6 +574,24 @@ public struct SyncCenterSheet: View {
                 }
                 .disabled(busy)
             }
+
+            if !liveNote.noteLocked {
+                Button {
+                    dismiss()
+                    Task { await viewModel.openWebShareSheet(forNote: liveNote) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "link")
+                        Text("生成临时网页链接")
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(palette.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -853,6 +893,7 @@ public struct SyncCenterSheet: View {
         relayMode = st.mode
         deviceLabel = st.deviceLabel
         devices = await viewModel.syncBridge.listDevices()
+        await viewModel.refreshSpaces()
         await refreshInboxOnly()
     }
 

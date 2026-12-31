@@ -39,6 +39,14 @@ public final class AppViewModel: ObservableObject {
     @Published public var showSettingsSheet: Bool = false
     @Published public var showSyncSheet: Bool = false
     @Published public var syncShareNote: NoteSummary?
+    @Published public var syncInitialTab: String?
+    @Published public var syncAutoCreateSpace: Bool = false
+    @Published public var showWebShareSheet: Bool = false
+    @Published public var webShareTargetNote: NoteSummary?
+    @Published public var spacePickerNote: NoteSummary?
+    @Published public var batchAddSpaceTarget: Notebook?
+    @Published public var spacesSnapshot: SpacesSnapshot = SpacesSnapshot()
+    @Published public var peerLabelMap: [String: String] = [:]
     @Published public var historyTargetNoteId: String?
     @Published public var noteLockSetupTargetId: String?
     @Published public var noteLockStateRevision: UInt64 = 0
@@ -60,6 +68,7 @@ public final class AppViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var todoNotificationSyncTask: Task<Void, Never>?
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
+    private var spacesObserverTask: Task<Void, Never>?
 
     public init() {
         let v = VaultManager(appVersion: "4.9.6")
@@ -67,6 +76,13 @@ public final class AppViewModel: ObservableObject {
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
         Self.cleanupTemporaryExports()
+
+        spacesObserverTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .runNoteSharedSpacesDidChange) {
+                guard let self, !Task.isCancelled else { break }
+                await self.handleSharedSpacesChangedNotification()
+            }
+        }
 
         bootstrapTask = Task {
             await bootstrap()
@@ -242,6 +258,12 @@ public final class AppViewModel: ObservableObject {
         showQuickCaptureSheet = false
         showTodoBoardSheet = false
         showKnowledgeGraphSheet = false
+        showWebShareSheet = false
+        webShareTargetNote = nil
+        spacePickerNote = nil
+        batchAddSpaceTarget = nil
+        spacesSnapshot = SpacesSnapshot()
+        peerLabelMap = [:]
         noteLockSetupTargetId = nil
         noteLockStateRevision &+= 1
         shareSheetPayload = nil
@@ -308,6 +330,7 @@ public final class AppViewModel: ObservableObject {
         refreshNotes()
         localSnapshots = vault.listLocalSnapshots()
         _ = await syncBridge.pruneInactiveDevices(force: false)
+        await refreshSpaces()
         await refreshInboxSilently()
         if let pendingMode = pendingQuickCaptureMode {
             pendingQuickCaptureMode = nil
@@ -406,6 +429,7 @@ public final class AppViewModel: ObservableObject {
                     reloadActiveNoteIfAffected(updatedIds: affected)
                     showToast("已同步 \(pulled.count) 篇笔记")
                 }
+                await refreshSpaces()
                 await refreshInboxSilently()
             }
         case .inactive:
@@ -492,10 +516,20 @@ public final class AppViewModel: ObservableObject {
         recordUserActivity()
         openNoteGeneration &+= 1
         await flushActiveEditorIfNeeded()
-        let nbId = selectedNotebookId ?? config.notebooks.first?.id
-        guard let created = try? vault.createNote(type: type, notebookId: nbId) else {
+        let inSpace = selectedNotebookId.map { VaultManager.isSpaceId($0) } ?? false
+        let nbId = selectedNotebookId ?? localNotebooks.first?.id
+        guard var created = try? vault.createNote(type: type, notebookId: nbId) else {
             showToast("新建失败")
             return
+        }
+        if inSpace {
+            let owner = spacesSnapshot.localDeviceId
+            if !owner.isEmpty {
+                created.spaceOwnerId = owner
+                _ = try? vault.saveNote(created, skipAutoHistory: true)
+                created = (try? vault.getNote(noteId: created.id)) ?? created
+            }
+            pushSpaceNoteInBackground(noteId: created.id)
         }
         trashedOnly = false
         refreshNotes()
@@ -506,6 +540,9 @@ public final class AppViewModel: ObservableObject {
     @discardableResult
     public func saveNote(_ updated: Note, skipAutoHistory: Bool = false) -> NoteSummary? {
         guard vaultStatus.unlocked else { return nil }
+        if isReadOnlySpaceNote(updated) {
+            return nil
+        }
         recordUserActivity()
         guard let summary = try? vault.saveNote(updated, skipAutoHistory: skipAutoHistory) else {
             return nil
@@ -515,7 +552,9 @@ public final class AppViewModel: ObservableObject {
         }
         refreshNotes()
 
-        if summary.autoPush {
+        if VaultManager.isSpaceId(updated.notebookId) && !updated.trashed {
+            pushSpaceNoteInBackground(noteId: updated.id)
+        } else if summary.autoPush {
             let noteId = updated.id
             let bgToken = BackgroundTaskToken(name: "RunNoteAutoPush")
             Task.detached(priority: .utility) { [syncBridge] in
@@ -746,6 +785,8 @@ public final class AppViewModel: ObservableObject {
     public func openSyncSheet(forNote summary: NoteSummary? = nil) async {
         await flushActiveEditorIfNeeded()
         syncShareNote = summary
+        syncInitialTab = nil
+        syncAutoCreateSpace = false
         showSyncSheet = true
     }
 
