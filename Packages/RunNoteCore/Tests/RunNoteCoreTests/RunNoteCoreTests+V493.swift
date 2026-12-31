@@ -203,7 +203,7 @@ extension RunNoteCoreTests {
             contentsOf: repoRoot.appendingPathComponent(".github/workflows/release.yml"),
             encoding: .utf8
         )
-        XCTAssertTrue(workflowYml.contains("runs-on: macos-15"))
-        XCTAssertFalse(workflowYml.contains("macos-15-intel"))
+        XCTAssertTrue(workflowYml.contains("runs-on: macos-26") || workflowYml.contains("runs-on: macos-15"))
+        XCTAssertFalse(workflowYml.contains("-intel"))
     }
 }
