@@ -766,7 +766,7 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
                 defer { endProcessing(preview.itemId) }
                 let op = (inline?["op"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if manifest.blobs.isEmpty {
-                    if !senderId.isEmpty && await isActivePairedDevice(senderId) {
+                    if !senderId.isEmpty, await isActivePairedDevice(senderId) {
                         await handleZeroBlobSpaceOp(
                             op: op,
                             senderId: senderId,
@@ -783,7 +783,7 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
                         autoAck: true
                     ) {
                         defer { rec.cleanupTempFiles() }
-                        if !senderId.isEmpty && await isActivePairedDevice(senderId) && op == "space_note" {
+                        if !senderId.isEmpty, op == "space_note", await isActivePairedDevice(senderId) {
                             await handleIncomingSpaceNote(senderId: senderId, parcel: rec, inline: inline)
                         }
                     }
