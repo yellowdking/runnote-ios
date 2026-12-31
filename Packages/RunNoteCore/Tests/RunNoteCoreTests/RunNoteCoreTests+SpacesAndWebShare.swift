@@ -57,7 +57,7 @@ extension RunNoteCoreTests {
         let mergeNew = try vault.applyIncomingSyncNote(incomingNote: incomingNew, senderId: "peer-a")
         XCTAssertEqual(mergeNew.action, "created")
         let listed = try vault.listNotes()
-        XCTAssertEqual(listed.first?.id, "incoming-top-1")
+        XCTAssertEqual(listed.first(where: { !$0.pinned })?.id, "incoming-top-1")
         XCTAssertLessThan(mergeNew.summary.sortOrder, existing.sortOrder)
 
         // 3. Conflict Case 4 (`incomingWinsMain == false`) records `localHash` baseline and deduplicates conflict copy
@@ -87,14 +87,17 @@ extension RunNoteCoreTests {
         XCTAssertNotNil(c1.conflictCopy)
         XCTAssertEqual(c1.note.syncMeta.peers["peer-a"]?.lastSyncedHash, localHash)
 
-        // Re-receiving identical remote conflict must NOT spawn duplicate conflict copies
+        // Re-receiving identical remote conflict hits Case 2 idempotent unchanged (zero duplicate conflict copies!)
+        let countBeforeRepeat = try vault.listNotes().count
         let c2 = try vault.applyIncomingSyncNote(
             incomingNote: olderRemote,
             senderId: "peer-a",
             incomingRev: 2,
             incomingBaseHash: baseHash
         )
-        XCTAssertEqual(c2.conflictCopy?.id, c1.conflictCopy?.id)
+        XCTAssertEqual(c2.action, "unchanged")
+        XCTAssertNil(c2.conflictCopy)
+        XCTAssertEqual(try vault.listNotes().count, countBeforeRepeat)
     }
 
     func testSharedSpacesIsolationOwnerPublishUnshareAndCopyToLocal() async throws {
