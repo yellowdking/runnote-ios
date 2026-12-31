@@ -341,6 +341,12 @@ public enum NoteCodec {
 
     private static func normalizeNFC(_ value: JSONValue) -> JSONValue {
         switch value {
+        case .double(let d):
+            // Cross-platform canonical integer parity (`1.0 == 1`, `0.0 == 0`) with Desktop & Android
+            if d.isFinite && d.rounded(.towardZero) == d && abs(d) < 9_007_199_254_740_992.0 {
+                return .int(Int64(d))
+            }
+            return value
         case .string(let s):
             return .string(s.precomposedStringWithCanonicalMapping)
         case .array(let arr):
@@ -1410,7 +1416,9 @@ public enum NoteCodec {
             searchText: isLocked ? maskedSearchText : rawSearchText,
             ocrText: isLocked ? "" : String(effOcr.prefix(4000)),
             noteLocked: isLocked,
-            noteLockBiometric: isLocked ? (note.noteLock?.biometricAllowed ?? false) : false
+            noteLockBiometric: isLocked ? (note.noteLock?.biometricAllowed ?? false) : false,
+            spaceOwnerId: note.spaceOwnerId,
+            spaceSourceNoteId: note.spaceSourceNoteId
         )
     }
 

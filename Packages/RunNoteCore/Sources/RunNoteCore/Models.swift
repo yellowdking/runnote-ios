@@ -365,6 +365,8 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
     public var conflictOf: String?
     public var syncMeta: SyncMeta
     public var noteLock: NoteLockInfo?
+    public var spaceOwnerId: String
+    public var spaceSourceNoteId: String
 
     public init(
         schemaVersion: Int = 2,
@@ -383,7 +385,9 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         content: [String: JSONValue]? = nil,
         conflictOf: String? = nil,
         syncMeta: SyncMeta = SyncMeta(),
-        noteLock: NoteLockInfo? = nil
+        noteLock: NoteLockInfo? = nil,
+        spaceOwnerId: String = "",
+        spaceSourceNoteId: String = ""
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -402,12 +406,15 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         self.conflictOf = conflictOf
         self.syncMeta = syncMeta
         self.noteLock = (noteLock?.enabled == true) ? noteLock : nil
+        self.spaceOwnerId = spaceOwnerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.spaceSourceNoteId = spaceSourceNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, id, type, title, notebookId, tags
         case pinned, favorite, trashed, trashedAt, createdAt, updatedAt
         case sortOrder, content, conflictOf, syncMeta, noteLock
+        case spaceOwnerId, spaceSourceNoteId
     }
 
     public init(from decoder: Decoder) throws {
@@ -440,6 +447,10 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         } else {
             self.noteLock = nil
         }
+        self.spaceOwnerId = ((try? c.decodeIfPresent(String.self, forKey: .spaceOwnerId)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.spaceSourceNoteId = ((try? c.decodeIfPresent(String.self, forKey: .spaceSourceNoteId)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func fromJSONValue(_ root: JSONValue) throws -> Note {
@@ -515,7 +526,9 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
             content: content,
             conflictOf: conflictOf,
             syncMeta: sm,
-            noteLock: parsedLock
+            noteLock: parsedLock,
+            spaceOwnerId: d["spaceOwnerId"]?.stringValue ?? "",
+            spaceSourceNoteId: d["spaceSourceNoteId"]?.stringValue ?? ""
         )
     }
 
@@ -566,6 +579,12 @@ public struct Note: Codable, Sendable, Equatable, Identifiable {
         if let nl = noteLock, nl.enabled {
             root["noteLock"] = nl.toJSONValue()
         }
+        if !spaceOwnerId.isEmpty {
+            root["spaceOwnerId"] = .string(spaceOwnerId)
+        }
+        if !spaceSourceNoteId.isEmpty {
+            root["spaceSourceNoteId"] = .string(spaceSourceNoteId)
+        }
         return .object(root)
     }
 }
@@ -594,6 +613,8 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     public var ocrText: String
     public var noteLocked: Bool
     public var noteLockBiometric: Bool
+    public var spaceOwnerId: String
+    public var spaceSourceNoteId: String
 
     public init(
         id: String,
@@ -616,7 +637,9 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         searchText: String = "",
         ocrText: String = "",
         noteLocked: Bool = false,
-        noteLockBiometric: Bool = false
+        noteLockBiometric: Bool = false,
+        spaceOwnerId: String = "",
+        spaceSourceNoteId: String = ""
     ) {
         self.id = id
         self.type = type
@@ -639,12 +662,14 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.ocrText = ocrText
         self.noteLocked = noteLocked
         self.noteLockBiometric = noteLockBiometric
+        self.spaceOwnerId = spaceOwnerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.spaceSourceNoteId = spaceSourceNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, type, title, notebookId, tags, pinned, favorite, trashed, trashedAt
         case createdAt, updatedAt, sortOrder, rev, syncBadge, syncedPeers, autoPush, excerpt, searchText, ocrText
-        case noteLocked, noteLockBiometric
+        case noteLocked, noteLockBiometric, spaceOwnerId, spaceSourceNoteId
     }
 
     public init(from decoder: Decoder) throws {
@@ -672,6 +697,10 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.ocrText = (try? c.decodeIfPresent(String.self, forKey: .ocrText)) ?? ""
         self.noteLocked = (try? c.decodeIfPresent(Bool.self, forKey: .noteLocked)) ?? false
         self.noteLockBiometric = (try? c.decodeIfPresent(Bool.self, forKey: .noteLockBiometric)) ?? false
+        self.spaceOwnerId = ((try? c.decodeIfPresent(String.self, forKey: .spaceOwnerId)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.spaceSourceNoteId = ((try? c.decodeIfPresent(String.self, forKey: .spaceSourceNoteId)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

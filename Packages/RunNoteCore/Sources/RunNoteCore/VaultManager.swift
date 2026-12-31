@@ -787,10 +787,19 @@ public final class VaultManager: @unchecked Sendable {
     ) throws -> [NoteSummary] {
         try synchronized {
             _ = try requireUnlocked()
+            let cleanNb = notebookId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wantSpace = (cleanNb != nil && Self.isSpaceId(cleanNb))
             return index.values.filter { entry in
-                entry.trashed == trashed
-                    && (type == nil || type!.isEmpty || entry.type == type)
-                    && (notebookId == nil || notebookId!.isEmpty || entry.notebookId == notebookId)
+                let entryInSpace = Self.isSpaceId(entry.notebookId)
+                if trashed {
+                    if !entry.trashed || entryInSpace { return false }
+                } else if wantSpace {
+                    if entry.trashed || entry.notebookId?.lowercased() != cleanNb?.lowercased() { return false }
+                } else {
+                    if entry.trashed || entryInSpace { return false }
+                    if let nb = cleanNb, !nb.isEmpty, entry.notebookId != nb { return false }
+                }
+                return (type == nil || type!.isEmpty || entry.type == type)
                     && (tag == nil || tag!.isEmpty || entry.tags.contains(tag!))
                     && (!favoriteOnly || entry.favorite)
             }.sorted { a, b in
@@ -842,7 +851,9 @@ public final class VaultManager: @unchecked Sendable {
             content: raw.content,
             conflictOf: raw.conflictOf,
             syncMeta: raw.syncMeta,
-            noteLock: raw.noteLock
+            noteLock: raw.noteLock,
+            spaceOwnerId: raw.spaceOwnerId,
+            spaceSourceNoteId: raw.spaceSourceNoteId
         )
         let cleanOcr = String((prevOcrText.isEmpty ? cleanNote.syncMeta.ocrText : prevOcrText).prefix(4000))
         var sm = NoteCodec.normalizeSyncMeta(cleanNote.syncMeta, note: cleanNote)
@@ -870,7 +881,7 @@ public final class VaultManager: @unchecked Sendable {
             _ = try requireUnlocked()
             let rawType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let ntype = NoteBlockRegistry.shared.isRegisteredNoteType(rawType) ? rawType : "text"
-            let nb = notebookId ?? config.notebooks.first?.id
+            let nb = notebookId ?? config.notebooks.first(where: { !Self.isSpaceId($0.id) })?.id
             let draft = Note(
                 id: UUID().uuidString.lowercased(),
                 type: ntype,
@@ -926,7 +937,13 @@ public final class VaultManager: @unchecked Sendable {
                 content: note.content,
                 conflictOf: note.conflictOf ?? existingDisk?.conflictOf,
                 syncMeta: note.syncMeta,
-                noteLock: note.noteLock
+                noteLock: note.noteLock,
+                spaceOwnerId: Self.isSpaceId(note.notebookId)
+                    ? (!note.spaceOwnerId.isEmpty ? note.spaceOwnerId : (existingDisk?.spaceOwnerId ?? ""))
+                    : "",
+                spaceSourceNoteId: Self.isSpaceId(note.notebookId)
+                    ? (!note.spaceSourceNoteId.isEmpty ? note.spaceSourceNoteId : (existingDisk?.spaceSourceNoteId ?? ""))
+                    : ""
             )
 
             let prevSync = NoteCodec.normalizeSyncMeta(existingDisk?.syncMeta ?? note.syncMeta, note: existingDisk ?? cleanBase)

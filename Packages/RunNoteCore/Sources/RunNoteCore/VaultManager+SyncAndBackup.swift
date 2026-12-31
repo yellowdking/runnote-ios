@@ -63,11 +63,12 @@ extension VaultManager {
                 }
             }
 
-            let nonTrashedCount = index.values.reduce(0) { $0 + ($1.trashed ? 0 : 1) }
+            let nonTrashedCount = index.values.reduce(0) { $0 + (($1.trashed || Self.isSpaceId($1.notebookId)) ? 0 : 1) }
             if ftsEngine.indexedCount == 0 && nonTrashedCount > 0 {
                 rebuildFtsIndexUnlocked(persistDocCache: true)
             }
-            return ftsEngine.search(query: q, scope: normScope, summaries: index, limit: 50)
+            let localSummaries = index.filter { !Self.isSpaceId($0.value.notebookId) }
+            return ftsEngine.search(query: q, scope: normScope, summaries: localSummaries, limit: 50)
         }
     }
 
@@ -81,7 +82,7 @@ extension VaultManager {
         var cacheDirty = false
         var visualCacheDirty = false
 
-        for (nid, summary) in index where !summary.trashed {
+        for (nid, summary) in index where !summary.trashed && !Self.isSpaceId(summary.notebookId) {
             guard let f = try? noteFile(nid),
                   FileManager.default.fileExists(atPath: f.path),
                   let note = try? readEncryptedNote(f, noteId: nid, key: key) else {
@@ -120,7 +121,7 @@ extension VaultManager {
     }
 
     internal func syncFtsForNoteUnlocked(_ note: Note, summary: NoteSummary, persistDocCache: Bool) {
-        if note.trashed || summary.trashed {
+        if note.trashed || summary.trashed || Self.isSpaceId(note.notebookId) || Self.isSpaceId(summary.notebookId) {
             ftsEngine.remove(noteId: note.id)
             return
         }
@@ -253,7 +254,7 @@ extension VaultManager {
 
             var excluded: Set<String> = [cleanId]
             for (nid, summary) in index {
-                if summary.trashed || isNoteLockedEffectiveUnlocked(nid) {
+                if summary.trashed || Self.isSpaceId(summary.notebookId) || isNoteLockedEffectiveUnlocked(nid) {
                     excluded.insert(nid)
                 }
             }
@@ -1004,7 +1005,10 @@ extension VaultManager {
         incomingBaseHash: String = "",
         incomingOcrText: String = "",
         incomingOcrAssetIds: [String] = [],
-        incomingSyncedAssetIds: [String] = []
+        incomingSyncedAssetIds: [String] = [],
+        forceNotebookId: String? = nil,
+        forceTrashed: Bool? = nil,
+        forceSpaceOwnerId: String? = nil
     ) throws -> IncomingMergeResult {
         try synchronized {
             let key = try requireUnlocked()
@@ -1034,6 +1038,21 @@ extension VaultManager {
             inc.id = cleanId
             inc.type = ntype
             inc.content = normContent
+            if let fNb = forceNotebookId {
+                inc.notebookId = fNb
+            } else if Self.isSpaceId(inc.notebookId) {
+                inc.notebookId = nil
+            }
+            if let fTrashed = forceTrashed {
+                inc.trashed = fTrashed
+                if !fTrashed { inc.trashedAt = nil }
+            }
+            if let fOwner = forceSpaceOwnerId {
+                inc.spaceOwnerId = fOwner.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            } else if !Self.isSpaceId(inc.notebookId) {
+                inc.spaceOwnerId = ""
+                inc.spaceSourceNoteId = ""
+            }
 
             let incNormHash = NoteCodec.computeNoteContentHash(inc)
             let incHash = incomingContentHash.isEmpty ? incNormHash : incomingContentHash
@@ -1046,8 +1065,13 @@ extension VaultManager {
                 incomingSyncedAssetIds + NoteParcelCodec.collectNoteAssetIds(inc)
             ).filter { hasAsset($0) }
 
-            // Case 1: New note
+            // Case 1: New note (place newly received note at TOP of list)
             if !FileManager.default.fileExists(atPath: try noteFile(cleanId).path) {
+                inc.sortOrder = nextTopSortOrder(pinned: inc.pinned)
+                if Self.isSpaceId(inc.notebookId) {
+                    inc.pinned = false
+                    inc.favorite = false
+                }
                 var created = try createNoteInternal(inc, prevOcrText: incOcr, persistIdx: false)
                 let savedHash = NoteCodec.computeNoteContentHash(created)
                 let peerRec = SyncPeerInfo(
@@ -1138,12 +1162,25 @@ extension VaultManager {
             let localCleanSinceSync = !lastSyncedHash.isEmpty && localHash == lastSyncedHash
             let knownCleanBases = Set([localHash, lastSyncedHash, peerLastHash].filter { !$0.isEmpty })
             let incomingExtendsLocal = !incBase.isEmpty && (incBase == localHash || (localCleanSinceSync && knownCleanBases.contains(incBase)))
-            let isFastForward = incomingExtendsLocal || localCleanSinceSync || (incBase.isEmpty && lastSyncedHash.isEmpty)
+            let isSpaceUpdate = Self.isSpaceId(forceNotebookId ?? localNote.notebookId)
+            let isFastForward = isSpaceUpdate || incomingExtendsLocal || localCleanSinceSync || (incBase.isEmpty && lastSyncedHash.isEmpty)
 
-            // Case 3: Clean fast-forward
+            // Case 3: Clean fast-forward (and owner-authoritative shared space updates)
             if isFastForward {
-                _ = try? writeHistorySnapshot(localNote, label: "同步前", auto: true)
+                if !isSpaceUpdate {
+                    _ = try? writeHistorySnapshot(localNote, label: "同步前", auto: true)
+                }
                 var merged = localNote
+                if let fNb = forceNotebookId {
+                    merged.notebookId = fNb
+                    if Self.isSpaceId(fNb) {
+                        merged.pinned = false
+                        merged.favorite = false
+                    }
+                }
+                if let fOwner = forceSpaceOwnerId, !fOwner.isEmpty {
+                    merged.spaceOwnerId = fOwner.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
                 let cleanIncTitle = inc.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 merged.title = cleanIncTitle.isEmpty ? localNote.title : cleanIncTitle
                 merged.tags = inc.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -1204,24 +1241,42 @@ extension VaultManager {
             }()
             let existingOcr = String((!localSync.ocrText.isEmpty ? localSync.ocrText : (index[cleanId]?.ocrText ?? "")).prefix(4000))
 
+            let conflictTargetNotebook: String? = Self.isSpaceId(localNote.notebookId) ? nil : localNote.notebookId
+            let hasDuplicateConflictCopy: (String) -> NoteSummary? = { targetHash in
+                for (cid, csum) in self.index where !csum.trashed && cid != cleanId {
+                    if let cf = try? self.noteFile(cid),
+                       let cn = try? self.readEncryptedNote(cf, noteId: cid, key: key),
+                       cn.conflictOf == cleanId,
+                       NoteCodec.computeNoteContentHash(cn) == targetHash {
+                        return csum
+                    }
+                }
+                return nil
+            }
+
             if incomingWinsMain {
-                let copyNote = try createNoteInternal(
-                    Note(
-                        id: UUID().uuidString.lowercased(),
-                        type: localNote.type,
-                        title: "\(localNote.title)（冲突副本）",
-                        notebookId: localNote.notebookId,
-                        tags: localNote.tags,
-                        pinned: false,
-                        sortOrder: localNote.sortOrder + 1.0,
-                        content: localNote.content,
-                        conflictOf: cleanId,
-                        noteLock: localNote.noteLock
-                    ),
-                    prevOcrText: existingOcr,
-                    persistIdx: true
-                )
-                let conflictSummary = index[copyNote.id]
+                let conflictSummary: NoteSummary?
+                if let existingDup = hasDuplicateConflictCopy(localHash) {
+                    conflictSummary = existingDup
+                } else {
+                    let copyNote = try createNoteInternal(
+                        Note(
+                            id: UUID().uuidString.lowercased(),
+                            type: localNote.type,
+                            title: "\(localNote.title)（冲突副本）",
+                            notebookId: conflictTargetNotebook,
+                            tags: localNote.tags,
+                            pinned: false,
+                            sortOrder: localNote.sortOrder + 1.0,
+                            content: localNote.content,
+                            conflictOf: cleanId,
+                            noteLock: localNote.noteLock
+                        ),
+                        prevOcrText: existingOcr,
+                        persistIdx: true
+                    )
+                    conflictSummary = index[copyNote.id]
+                }
 
                 var mainNote = localNote
                 let cleanIncTitle = inc.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1272,31 +1327,36 @@ extension VaultManager {
                 return IncomingMergeResult(action: "conflict", note: finalMain, summary: mainSummary, conflictCopy: conflictSummary)
             } else {
                 let incTitle = inc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? localNote.title : inc.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                let copyNote = try createNoteInternal(
-                    Note(
-                        id: UUID().uuidString.lowercased(),
-                        type: inc.type,
-                        title: "\(incTitle)（冲突副本）",
-                        notebookId: localNote.notebookId,
-                        tags: inc.tags,
-                        pinned: false,
-                        sortOrder: localNote.sortOrder + 1.0,
-                        content: inc.content,
-                        conflictOf: cleanId,
-                        noteLock: inc.noteLock
-                    ),
-                    prevOcrText: incOcr,
-                    persistIdx: true
-                )
-                let conflictSummary = index[copyNote.id]
+                let conflictSummary: NoteSummary?
+                if let existingDup = hasDuplicateConflictCopy(incNormHash) {
+                    conflictSummary = existingDup
+                } else {
+                    let copyNote = try createNoteInternal(
+                        Note(
+                            id: UUID().uuidString.lowercased(),
+                            type: inc.type,
+                            title: "\(incTitle)（冲突副本）",
+                            notebookId: conflictTargetNotebook,
+                            tags: inc.tags,
+                            pinned: false,
+                            sortOrder: localNote.sortOrder + 1.0,
+                            content: inc.content,
+                            conflictOf: cleanId,
+                            noteLock: inc.noteLock
+                        ),
+                        prevOcrText: incOcr,
+                        persistIdx: true
+                    )
+                    conflictSummary = index[copyNote.id]
+                }
                 let mainSummary = try recordNoteSynced(
                     noteId: cleanId,
                     peerId: peerKey,
                     peerLabel: senderLabel,
                     peerPlatform: senderPlatform,
-                    syncedHash: incHash,
+                    syncedHash: localHash,
                     peerLastHash: incHash,
-                    syncedRev: incRev,
+                    syncedRev: max(localSync.rev, incRev),
                     syncedAssetIds: verifiedSyncedAssets
                 )
                 let finalMain = try getNote(noteId: cleanId)

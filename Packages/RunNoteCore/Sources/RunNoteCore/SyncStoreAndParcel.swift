@@ -15,6 +15,162 @@ public struct SyncUserError: LocalizedError, Sendable, Equatable {
     public var errorDescription: String? { message }
 }
 
+public struct SharedSpaceMember: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { deviceId }
+    public var deviceId: String
+    public var label: String
+    public var platform: String
+    public var status: String // "pending" | "active"
+    public var updatedAt: Int64
+
+    public init(
+        deviceId: String = "",
+        label: String = "已配对设备",
+        platform: String = "",
+        status: String = "pending",
+        updatedAt: Int64 = 0
+    ) {
+        self.deviceId = deviceId
+        self.label = label
+        self.platform = platform
+        self.status = status
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct SharedSpaceRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var color: String
+    public var ownerDeviceId: String
+    public var createdAt: Int64
+    public var members: [String: SharedSpaceMember]
+    public var tombstones: [String: Int64]
+
+    public init(
+        id: String = "",
+        name: String = "共享空间",
+        color: String = "#4B8B78",
+        ownerDeviceId: String = "",
+        createdAt: Int64 = 0,
+        members: [String: SharedSpaceMember] = [:],
+        tombstones: [String: Int64] = [:]
+    ) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.ownerDeviceId = ownerDeviceId
+        self.createdAt = createdAt
+        self.members = members
+        self.tombstones = tombstones
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, color, ownerDeviceId, createdAt, members, tombstones
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "共享空间"
+        self.color = (try? c.decodeIfPresent(String.self, forKey: .color)) ?? "#4B8B78"
+        self.ownerDeviceId = (try? c.decodeIfPresent(String.self, forKey: .ownerDeviceId)) ?? ""
+        self.createdAt = (try? c.decodeIfPresent(Int64.self, forKey: .createdAt)) ?? 0
+        self.members = (try? c.decodeIfPresent([String: SharedSpaceMember].self, forKey: .members)) ?? [:]
+        self.tombstones = (try? c.decodeIfPresent([String: Int64].self, forKey: .tombstones)) ?? [:]
+    }
+}
+
+public struct IncomingSpaceInvite: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { spaceId }
+    public var spaceId: String
+    public var name: String
+    public var color: String
+    public var fromDeviceId: String
+    public var fromLabel: String
+    public var fromPlatform: String
+    public var receivedAt: Int64
+
+    public init(
+        spaceId: String = "",
+        name: String = "共享空间",
+        color: String = "#4B8B78",
+        fromDeviceId: String = "",
+        fromLabel: String = "已配对设备",
+        fromPlatform: String = "",
+        receivedAt: Int64 = 0
+    ) {
+        self.spaceId = spaceId
+        self.name = name
+        self.color = color
+        self.fromDeviceId = fromDeviceId
+        self.fromLabel = fromLabel
+        self.fromPlatform = fromPlatform
+        self.receivedAt = receivedAt
+    }
+}
+
+public struct SpacesSnapshot: Sendable, Equatable {
+    public let spaces: [SharedSpaceRecord]
+    public let invites: [IncomingSpaceInvite]
+    public let localDeviceId: String
+
+    public init(
+        spaces: [SharedSpaceRecord] = [],
+        invites: [IncomingSpaceInvite] = [],
+        localDeviceId: String = ""
+    ) {
+        self.spaces = spaces
+        self.invites = invites
+        self.localDeviceId = localDeviceId
+    }
+}
+
+public struct ShareToSpaceResult: Sendable, Equatable {
+    public let spaceId: String
+    public let noteId: String
+    public let updated: Bool
+    public let pushedCount: Int
+
+    public init(spaceId: String, noteId: String, updated: Bool, pushedCount: Int) {
+        self.spaceId = spaceId
+        self.noteId = noteId
+        self.updated = updated
+        self.pushedCount = pushedCount
+    }
+}
+
+public struct WebShareRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var noteId: String
+    public var title: String
+    public var url: String
+    public var deleteToken: String
+    public var createdAt: Int64
+    public var expiresAt: Int64
+    public var burnAfterRead: Bool
+
+    public init(
+        id: String = "",
+        noteId: String = "",
+        title: String = "无标题",
+        url: String = "",
+        deleteToken: String = "",
+        createdAt: Int64 = 0,
+        expiresAt: Int64 = 0,
+        burnAfterRead: Bool = false
+    ) {
+        self.id = id
+        self.noteId = noteId
+        self.title = title
+        self.url = url
+        self.deleteToken = deleteToken
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.burnAfterRead = burnAfterRead
+    }
+}
+
 // MARK: - Vault-Backed Encrypted `SyncKeyStore`
 
 internal struct PersistedVaultSyncState: Codable, Sendable {
@@ -34,6 +190,9 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
     var deviceLabelUpdatedAt: [String: Int64] = [:]
     var transferActivityMigrated: Bool = false
     var peerKnownAssets: [String: [String]] = [:]
+    var sharedSpaces: [String: SharedSpaceRecord] = [:]
+    var incomingSpaceInvites: [String: IncomingSpaceInvite] = [:]
+    var webShares: [WebShareRecord] = []
 
     init() {}
 
@@ -42,7 +201,7 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
         case replayWatermarkTs, pendingTokenDeletes, relays, devices, seenMsgs
         case sealedManifestCache, sealedCheckpoints
         case deviceLastTransferAt, deviceLabelUpdatedAt, transferActivityMigrated
-        case peerKnownAssets
+        case peerKnownAssets, sharedSpaces, incomingSpaceInvites, webShares
     }
 
     init(from decoder: Decoder) throws {
@@ -63,6 +222,9 @@ internal struct PersistedVaultSyncState: Codable, Sendable {
         self.deviceLabelUpdatedAt = (try? c.decodeIfPresent([String: Int64].self, forKey: .deviceLabelUpdatedAt)) ?? [:]
         self.transferActivityMigrated = (try? c.decodeIfPresent(Bool.self, forKey: .transferActivityMigrated)) ?? false
         self.peerKnownAssets = (try? c.decodeIfPresent([String: [String]].self, forKey: .peerKnownAssets)) ?? [:]
+        self.sharedSpaces = (try? c.decodeIfPresent([String: SharedSpaceRecord].self, forKey: .sharedSpaces)) ?? [:]
+        self.incomingSpaceInvites = (try? c.decodeIfPresent([String: IncomingSpaceInvite].self, forKey: .incomingSpaceInvites)) ?? [:]
+        self.webShares = (try? c.decodeIfPresent([WebShareRecord].self, forKey: .webShares)) ?? []
     }
 }
 
@@ -571,6 +733,130 @@ internal actor VaultSyncKeyStore: SyncKeyStore {
             try persist()
         }
     }
+
+    // MARK: - Shared Spaces & Web Shares Encrypted Store
+
+    func getSpacesSnapshot() throws -> (spaces: [String: SharedSpaceRecord], invites: [String: IncomingSpaceInvite]) {
+        try ensureLoaded()
+        return (state.sharedSpaces, state.incomingSpaceInvites)
+    }
+
+    func getSharedSpace(_ spaceId: String) throws -> SharedSpaceRecord? {
+        try ensureLoaded()
+        return state.sharedSpaces[spaceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    }
+
+    func putSharedSpace(_ rec: SharedSpaceRecord) throws {
+        try ensureLoaded()
+        let sid = rec.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !sid.isEmpty else { return }
+        var clean = rec
+        clean.id = sid
+        state.sharedSpaces[sid] = clean
+        try persist()
+    }
+
+    func deleteSharedSpace(_ spaceId: String) throws {
+        try ensureLoaded()
+        let sid = spaceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let r1 = state.sharedSpaces.removeValue(forKey: sid) != nil
+        let r2 = state.incomingSpaceInvites.removeValue(forKey: sid) != nil
+        if r1 || r2 {
+            try persist()
+        }
+    }
+
+    func putIncomingSpaceInvite(_ invite: IncomingSpaceInvite) throws {
+        try ensureLoaded()
+        let sid = invite.spaceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !sid.isEmpty else { return }
+        var clean = invite
+        clean.spaceId = sid
+        state.incomingSpaceInvites[sid] = clean
+        try persist()
+    }
+
+    func removeIncomingSpaceInvite(_ spaceId: String) throws -> IncomingSpaceInvite? {
+        try ensureLoaded()
+        let sid = spaceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let removed = state.incomingSpaceInvites.removeValue(forKey: sid) else { return nil }
+        try persist()
+        return removed
+    }
+
+    func removeIncomingSpaceInviteIfFrom(spaceId: String, fromDeviceId: String) throws {
+        try ensureLoaded()
+        let sid = spaceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let from = fromDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let inv = state.incomingSpaceInvites[sid],
+           inv.fromDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == from {
+            state.incomingSpaceInvites.removeValue(forKey: sid)
+            try persist()
+        }
+    }
+
+    func removePeerFromSpaces(_ peerId: String) throws {
+        try ensureLoaded()
+        let cleanPeer = peerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanPeer.isEmpty else { return }
+        var dirty = false
+        for (sid, var sp) in state.sharedSpaces {
+            if sp.members.removeValue(forKey: cleanPeer) != nil {
+                state.sharedSpaces[sid] = sp
+                dirty = true
+            }
+        }
+        for (sid, inv) in state.incomingSpaceInvites {
+            if inv.fromDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanPeer {
+                state.incomingSpaceInvites.removeValue(forKey: sid)
+                dirty = true
+            }
+        }
+        if dirty {
+            try persist()
+        }
+    }
+
+    func listWebShares(noteId: String? = nil, nowSec: Int64 = Int64(Date().timeIntervalSince1970)) throws -> [WebShareRecord] {
+        try ensureLoaded()
+        let filtered = state.webShares.filter { $0.expiresAt <= 0 || $0.expiresAt > nowSec }
+        if filtered.count != state.webShares.count {
+            state.webShares = filtered
+            try persist()
+        }
+        let targetNote = noteId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matching = targetNote.isEmpty ? filtered : filtered.filter { $0.noteId == targetNote }
+        return matching.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    func saveWebShare(_ rec: WebShareRecord) throws {
+        try ensureLoaded()
+        state.webShares.removeAll { $0.id == rec.id }
+        state.webShares.insert(rec, at: 0)
+        if state.webShares.count > 200 {
+            state.webShares = Array(state.webShares.prefix(200))
+        }
+        try persist()
+    }
+
+    func deleteWebShare(_ shareId: String) throws {
+        try ensureLoaded()
+        let cleanId = shareId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let before = state.webShares.count
+        state.webShares.removeAll { $0.id == cleanId }
+        if state.webShares.count != before {
+            try persist()
+        }
+    }
+
+    func retainWebShares(_ activeIds: Set<String>) throws {
+        try ensureLoaded()
+        let before = state.webShares.count
+        state.webShares.removeAll { !activeIds.contains($0.id) }
+        if state.webShares.count != before {
+            try persist()
+        }
+    }
 }
 
 // MARK: - `runnote.note.v2` & `runnote.profile.v1` Parcel Codec
@@ -716,10 +1002,20 @@ internal enum NoteParcelCodec {
     static let appId = "com.yellowdking.runnote"
     static let schema = "runnote.note.v2"
     static let profileSchema = "runnote.profile.v1"
+    static let spaceSchema = "runnote.space.v1"
 
     static func isProfileControlSchema(_ raw: String) -> Bool {
         let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return low == profileSchema || low == "runnote.device.v1" || low == "runnote.peer_meta.v1"
+    }
+
+    static func isSpaceControlSchema(_ raw: String) -> Bool {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == spaceSchema
+    }
+
+    static func isLegacyPullSchema(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return low == "runnote.pull.v1" || low == "runnote.pull.v2"
     }
 
     static func encodeDeviceRenameParcel(deviceId: String, label: String, platform: String = "ios", updatedAt: Int64) -> ParcelInput {
@@ -731,6 +1027,20 @@ internal enum NoteParcelCodec {
                 "deviceId": .string(deviceId),
                 "label": .string(String(label.prefix(64))),
                 "platform": .string(platform),
+                "updatedAt": .int(updatedAt),
+            ],
+            blobs: []
+        )
+    }
+
+    static func encodeDeviceUnpairParcel(deviceId: String, updatedAt: Int64 = Int64(Date().timeIntervalSince1970)) -> ParcelInput {
+        ParcelInput(
+            appId: appId,
+            schema: profileSchema,
+            inlinePayload: [
+                "op": .string("device_unpair"),
+                "deviceId": .string(deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+                "platform": .string("ios"),
                 "updatedAt": .int(updatedAt),
             ],
             blobs: []
@@ -950,7 +1260,13 @@ internal enum NoteParcelCodec {
         return (input, inlineMeta)
     }
 
-    static func importReceivedParcel(_ received: ReceivedParcel, into vault: VaultManager) throws -> IncomingMergeResult? {
+    static func importReceivedParcel(
+        _ received: ReceivedParcel,
+        into vault: VaultManager,
+        forceNotebookId: String? = nil,
+        forceTrashed: Bool? = nil,
+        forceSpaceOwnerId: String? = nil
+    ) throws -> IncomingMergeResult? {
         defer { received.cleanupTempFiles() }
         if isProfileControlSchema(received.manifest.schema) {
             return nil
@@ -1059,7 +1375,10 @@ internal enum NoteParcelCodec {
             incomingBaseHash: inlineMeta.baseHash,
             incomingOcrText: inlineMeta.ocrText,
             incomingOcrAssetIds: inlineMeta.ocrAssetIds,
-            incomingSyncedAssetIds: locallyPresentAssets
+            incomingSyncedAssetIds: locallyPresentAssets,
+            forceNotebookId: forceNotebookId,
+            forceTrashed: forceTrashed,
+            forceSpaceOwnerId: forceSpaceOwnerId
         )
     }
 }

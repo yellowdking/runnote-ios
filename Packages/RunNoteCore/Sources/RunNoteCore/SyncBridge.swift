@@ -220,7 +220,9 @@ public final class SyncBridge: @unchecked Sendable {
     ]
 
     private let vault: VaultManager
-    private let keyStore: VaultSyncKeyStore
+    internal let keyStore: VaultSyncKeyStore
+    public private(set) var sharedSpaces: SharedSpaceCoordinator!
+    public let webShare: WebShareService
     private let tempDir: URL?
     private let lockObj = NSLock()
     private var cachedClient: SyncClient?
@@ -233,8 +235,11 @@ public final class SyncBridge: @unchecked Sendable {
 
     public init(vault: VaultManager, tempDir: URL? = nil) {
         self.vault = vault
-        self.keyStore = VaultSyncKeyStore(vault: vault)
+        let ks = VaultSyncKeyStore(vault: vault)
+        self.keyStore = ks
+        self.webShare = WebShareService(vault: vault, keyStore: ks)
         self.tempDir = tempDir
+        self.sharedSpaces = SharedSpaceCoordinator(vault: vault, keyStore: ks, bridge: self)
         if tempDir == nil {
             Self.sweepStaleSyncTempDirs()
         }
@@ -373,6 +378,10 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     // MARK: - Client Management
+
+    internal func resolveClientInternal() async throws -> SyncClient {
+        try await resolveClient()
+    }
 
     private func resolveClient(overrideRelay: RelayProfile? = nil, labelOverride: String = "") async throws -> SyncClient {
         guard vault.isUnlocked else { throw VaultError.locked }
@@ -722,8 +731,11 @@ public final class SyncBridge: @unchecked Sendable {
         }
     }
 
-    public func removeDevice(deviceId: String) async throws {
+    public func removeDevice(deviceId: String, notifyPeer: Bool = true) async throws {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if notifyPeer {
+            _ = await sharedSpaces.sendDeviceUnpairBestEffort(targetDeviceId: cleanId)
+        }
         do {
             let client = try await resolveClient()
             try await client.revokeDevice(deviceId: cleanId)
@@ -739,6 +751,7 @@ public final class SyncBridge: @unchecked Sendable {
                 }
             }
         }
+        await sharedSpaces.removePeerFromAllSpaces(cleanId)
         try? await keyStore.clearDeviceActivityMeta(cleanId)
         try? vault.clearAutoPushForPeer(peerId: cleanId)
     }
@@ -1178,17 +1191,10 @@ public final class SyncBridge: @unchecked Sendable {
     public func listInbox() async throws -> [InboxItem] {
         do {
             let client = try await resolveClient()
-            let previews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
+            let rawPreviews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
+            let previews = await sharedSpaces.processInboxPreviews(client: client, previews: rawPreviews)
             var out: [InboxItem] = []
             for p in previews {
-                let isControl = await applyAuthenticatedManifestMeta(
-                    manifest: p.manifest,
-                    client: client,
-                    silentBurnItemId: p.itemId
-                )
-                if isControl {
-                    continue
-                }
                 let inline = p.manifest.inlinePayload
                 let noteId = inline?["noteId"]?.stringValue ?? ""
                 let title = inline?["title"]?.stringValue ?? "同步笔记"
@@ -1222,19 +1228,13 @@ public final class SyncBridge: @unchecked Sendable {
     }
 
     private func pullInboxFromClient(_ client: SyncClient) async throws -> [IncomingMergeResult] {
-        let previews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
+        let rawPreviews = try await client.listInbox(filterAppId: NoteParcelCodec.appId)
+        guard !rawPreviews.isEmpty else { return [] }
+        let previews = await sharedSpaces.processInboxPreviews(client: client, previews: rawPreviews)
         guard !previews.isEmpty else { return [] }
         var mergedResults: [IncomingMergeResult] = []
         let nowSec = Int64(Date().timeIntervalSince1970)
         for preview in previews {
-            if NoteParcelCodec.isProfileControlSchema(preview.manifest.schema) {
-                _ = await applyAuthenticatedManifestMeta(
-                    manifest: preview.manifest,
-                    client: client,
-                    silentBurnItemId: preview.itemId
-                )
-                continue
-            }
             do {
                 let parcel = try await client.fetchParcel(
                     itemId: preview.itemId,
@@ -1348,7 +1348,9 @@ public final class SyncBridge: @unchecked Sendable {
         _ = await pruneInactiveDevices(force: false)
         let devices = await listDevices(pruneBeforeListing: false)
         guard !devices.isEmpty else { return [] }
-        return (try? await pullAllInbox()) ?? []
+        let pulled = (try? await pullAllInbox()) ?? []
+        _ = await sharedSpaces.reconcileSpaces()
+        return pulled
     }
 
     public func lock() {
