@@ -625,9 +625,9 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
             return 0
         }
 
-        let spaces = (try? await keyStore.listSharedSpaces()) ?? []
+        guard let snap = try? await keyStore.getSpacesSnapshot() else { return 0 }
         var pushedTotal = 0
-        for sp in spaces {
+        for sp in snap.spaces.values {
             let entries = vault.listSpaceManifestEntries(spaceId: sp.id, limit: Self.maxManifestEntries)
             for entry in entries where entry.spaceSourceNoteId == nid {
                 let owner = entry.spaceOwnerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
