@@ -12,6 +12,7 @@ public struct NoteListView: View {
     @State private var renameNotebookText: String = ""
     @State private var showEmptyTrashConfirm: Bool = false
     @State private var showTypePicker: Bool = false
+    @State private var typeAnchorFrame: CGRect = .zero
 
     public init(isSplitSidebar: Bool = false) {
         self.isSplitSidebar = isSplitSidebar
@@ -109,11 +110,6 @@ public struct NoteListView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
-
-                if showTypePicker {
-                    typeFilterInlineStrip
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
 
                 // Row 2: Destinations (Shared Spaces FIRST, then local notebooks + add)
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -452,6 +448,35 @@ public struct NoteListView: View {
                 .padding(.trailing, 20)
                 .padding(.bottom, 20)
             }
+
+            if showTypePicker {
+                GeometryReader { rootGeo in
+                    ZStack(alignment: .topLeading) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    showTypePicker = false
+                                }
+                            }
+
+                        let menuWidth: CGFloat = 172
+                        let anchorMinX = typeAnchorFrame.width > 0 ? typeAnchorFrame.minX : 64
+                        let anchorMaxY = typeAnchorFrame.height > 0 ? typeAnchorFrame.maxY : 88
+                        let clampedX = max(12, min(anchorMinX, max(12, rootGeo.size.width - menuWidth - 12)))
+                        typeFilterDropdownCard
+                            .frame(width: menuWidth)
+                            .padding(.leading, clampedX)
+                            .padding(.top, anchorMaxY + 6)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                    }
+                }
+                .zIndex(50)
+            }
+        }
+        .coordinateSpace(name: "noteListRoot")
+        .onPreferenceChange(TypeFilterAnchorKey.self) { frame in
+            typeAnchorFrame = frame
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -596,44 +621,55 @@ public struct NoteListView: View {
             )
         }
         .buttonStyle(.plain)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: TypeFilterAnchorKey.self,
+                    value: geo.frame(in: .named("noteListRoot"))
+                )
+            }
+        )
     }
 
-    private var typeFilterInlineStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(Self.typeFilterOptions, id: \.label) { opt in
-                    let active = viewModel.filterType == opt.key
-                    Button {
-                        viewModel.filterType = opt.key
-                        withAnimation(.snappy(duration: 0.2)) {
-                            showTypePicker = false
-                        }
-                        viewModel.refreshNotes()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: opt.icon)
-                                .font(.system(size: 11, weight: active ? .semibold : .medium))
-                            Text(opt.label)
-                                .font(.system(size: 12, weight: active ? .semibold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(active ? palette.accent : palette.textSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(active ? palette.accentSoft : palette.bgSurface, in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(
-                                active ? palette.accent.opacity(0.4) : palette.borderSubtle,
-                                lineWidth: 1
-                            )
-                        )
+    private var typeFilterDropdownCard: some View {
+        VStack(spacing: 2) {
+            ForEach(Self.typeFilterOptions, id: \.label) { opt in
+                let active = viewModel.filterType == opt.key
+                Button {
+                    viewModel.filterType = opt.key
+                    withAnimation(.snappy(duration: 0.18)) {
+                        showTypePicker = false
                     }
-                    .buttonStyle(.plain)
+                    viewModel.refreshNotes()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: active ? "checkmark" : opt.icon)
+                            .font(.system(size: 13, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? palette.accent : palette.textSecondary)
+                            .frame(width: 18)
+                        Text(opt.label)
+                            .font(.system(size: 14, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? palette.accent : palette.textPrimary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(
+                        active ? palette.accentSoft : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 6)
         }
+        .padding(6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(palette.border.opacity(0.85), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 16, x: 0, y: 8)
     }
 
     @ViewBuilder
@@ -887,5 +923,15 @@ private struct NoteSummaryRow: View {
                     lineWidth: 1
                 )
         )
+    }
+}
+
+private struct TypeFilterAnchorKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
     }
 }

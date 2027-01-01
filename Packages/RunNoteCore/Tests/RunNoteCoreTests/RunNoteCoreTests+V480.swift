@@ -128,23 +128,23 @@ extension RunNoteCoreTests {
         // 3a. Version sync (`4.8.0` / `40800`) across VERSION, project.yml, AppViewModel & SettingsSheet
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "5.0.4")
+        XCTAssertEqual(verStr, "5.0.5")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.4\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50004\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.5\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50005\""))
 
         let appVmSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/AppViewModel.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.4\")"))
+        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.5\")"))
 
         let settingsSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/SettingsSheet.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.4\")"))
+        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.5\")"))
 
         // 3b. Native TextKit `exclusionPaths` L-shaped square wrap in Edit & Preview modes
         let representablesSrc = try String(
