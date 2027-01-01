@@ -76,34 +76,6 @@ public struct NoteListView: View {
                         viewModel.refreshNotes()
                     }
 
-                    if isSplitSidebar {
-                        Button {
-                            Task { await viewModel.openTodoBoard() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checklist")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                                Text("待办")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(palette.textSecondary)
-                                    .lineLimit(1)
-                                if viewModel.pendingTodoCount > 0 {
-                                    Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(palette.onAccent)
-                                        .padding(.horizontal, 5)
-                                        .frame(minWidth: 15, minHeight: 15)
-                                        .background(palette.accent, in: Capsule())
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(palette.bgInset, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
                     Spacer(minLength: 0)
 
                     Button {
@@ -472,25 +444,16 @@ public struct NoteListView: View {
             ToolbarItem(placement: .topBarLeading) {
                 HStack(spacing: 6) {
                     RunNoteBrandMark()
-                        .frame(width: 20, height: 20)
+                        .frame(width: 18, height: 18)
                     Text("润记")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                         .fixedSize(horizontal: true, vertical: false)
                 }
+                .padding(.horizontal, 8)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 4) {
-                    if !isSplitSidebar {
-                        Button {
-                            Task { await viewModel.openTodoBoard() }
-                        } label: {
-                            toolbarSymbol("checklist", badge: viewModel.pendingTodoCount, maxBadge: 99)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("待办")
-                    }
-
                     Button {
                         viewModel.presentQuickCapture(mode: .text)
                     } label: {

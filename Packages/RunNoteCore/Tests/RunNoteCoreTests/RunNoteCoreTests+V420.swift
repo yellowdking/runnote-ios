@@ -217,7 +217,6 @@ extension RunNoteCoreTests {
         XCTAssertEqual(try vault.searchNotes(query: secretOcrToken, scope: "ocr").map(\.summary.id), [privateNote.id])
         XCTAssertEqual(try vault.searchNotes(query: secretAttachToken, scope: "attachment").map(\.summary.id), [privateNote.id])
         XCTAssertEqual(try vault.searchNotes(query: secretVoiceToken, scope: "voice").map(\.summary.id), [privateNote.id])
-        XCTAssertTrue(try TodoAggregator.listTodos(in: vault).contains { $0.text.contains(secretTodoText) })
         let relBefore = try NoteLinkGraphEngine.relations(for: targetNote.id, in: vault)
         XCTAssertEqual(relBefore.backlinks.count, 1)
         XCTAssertTrue(relBefore.backlinks[0].snippet.contains(secretBodyToken))
@@ -265,15 +264,6 @@ extension RunNoteCoreTests {
         XCTAssertEqual(tagHits.map(\.summary.id), [privateNote.id])
         XCTAssertEqual(tagHits.first?.snippet, "已加锁")
 
-        // TodoAggregator excludes locked note & rejects mutations while locked
-        let todosWhileLocked = try TodoAggregator.listTodos(in: vault)
-        XCTAssertEqual(todosWhileLocked.count, 1)
-        XCTAssertEqual(todosWhileLocked.first?.noteId, targetNote.id)
-        XCTAssertFalse(todosWhileLocked.contains { $0.noteId == privateNote.id })
-        XCTAssertThrowsError(
-            try TodoAggregator.setTodoChecked(vault: vault, noteId: privateNote.id, itemIndex: 0, checked: true)
-        )
-
         // NoteLinkGraphEngine masks backlink snippet to "已加锁" while source note is locked
         let relLocked = try NoteLinkGraphEngine.relations(for: targetNote.id, in: vault)
         XCTAssertEqual(relLocked.backlinks.count, 1)
@@ -298,7 +288,6 @@ extension RunNoteCoreTests {
         XCTAssertEqual(try vault.searchNotes(query: secretOcrToken, scope: "ocr").map(\.summary.id), [privateNote.id])
         XCTAssertEqual(try vault.searchNotes(query: secretAttachToken, scope: "attachment").map(\.summary.id), [privateNote.id])
         XCTAssertEqual(try vault.searchNotes(query: secretVoiceToken, scope: "voice").map(\.summary.id), [privateNote.id])
-        XCTAssertTrue(try TodoAggregator.listTodos(in: vault).contains { $0.noteId == privateNote.id })
         let relUnlocked = try NoteLinkGraphEngine.relations(for: targetNote.id, in: vault)
         XCTAssertTrue(relUnlocked.backlinks.first?.snippet.contains(secretBodyToken) == true)
 
@@ -308,7 +297,6 @@ extension RunNoteCoreTests {
         XCTAssertTrue(vault.isNoteLockedEffective(privateNote.id))
         XCTAssertTrue(try vault.searchNotes(query: secretBodyToken).isEmpty)
         XCTAssertTrue(try vault.searchNotes(query: secretOcrToken, scope: "ocr").isEmpty)
-        XCTAssertFalse(try TodoAggregator.listTodos(in: vault).contains { $0.noteId == privateNote.id })
 
         // Change passcode; verify currentPasscode enforcement
         XCTAssertThrowsError(

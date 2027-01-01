@@ -593,6 +593,62 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
     }
 
     @discardableResult
+    public func syncLinkedSpaceCopies(savedNoteId: String) async -> Int {
+        guard vault.isUnlocked else { return 0 }
+        let nid = savedNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nid.isEmpty, let saved = try? vault.getNote(noteId: nid) else { return 0 }
+        if saved.trashed || saved.noteLock?.enabled == true {
+            return 0
+        }
+        let myId = await localDeviceId()
+        let savedHash = saved.syncMeta.contentHash
+        let savedOcr = (try? vault.getNoteOcrText(noteId: nid)) ?? ""
+        let savedSid = (saved.notebookId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if Self.isValidSpaceId(savedSid) {
+            let owner = saved.spaceOwnerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let srcId = saved.spaceSourceNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !srcId.isEmpty else { return 0 }
+            if !owner.isEmpty && !myId.isEmpty && owner != myId { return 0 }
+            if var srcNote = try? vault.getNote(noteId: srcId),
+               !srcNote.trashed,
+               srcNote.noteLock?.enabled != true,
+               srcNote.syncMeta.contentHash != savedHash {
+                srcNote.title = saved.title
+                srcNote.tags = saved.tags
+                srcNote.content = saved.content
+                _ = try? vault.saveNote(srcNote, skipAutoHistory: true)
+                if !savedOcr.isEmpty {
+                    _ = try? vault.updateNoteOcrText(noteId: srcId, ocrText: savedOcr, append: false)
+                }
+            }
+            return 0
+        }
+
+        let spaces = (try? await keyStore.listSharedSpaces()) ?? []
+        var pushedTotal = 0
+        for sp in spaces {
+            let entries = vault.listSpaceManifestEntries(spaceId: sp.id, limit: Self.maxManifestEntries)
+            for entry in entries where entry.spaceSourceNoteId == nid {
+                let owner = entry.spaceOwnerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !owner.isEmpty && !myId.isEmpty && owner != myId { continue }
+                guard var copyNote = try? vault.getNote(noteId: entry.id),
+                      !copyNote.trashed,
+                      copyNote.syncMeta.contentHash != savedHash else { continue }
+                copyNote.title = saved.title
+                copyNote.tags = saved.tags
+                copyNote.content = saved.content
+                _ = try? vault.saveNote(copyNote, skipAutoHistory: true)
+                if !savedOcr.isEmpty {
+                    _ = try? vault.updateNoteOcrText(noteId: entry.id, ocrText: savedOcr, append: false)
+                }
+                pushedTotal += await pushSpaceNote(noteId: entry.id)
+            }
+        }
+        return pushedTotal
+    }
+
+    @discardableResult
     public func unshareSpaceNote(noteId: String) async throws -> Int {
         guard vault.isUnlocked else { throw VaultError.locked }
         let nid = noteId.trimmingCharacters(in: .whitespacesAndNewlines)

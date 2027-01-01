@@ -177,6 +177,13 @@ extension AppViewModel {
         }
     }
 
+    public func syncLinkedSpaceCopiesInBackground(noteId: String) {
+        let bridge = syncBridge
+        Task.detached(priority: .utility) {
+            _ = await bridge.sharedSpaces.syncLinkedSpaceCopies(savedNoteId: noteId)
+        }
+    }
+
     public func handleSharedSpacesChangedNotification() async {
         guard vaultStatus.unlocked else { return }
         await refreshSpaces()

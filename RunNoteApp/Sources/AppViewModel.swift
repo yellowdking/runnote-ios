@@ -25,7 +25,6 @@ public final class AppViewModel: ObservableObject {
     @Published public var trashedOnly: Bool = false
 
     @Published public var inboxCount: Int = 0
-    @Published public var pendingTodoCount: Int = 0
     @Published public var localSnapshots: [LocalSnapshotInfo] = []
     @Published public var toastMessage: String?
 
@@ -33,7 +32,6 @@ public final class AppViewModel: ObservableObject {
     @Published public var showQuickCaptureSheet: Bool = false
     @Published public var quickCaptureLaunchMode: QuickCaptureLaunchMode = .text
     @Published public var quickCaptureLaunchToken: UUID = UUID()
-    @Published public var showTodoBoardSheet: Bool = false
     @Published public var showKnowledgeGraphSheet: Bool = false
     @Published public var showSearchSheet: Bool = false
     @Published public var showSettingsSheet: Bool = false
@@ -66,12 +64,11 @@ public final class AppViewModel: ObservableObject {
     private var openNoteGeneration: UInt64 = 0
     private var lastTrashPurgeAt: Date?
     private var toastTask: Task<Void, Never>?
-    private var todoNotificationSyncTask: Task<Void, Never>?
     private var pendingQuickCaptureMode: QuickCaptureLaunchMode?
     private var spacesObserverTask: Task<Void, Never>?
 
     public init() {
-        let v = VaultManager(appVersion: "5.0.2")
+        let v = VaultManager(appVersion: "5.0.3")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()
@@ -254,9 +251,7 @@ public final class AppViewModel: ObservableObject {
         selectedNoteId = nil
         notes = []
         localSnapshots = []
-        pendingTodoCount = 0
         showQuickCaptureSheet = false
-        showTodoBoardSheet = false
         showKnowledgeGraphSheet = false
         showWebShareSheet = false
         webShareTargetNote = nil
@@ -279,7 +274,6 @@ public final class AppViewModel: ObservableObject {
         }
         recordUserActivity()
         restartForegroundIdleTimer()
-        refreshTodoSummaryAndNotifications(promptIfNeeded: false)
     }
 
     public func removePassword(current: String) throws {
@@ -291,7 +285,6 @@ public final class AppViewModel: ObservableObject {
             cfg.biometricEnabled = false
         }) ?? config
         restartForegroundIdleTimer()
-        refreshTodoSummaryAndNotifications(promptIfNeeded: false)
     }
 
     public func updateIdleLockMinutes(_ minutes: Int) {
@@ -462,7 +455,6 @@ public final class AppViewModel: ObservableObject {
             favoriteOnly: trashedOnly ? false : favoriteOnly
         )) ?? []
         notes = fetched
-        refreshTodoSummaryAndNotifications(promptIfNeeded: false)
     }
 
     public func reloadActiveNoteIfAffected(updatedIds: Set<String>) {
@@ -564,6 +556,7 @@ public final class AppViewModel: ObservableObject {
                 }
             }
         }
+        syncLinkedSpaceCopiesInBackground(noteId: updated.id)
         return summary
     }
 
@@ -934,7 +927,6 @@ public final class AppViewModel: ObservableObject {
             pendingQuickCaptureMode = mode
             return
         }
-        showTodoBoardSheet = false
         showKnowledgeGraphSheet = false
         showSearchSheet = false
         showSettingsSheet = false
@@ -946,28 +938,12 @@ public final class AppViewModel: ObservableObject {
         showQuickCaptureSheet = true
     }
 
-    public func openTodoBoard() async {
-        recordUserActivity()
-        guard vaultStatus.unlocked else { return }
-        await flushActiveEditorIfNeeded()
-        refreshNotes()
-        showQuickCaptureSheet = false
-        showKnowledgeGraphSheet = false
-        showSearchSheet = false
-        showSettingsSheet = false
-        showSyncSheet = false
-        historyTargetNoteId = nil
-        shareSheetPayload = nil
-        showTodoBoardSheet = true
-    }
-
     public func openKnowledgeGraph() async {
         recordUserActivity()
         guard vaultStatus.unlocked else { return }
         await flushActiveEditorIfNeeded()
         refreshNotes()
         showQuickCaptureSheet = false
-        showTodoBoardSheet = false
         showSearchSheet = false
         showSettingsSheet = false
         showSyncSheet = false
@@ -999,124 +975,9 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func openNoteFromTodo(id: String) async {
-        recordUserActivity()
-        if trashedOnly {
-            trashedOnly = false
-            refreshNotes()
-        }
-        await openNote(id: id)
-    }
-
-    @discardableResult
-    public func toggleAggregatedTodo(_ item: AggregatedTodoItem) async -> Bool {
-        guard vaultStatus.unlocked else { return false }
-        recordUserActivity()
-        if activeNote?.id == item.noteId {
-            await flushActiveEditorIfNeeded()
-        }
-        guard let updatedNote = try? TodoAggregator.setTodoChecked(
-            vault: vault,
-            noteId: item.noteId,
-            itemIndex: item.itemIndex,
-            checked: !item.checked
-        ) else {
-            showToast("更新失败")
-            return false
-        }
-        reloadActiveNoteIfAffected(updatedIds: [updatedNote.id])
-        refreshNotes()
-        autoPushNoteIfConfigured(noteId: updatedNote.id)
-        return true
-    }
-
-    @discardableResult
-    public func updateAggregatedTodoDue(
-        _ item: AggregatedTodoItem,
-        dueAt: String,
-        requestNotificationAuth: Bool
-    ) async -> Bool {
-        guard vaultStatus.unlocked else { return false }
-        recordUserActivity()
-        if activeNote?.id == item.noteId {
-            await flushActiveEditorIfNeeded()
-        }
-        guard let updatedNote = try? TodoAggregator.setTodoDue(
-            vault: vault,
-            noteId: item.noteId,
-            itemIndex: item.itemIndex,
-            dueAt: dueAt
-        ) else {
-            showToast("更新失败")
-            return false
-        }
-        reloadActiveNoteIfAffected(updatedIds: [updatedNote.id])
-        refreshNotes()
-        if requestNotificationAuth {
-            let latestTodos = (try? TodoAggregator.listTodos(in: vault)) ?? []
-            await TodoNotificationScheduler.sync(
-                todos: latestTodos,
-                isPasswordProtected: vaultStatus.authMode == "password",
-                promptIfNeeded: true
-            )
-        }
-        autoPushNoteIfConfigured(noteId: updatedNote.id)
-        return true
-    }
-
-    @discardableResult
-    public func quickAddAggregatedTodo(
-        text: String,
-        dueAt: String,
-        requestNotificationAuth: Bool
-    ) async -> Bool {
-        guard vaultStatus.unlocked else { return false }
-        recordUserActivity()
-        await flushActiveEditorIfNeeded()
-        do {
-            let savedNote = try TodoAggregator.quickAddTodo(vault: vault, text: text, dueAt: dueAt)
-            if trashedOnly {
-                trashedOnly = false
-            }
-            reloadActiveNoteIfAffected(updatedIds: [savedNote.id])
-            refreshNotes()
-            if requestNotificationAuth {
-                let latestTodos = (try? TodoAggregator.listTodos(in: vault)) ?? []
-                await TodoNotificationScheduler.sync(
-                    todos: latestTodos,
-                    isPasswordProtected: vaultStatus.authMode == "password",
-                    promptIfNeeded: true
-                )
-            }
-            autoPushNoteIfConfigured(noteId: savedNote.id)
-            return true
-        } catch {
-            showToast(error.localizedDescription)
-            return false
-        }
-    }
-
-    private func refreshTodoSummaryAndNotifications(promptIfNeeded: Bool) {
-        guard vaultStatus.unlocked else {
-            pendingTodoCount = 0
-            return
-        }
-        let todos = (try? TodoAggregator.listTodos(in: vault)) ?? []
-        pendingTodoCount = todos.filter { !$0.checked }.count
-        let isProtected = vaultStatus.authMode == "password"
-        todoNotificationSyncTask?.cancel()
-        todoNotificationSyncTask = Task {
-            await TodoNotificationScheduler.sync(
-                todos: todos,
-                isPasswordProtected: isProtected,
-                promptIfNeeded: promptIfNeeded
-            )
-        }
-    }
-
     public func autoPushNoteIfConfigured(noteId: String) {
         guard notes.first(where: { $0.id == noteId })?.autoPush == true else { return }
-        let bgToken = BackgroundTaskToken(name: "RunNoteTodoAutoPush")
+        let bgToken = BackgroundTaskToken(name: "RunNoteAutoPush")
         Task.detached(priority: .utility) { [syncBridge] in
             _ = await syncBridge.pushNoteToAutoPeers(noteId: noteId)
             await MainActor.run {
@@ -1132,11 +993,6 @@ public final class AppViewModel: ObservableObject {
         }
         if let mode = QuickCaptureLaunchMode.fromURL(url) {
             presentQuickCapture(mode: mode)
-            return
-        }
-        if url.scheme?.lowercased() == "runnote",
-           url.host?.lowercased() == "todo" {
-            await openTodoBoard()
             return
         }
         if url.scheme?.lowercased() == "runnote",
