@@ -345,7 +345,7 @@ public struct SettingsSheet: View {
                 }
 
                 Button {
-                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "5.0.1")
+                    UIPasteboard.general.string = DiagLogger.shared.exportJSON(appVersion: "5.0.2")
                     viewModel.showToast("已复制诊断信息")
                 } label: {
                     Text("导出诊断")

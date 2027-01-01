@@ -42,46 +42,41 @@ public struct NoteListView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 8)
 
-                // Type filter pills
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        typeFilterPill(key: nil, label: "全部")
-                        typeFilterPill(key: "text", label: "图文")
-                        typeFilterPill(key: "voice", label: "语音")
-                        typeFilterPill(key: "sketch", label: "涂鸦")
-                        typeFilterPill(key: "mindmap", label: "导图")
-                        typeFilterPill(key: "topology", label: "拓扑")
+                // Row 1: Compact controls (All, Type dropdown, Star, iPad Todo, Trash)
+                HStack(spacing: 6) {
+                    let isAllActive = !viewModel.favoriteOnly && !viewModel.trashedOnly && viewModel.selectedNotebookId == nil
+                    filterChip(
+                        selected: isAllActive,
+                        label: "全部",
+                        icon: nil,
+                        tint: palette.accent
+                    ) {
+                        if isAllActive && viewModel.filterType != nil {
+                            viewModel.filterType = nil
+                        }
+                        viewModel.trashedOnly = false
+                        viewModel.favoriteOnly = false
+                        viewModel.selectedNotebookId = nil
+                        viewModel.refreshNotes()
                     }
-                    .padding(.horizontal, 16)
-                }
-                .padding(.bottom, 8)
 
-                // Notebook / Star / Trash chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        filterChip(
-                            selected: !viewModel.favoriteOnly && !viewModel.trashedOnly && viewModel.selectedNotebookId == nil,
-                            label: "全部笔记本",
-                            icon: nil,
-                            tint: palette.textPrimary
-                        ) {
-                            viewModel.trashedOnly = false
-                            viewModel.favoriteOnly = false
+                    typeFilterMenuChip
+
+                    filterChip(
+                        selected: viewModel.favoriteOnly && !viewModel.trashedOnly,
+                        label: "星标",
+                        icon: "star.fill",
+                        tint: palette.amber
+                    ) {
+                        viewModel.trashedOnly = false
+                        viewModel.favoriteOnly.toggle()
+                        if viewModel.favoriteOnly && VaultManager.isSpaceId(viewModel.selectedNotebookId) {
                             viewModel.selectedNotebookId = nil
-                            viewModel.refreshNotes()
                         }
+                        viewModel.refreshNotes()
+                    }
 
-                        filterChip(
-                            selected: viewModel.favoriteOnly && !viewModel.trashedOnly,
-                            label: "星标",
-                            icon: "star.fill",
-                            tint: palette.amber
-                        ) {
-                            viewModel.trashedOnly = false
-                            viewModel.favoriteOnly.toggle()
-                            viewModel.refreshNotes()
-                        }
-
+                    if isSplitSidebar {
                         Button {
                             Task { await viewModel.openTodoBoard() }
                         } label: {
@@ -92,6 +87,7 @@ public struct NoteListView: View {
                                 Text("待办")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(palette.textSecondary)
+                                    .lineLimit(1)
                                 if viewModel.pendingTodoCount > 0 {
                                     Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
                                         .font(.system(size: 10, weight: .bold))
@@ -101,11 +97,78 @@ public struct NoteListView: View {
                                         .background(palette.accent, in: Capsule())
                                 }
                             }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(palette.bgInset, in: Capsule())
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(palette.bgInset, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        viewModel.trashedOnly.toggle()
+                        if viewModel.trashedOnly {
+                            viewModel.purgeExpiredTrashIfNeeded(force: true)
+                        }
+                        viewModel.refreshNotes()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(viewModel.trashedOnly ? palette.danger : palette.textMuted)
+                            .frame(width: 32, height: 30)
+                            .background(
+                                viewModel.trashedOnly ? palette.danger.opacity(0.14) : palette.bgInset,
+                                in: Capsule()
+                            )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("废纸篓")
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+
+                // Row 2: Destinations (Shared Spaces FIRST, then local notebooks + add)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if !viewModel.spaceNotebooks.isEmpty {
+                            ForEach(viewModel.spaceNotebooks) { sp in
+                                let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == sp.id
+                                Button {
+                                    viewModel.trashedOnly = false
+                                    viewModel.favoriteOnly = false
+                                    viewModel.selectedNotebookId = selected ? nil : sp.id
+                                    viewModel.refreshNotes()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "person.2.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(selected ? palette.onAccent : palette.accent)
+                                        Text(sp.name)
+                                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? palette.onAccent : palette.accent)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 30)
+                                    .background(selected ? palette.accent : palette.accentSoft, in: Capsule())
+                                    .overlay(
+                                        Capsule().strokeBorder(
+                                            selected ? palette.accent : palette.accent.opacity(0.32),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            if !viewModel.localNotebooks.isEmpty {
+                                Rectangle()
+                                    .fill(palette.borderSubtle)
+                                    .frame(width: 1, height: 14)
+                                    .padding(.horizontal, 2)
+                            }
+                        }
 
                         ForEach(viewModel.localNotebooks) { nb in
                             let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == nb.id
@@ -136,70 +199,18 @@ public struct NoteListView: View {
                             }
                         }
 
-                        if !viewModel.spaceNotebooks.isEmpty {
-                            Rectangle()
-                                .fill(palette.borderSubtle)
-                                .frame(width: 1, height: 16)
-
-                            ForEach(viewModel.spaceNotebooks) { sp in
-                                let selected = !viewModel.trashedOnly && viewModel.selectedNotebookId == sp.id
-                                Button {
-                                    viewModel.trashedOnly = false
-                                    viewModel.favoriteOnly = false
-                                    viewModel.selectedNotebookId = selected ? nil : sp.id
-                                    viewModel.refreshNotes()
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "person.2.fill")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(selected ? palette.onAccent : palette.accent)
-                                        Text(sp.name)
-                                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                                            .foregroundStyle(selected ? palette.onAccent : palette.accent)
-                                    }
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
-                                    .background(selected ? palette.accent : palette.accentSoft, in: Capsule())
-                                    .overlay(
-                                        Capsule().strokeBorder(
-                                            selected ? palette.accent : palette.accent.opacity(0.28),
-                                            lineWidth: 1
-                                        )
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
                         Button {
                             newNotebookName = ""
                             showNewNotebookAlert = true
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("笔记本")
-                                    .font(.system(size: 12, weight: .medium))
-                            }
-                            .foregroundStyle(palette.textSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(palette.bgInset, in: Capsule())
+                            Image(systemName: "plus")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.textSecondary)
+                                .frame(width: 30, height: 30)
+                                .background(palette.bgInset, in: Capsule())
                         }
                         .buttonStyle(.plain)
-
-                        filterChip(
-                            selected: viewModel.trashedOnly,
-                            label: "废纸篓",
-                            icon: "trash",
-                            tint: palette.danger
-                        ) {
-                            viewModel.trashedOnly.toggle()
-                            if viewModel.trashedOnly {
-                                viewModel.purgeExpiredTrashIfNeeded(force: true)
-                            }
-                            viewModel.refreshNotes()
-                        }
+                        .accessibilityLabel("新建笔记本")
                     }
                     .padding(.horizontal, 16)
                 }
@@ -299,86 +310,115 @@ public struct NoteListView: View {
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List {
-                        ForEach(viewModel.notes) { summary in
-                            let inSpace = !summary.trashed && VaultManager.isSpaceId(summary.notebookId)
-                            let readOnly = viewModel.isReadOnlySpaceNote(summary)
-                            NoteSummaryRow(
-                                summary: summary,
-                                isSelected: isSplitSidebar && viewModel.selectedNoteId == summary.id,
-                                inSpace: inSpace,
-                                spaceBadge: viewModel.spaceOwnerBadge(for: summary)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
-                            .onTapGesture {
-                                Task { await viewModel.openNote(id: summary.id) }
-                            }
-                            .contextMenu {
-                                noteContextMenu(for: summary)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 5)
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if inSpace {
-                                    Button {
-                                        Task { await viewModel.copySpaceNoteToLocal(noteId: summary.id) }
-                                    } label: {
-                                        Label("复制到笔记本", systemImage: "doc.on.doc")
-                                    }
-                                    .tint(palette.accent)
-                                } else if !summary.trashed {
-                                    Button {
-                                        Task { await viewModel.openSyncSheet(forNote: summary) }
-                                    } label: {
-                                        Label("分享", systemImage: "arrow.triangle.2.circlepath")
-                                    }
-                                    .tint(palette.accent)
-                                }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if inSpace {
-                                    if !readOnly {
-                                        Button(role: .destructive) {
-                                            Task { await viewModel.unshareSpaceNote(noteId: summary.id) }
-                                        } label: {
-                                            Label("取消共享", systemImage: "person.2.slash")
-                                        }
-                                    }
-                                } else if summary.trashed {
-                                    Button(role: .destructive) {
-                                        viewModel.deleteNote(summary, permanent: true)
-                                    } label: {
-                                        Label("彻底删除", systemImage: "trash.slash")
-                                    }
-                                    Button {
-                                        viewModel.restoreNoteFromTrash(summary)
-                                    } label: {
-                                        Label("恢复", systemImage: "arrow.uturn.backward")
-                                    }
-                                    .tint(palette.accent)
-                                } else {
-                                    Button(role: .destructive) {
-                                        viewModel.deleteNote(summary, permanent: false)
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                    Button {
-                                        viewModel.togglePin(summary)
-                                    } label: {
-                                        Label(summary.pinned ? "取消置顶" : "置顶", systemImage: "pin")
-                                    }
-                                    .tint(palette.amber)
-                                }
-                            }
-                            .listRowInsets(EdgeInsets())
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if isSplitSidebar && viewModel.activeNote != nil {
+                            Task { await viewModel.closeActiveNote() }
                         }
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
+                } else {
+                    GeometryReader { listGeo in
+                        List {
+                            ForEach(viewModel.notes) { summary in
+                                let inSpace = !summary.trashed && VaultManager.isSpaceId(summary.notebookId)
+                                let readOnly = viewModel.isReadOnlySpaceNote(summary)
+                                NoteSummaryRow(
+                                    summary: summary,
+                                    isSelected: isSplitSidebar && viewModel.selectedNoteId == summary.id,
+                                    inSpace: inSpace,
+                                    spaceBadge: viewModel.spaceOwnerBadge(for: summary)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+                                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+                                .onTapGesture {
+                                    if isSplitSidebar && viewModel.activeNote?.id == summary.id {
+                                        Task { await viewModel.closeActiveNote() }
+                                    } else {
+                                        Task { await viewModel.openNote(id: summary.id) }
+                                    }
+                                }
+                                .contextMenu {
+                                    noteContextMenu(for: summary)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 5)
+                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                    if inSpace {
+                                        Button {
+                                            Task { await viewModel.copySpaceNoteToLocal(noteId: summary.id) }
+                                        } label: {
+                                            Label("复制到笔记本", systemImage: "doc.on.doc")
+                                        }
+                                        .tint(palette.accent)
+                                    } else if !summary.trashed {
+                                        Button {
+                                            Task { await viewModel.openSyncSheet(forNote: summary) }
+                                        } label: {
+                                            Label("分享", systemImage: "arrow.triangle.2.circlepath")
+                                        }
+                                        .tint(palette.accent)
+                                    }
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    if inSpace {
+                                        if !readOnly {
+                                            Button(role: .destructive) {
+                                                Task { await viewModel.unshareSpaceNote(noteId: summary.id) }
+                                            } label: {
+                                                Label("取消共享", systemImage: "person.2.slash")
+                                            }
+                                        }
+                                    } else if summary.trashed {
+                                        Button(role: .destructive) {
+                                            viewModel.deleteNote(summary, permanent: true)
+                                        } label: {
+                                            Label("彻底删除", systemImage: "trash.slash")
+                                        }
+                                        Button {
+                                            viewModel.restoreNoteFromTrash(summary)
+                                        } label: {
+                                            Label("恢复", systemImage: "arrow.uturn.backward")
+                                        }
+                                        .tint(palette.accent)
+                                    } else {
+                                        Button(role: .destructive) {
+                                            viewModel.deleteNote(summary, permanent: false)
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                        Button {
+                                            viewModel.togglePin(summary)
+                                        } label: {
+                                            Label(summary.pinned ? "取消置顶" : "置顶", systemImage: "pin")
+                                        }
+                                        .tint(palette.amber)
+                                    }
+                                }
+                                .listRowInsets(EdgeInsets())
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                            }
+
+                            Color.clear
+                                .frame(
+                                    maxWidth: .infinity,
+                                    minHeight: isSplitSidebar
+                                        ? max(92, listGeo.size.height - CGFloat(viewModel.notes.count) * 84)
+                                        : 84
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if isSplitSidebar && viewModel.activeNote != nil {
+                                        Task { await viewModel.closeActiveNote() }
+                                    }
+                                }
+                                .listRowInsets(EdgeInsets())
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                    }
                 }
             }
             .background(isSplitSidebar ? palette.bgSidebar : palette.bgApp)
@@ -430,7 +470,7 @@ public struct NoteListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     RunNoteBrandMark()
                         .frame(width: 20, height: 20)
                     Text("润记")
@@ -439,69 +479,53 @@ public struct NoteListView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if !isSplitSidebar {
-                    Button {
-                        Task { await viewModel.openTodoBoard() }
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "checklist")
-                                .font(.system(size: 15, weight: .medium))
-                            if viewModel.pendingTodoCount > 0 {
-                                Text(viewModel.pendingTodoCount > 99 ? "99+" : "\(viewModel.pendingTodoCount)")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(palette.onAccent)
-                                    .padding(.horizontal, 4)
-                                    .frame(minWidth: 15, minHeight: 15)
-                                    .background(palette.accent, in: Capsule())
-                                    .offset(x: 7, y: -6)
-                            }
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 4) {
+                    if !isSplitSidebar {
+                        Button {
+                            Task { await viewModel.openTodoBoard() }
+                        } label: {
+                            toolbarSymbol("checklist", badge: viewModel.pendingTodoCount, maxBadge: 99)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("待办")
                     }
-                    .accessibilityLabel("待办")
-                }
 
-                Button {
-                    viewModel.presentQuickCapture(mode: .text)
-                } label: {
-                    Image(systemName: "bolt.horizontal.circle")
-                        .font(.system(size: 16, weight: .medium))
-                }
-                .accessibilityLabel("速记")
-
-                Button {
-                    Task { await viewModel.openSyncSheet(forNote: nil) }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 16, weight: .medium))
-                        if viewModel.pendingSyncBadgeCount > 0 {
-                            Text(viewModel.pendingSyncBadgeCount > 9 ? "9+" : "\(viewModel.pendingSyncBadgeCount)")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(palette.onAccent)
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 15, minHeight: 15)
-                                .background(palette.accent, in: Capsule())
-                                .offset(x: 7, y: -6)
-                        }
-                    }
-                }
-
-                if viewModel.vaultStatus.authMode == "password" {
                     Button {
-                        Task { await viewModel.lockVaultNow() }
+                        viewModel.presentQuickCapture(mode: .text)
                     } label: {
-                        Image(systemName: "lock")
-                            .font(.system(size: 15))
+                        toolbarSymbol("bolt.horizontal.circle")
                     }
-                }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("速记")
 
-                Button {
-                    viewModel.showSettingsSheet = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 16))
+                    Button {
+                        Task { await viewModel.openSyncSheet(forNote: nil) }
+                    } label: {
+                        toolbarSymbol("arrow.triangle.2.circlepath", badge: viewModel.pendingSyncBadgeCount, maxBadge: 9)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("多端同步")
+
+                    if viewModel.vaultStatus.authMode == "password" {
+                        Button {
+                            Task { await viewModel.lockVaultNow() }
+                        } label: {
+                            toolbarSymbol("lock")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("立即锁定")
+                    }
+
+                    Button {
+                        viewModel.showSettingsSheet = true
+                    } label: {
+                        toolbarSymbol("gearshape")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("设置")
                 }
+                .foregroundStyle(palette.textPrimary)
             }
         }
         .alert("新建笔记本", isPresented: $showNewNotebookAlert) {
@@ -532,25 +556,74 @@ public struct NoteListView: View {
         }
     }
 
-    @ViewBuilder
-    private func typeFilterPill(key: String?, label: String) -> some View {
-        let active = viewModel.filterType == key
-        Button {
-            viewModel.filterType = key
-            viewModel.refreshNotes()
+    private func toolbarSymbol(_ name: String, badge: Int = 0, maxBadge: Int = 99) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 16, weight: .medium))
+            .frame(width: 30, height: 30)
+            .contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) {
+                if badge > 0 {
+                    Text(badge > maxBadge ? "\(maxBadge)+" : "\(badge)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.onAccent)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 15, minHeight: 15)
+                        .background(palette.accent, in: Capsule())
+                        .offset(x: 3, y: -2)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+
+    private static let typeFilterOptions: [(key: String?, label: String, icon: String)] = [
+        (nil, "全部", "square.grid.2x2"),
+        ("text", "图文", "doc.text"),
+        ("voice", "语音", "waveform"),
+        ("sketch", "涂鸦", "scribble.variable"),
+        ("mindmap", "导图", "point.3.connected.trianglepath.dotted"),
+        ("topology", "拓扑", "network"),
+    ]
+
+    private var typeFilterMenuChip: some View {
+        let activeOpt = Self.typeFilterOptions.first { $0.key == viewModel.filterType }
+        let isFiltered = viewModel.filterType != nil
+        return Menu {
+            ForEach(Self.typeFilterOptions, id: \.label) { opt in
+                Button {
+                    viewModel.filterType = opt.key
+                    viewModel.refreshNotes()
+                } label: {
+                    if viewModel.filterType == opt.key {
+                        Label(opt.label, systemImage: "checkmark")
+                    } else {
+                        Label(opt.label, systemImage: opt.icon)
+                    }
+                }
+            }
         } label: {
-            Text(label)
-                .font(.system(size: 13, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? palette.accent : palette.textSecondary)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6)
-                .background(active ? palette.accentSoft : palette.bgSurface, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        active ? palette.accent.opacity(0.35) : palette.borderSubtle,
-                        lineWidth: 1
-                    )
+            HStack(spacing: 4) {
+                if isFiltered, let icon = activeOpt?.icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                Text(isFiltered ? (activeOpt?.label ?? "类型") : "类型")
+                    .font(.system(size: 12, weight: isFiltered ? .semibold : .medium))
+                    .foregroundStyle(isFiltered ? palette.accent : palette.textSecondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isFiltered ? palette.accent : palette.textMuted)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(isFiltered ? palette.accentSoft : palette.bgSurface, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    isFiltered ? palette.accent.opacity(0.35) : palette.borderSubtle,
+                    lineWidth: 1
                 )
+            )
         }
         .buttonStyle(.plain)
     }
@@ -573,9 +646,10 @@ public struct NoteListView: View {
                 Text(label)
                     .font(.system(size: 12, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? tint : palette.textSecondary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
             .background(selected ? tint.opacity(0.13) : palette.bgInset, in: Capsule())
         }
         .buttonStyle(.plain)

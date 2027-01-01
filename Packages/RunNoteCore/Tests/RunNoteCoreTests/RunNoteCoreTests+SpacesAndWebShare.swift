@@ -9,7 +9,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-space-parity-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.1")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.2")
         _ = try vault.initVault(mode: "local", password: "")
 
         // 1. Canonical hash parity (`1.0 == 1`, `0.0 == 0`) prevents false Sketch conflicts across platforms
@@ -104,7 +104,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-space-flow-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.1")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.2")
         _ = try vault.initVault(mode: "local", password: "")
         let bridge = SyncBridge(vault: vault, tempDir: tmp.appendingPathComponent("tmp", isDirectory: true))
         let myId = await bridge.sharedSpaces.localDeviceId()
@@ -268,7 +268,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-webshare-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.1")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.2")
         _ = try vault.initVault(mode: "local", password: "")
         let bridge = SyncBridge(vault: vault, tempDir: tmp.appendingPathComponent("tmp", isDirectory: true))
 

@@ -13,26 +13,26 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 1. Version 5.0.1 / 50001 invariants
+        // 1. Version 5.0.2 / 50002 invariants
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "5.0.1")
+        XCTAssertEqual(verStr, "5.0.2")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.1\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50001\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.2\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50002\""))
 
         let appVmSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/AppViewModel.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.1\")"))
+        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.2\")"))
 
         let settingsSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/SettingsSheet.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.1\")"))
+        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.2\")"))
 
         // 2. Self-save remount guard in WebCanvasView.swift
         let webCanvasViewSrc = try String(

@@ -72,7 +72,7 @@ public struct MainShellView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.runPalette) private var palette
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var splitVisibility: NavigationSplitViewVisibility = .all
 
     public init() {}
 
@@ -285,7 +285,9 @@ public struct MainShellView: View {
                     ActiveEditorContainer(
                         note: note,
                         showBackButton: false,
-                        onToggleSidebar: { toggleSplitSidebar(containerSize: containerSize) }
+                        onToggleSidebar: isSidebarHidden(containerSize: containerSize)
+                            ? { toggleSplitSidebar(containerSize: containerSize) }
+                            : nil
                     )
                     .id(note.id)
                 } else {
@@ -361,7 +363,7 @@ public struct MainShellView: View {
             .onChange(of: viewModel.activeNote?.id) { nextId in
                 guard nextId != nil else { return }
                 if containerSize.height > containerSize.width && splitVisibility == .all {
-                    splitVisibility = .automatic
+                    splitVisibility = .detailOnly
                 }
             }
         } else {
@@ -375,6 +377,17 @@ public struct MainShellView: View {
                     NoteListView(isSplitSidebar: false)
                 }
             }
+        }
+    }
+
+    private func isSidebarHidden(containerSize: CGSize) -> Bool {
+        switch splitVisibility {
+        case .detailOnly:
+            return true
+        case .all, .doubleColumn:
+            return false
+        default:
+            return containerSize.width < containerSize.height || containerSize.width < 900
         }
     }
 
