@@ -396,7 +396,7 @@ public final class WebShareService: @unchecked Sendable {
                 "ref": .string(spec.ref),
                 "name": .string(name),
                 "mime": .string(mime),
-                "size": .int(rawBytes.count),
+                "size": .int(Int64(rawBytes.count)),
                 "mode": .string(mode),
                 "token": .string(bt),
             ]
@@ -533,12 +533,12 @@ public final class WebShareService: @unchecked Sendable {
         let maxViews = burnAfterRead ? 1 : 0
 
         let initPayload = JSONValue.object([
-            "ttl": .int(effTtl),
-            "maxViews": .int(maxViews),
+            "ttl": .int(Int64(effTtl)),
+            "maxViews": .int(Int64(maxViews)),
             "blobs": .array(packed.blobs.map { b in
                 .object([
                     "id": .string(b.id),
-                    "size": .int(b.wireSize),
+                    "size": .int(Int64(b.wireSize)),
                     "mode": .string(b.mode),
                     "mime": .string(b.mime),
                     "name": .string(b.name),
