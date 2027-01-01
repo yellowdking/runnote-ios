@@ -68,7 +68,7 @@ public final class AppViewModel: ObservableObject {
     private var spacesObserverTask: Task<Void, Never>?
 
     public init() {
-        let v = VaultManager(appVersion: "5.0.5")
+        let v = VaultManager(appVersion: "5.0.6")
         self.vault = v
         self.syncBridge = SyncBridge(vault: v)
         self.vaultStatus = v.status()

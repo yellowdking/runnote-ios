@@ -9,7 +9,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-space-parity-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.5")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.6")
         _ = try vault.initVault(mode: "local", password: "")
 
         // 1. Canonical hash parity (`1.0 == 1`, `0.0 == 0`) prevents false Sketch conflicts across platforms
@@ -104,7 +104,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-space-flow-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.5")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.6")
         _ = try vault.initVault(mode: "local", password: "")
         let bridge = SyncBridge(vault: vault, tempDir: tmp.appendingPathComponent("tmp", isDirectory: true))
         let myId = await bridge.sharedSpaces.localDeviceId()
@@ -264,7 +264,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-webshare-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.5")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.6")
         _ = try vault.initVault(mode: "local", password: "")
         let bridge = SyncBridge(vault: vault, tempDir: tmp.appendingPathComponent("tmp", isDirectory: true))
 
@@ -273,33 +273,46 @@ extension RunNoteCoreTests {
         XCTAssertTrue(baseUrl.hasPrefix("https://runnote.146315.xyz"))
         XCTAssertFalse(token.isEmpty)
 
-        // 2. Pack note with embedded PNG image + AES-256-GCM zero-trust roundtrip
+        // 2. Pack note with embedded PNG image + PDF doc attachment + v2 AES-256-GCM roundtrip
         let tinyPng = Data([
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
             0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
         ])
+        let tinyPdf = Data("%PDF-1.4\nRunNoteDoc\n".utf8)
         let (aid, _) = try vault.saveAsset(rawBytes: tinyPng, mime: "image/png", transcodeIfNeeded: false)
+        let (pdfAid, _) = try vault.saveAsset(rawBytes: tinyPdf, mime: "application/pdf", transcodeIfNeeded: false)
         let note = try vault.createNote(
             type: "text",
             title: "临时分享测试",
             tags: ["分享"],
             content: [
-                "html": .string("<p>正文</p><img data-asset-id=\"\(aid)\">"),
-                "markdown": .string("正文\n\n![](asset://\(aid))"),
+                "html": .string("<p>正文</p><img data-asset-id=\"\(aid)\"><div class=\"rn-doc-block\" data-doc-id=\"doc1\"></div>"),
+                "markdown": .string("正文\n\n![](asset://\(aid))\n\n![文档](doc://doc1)"),
+                "docAttachments": .array([
+                    .object([
+                        "id": .string("doc1"),
+                        "assetId": .string(pdfAid),
+                        "fileName": .string("报告.pdf"),
+                        "mime": .string("application/pdf"),
+                    ]),
+                ]),
                 "embeds": .array([]),
             ]
         )
 
-        let bundle = try WebShareService.packNoteForWebShare(vault: vault, noteId: note.id)
-        XCTAssertEqual(bundle["v"]?.intValue, 1)
-        XCTAssertEqual(bundle["title"]?.stringValue, "临时分享测试")
-        XCTAssertEqual(bundle["assets"]?[aid]?["mime"]?.stringValue, "image/png")
+        let packed = try WebShareService.packNoteForWebShare(vault: vault, noteId: note.id)
+        XCTAssertEqual(packed.manifest["v"]?.intValue, 2)
+        XCTAssertEqual(packed.manifest["title"]?.stringValue, "临时分享测试")
+        XCTAssertEqual(packed.blobs.count, 2)
 
-        let (wire, keyB64u) = try WebShareService.encryptBundle(bundle)
-        XCTAssertEqual(wire.first, 1)
+        let (wire, keyData, keyB64u) = try WebShareService.encryptManifest(packed.manifest)
+        XCTAssertEqual(wire.first, 2)
         XCTAssertFalse(keyB64u.contains("="))
         let decrypted = try WebShareService.decryptPayload(wire: wire, keyB64u: keyB64u)
-        XCTAssertEqual(decrypted, bundle)
+        XCTAssertEqual(decrypted, packed.manifest)
+        let pdfBlob = try XCTUnwrap(packed.blobs.first { $0.mime == "application/pdf" })
+        let pdfWire = try WebShareService.encryptBlob(pdfBlob.raw, key: keyData, blobId: pdfBlob.id)
+        XCTAssertEqual(try WebShareService.decryptBlob(wire: pdfWire, keyB64u: keyB64u, blobId: pdfBlob.id), tinyPdf)
 
         // 3. Privacy-locked note strictly blocked
         let locked = try vault.createNote(type: "text", title: "锁住")

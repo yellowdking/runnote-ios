@@ -16,23 +16,23 @@ extension RunNoteCoreTests {
         // 1. Version `4.9.2` (`40902`) invariants across VERSION, project.yml, AppViewModel, and SettingsSheet
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "5.0.5")
+        XCTAssertEqual(verStr, "5.0.6")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.5\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50005\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.6\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50006\""))
 
         let appVmSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/AppViewModel.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.5\")"))
+        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.6\")"))
 
         let settingsSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/SettingsSheet.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.5\")"))
+        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.6\")"))
 
         // 2. Dedicated TTS player file must be completely deleted
         let ttsPlayerUrl = repoRoot.appendingPathComponent("RunNoteApp/Sources/OfflineTtsPlayer.swift")
