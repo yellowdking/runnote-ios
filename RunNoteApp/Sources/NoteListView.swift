@@ -310,10 +310,16 @@ public struct NoteListView: View {
                                 inSpace: inSpace,
                                 spaceBadge: viewModel.spaceOwnerBadge(for: summary)
                             )
-                            .contentShape(Rectangle())
+                            .contentShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
                             .onTapGesture {
                                 Task { await viewModel.openNote(id: summary.id) }
                             }
+                            .contextMenu {
+                                noteContextMenu(for: summary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 5)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 if inSpace {
                                     Button {
@@ -366,10 +372,7 @@ public struct NoteListView: View {
                                     .tint(palette.amber)
                                 }
                             }
-                            .contextMenu {
-                                noteContextMenu(for: summary)
-                            }
-                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .listRowInsets(EdgeInsets())
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                         }
@@ -433,6 +436,7 @@ public struct NoteListView: View {
                     Text("润记")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {

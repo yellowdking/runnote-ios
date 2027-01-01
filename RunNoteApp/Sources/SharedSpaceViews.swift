@@ -16,7 +16,6 @@ public struct SharedSpacesTabView: View {
     @State private var newSpaceName: String = ""
     @State private var selectedInviteDeviceIds: Set<String> = []
     @State private var inviteTargetSpace: SharedSpaceRecord?
-    @State private var invitePeerSelection: Set<String> = []
     @State private var confirmLeaveSpace: SharedSpaceRecord?
     @State private var busy: Bool = false
 
@@ -95,11 +94,30 @@ public struct SharedSpacesTabView: View {
             }
         }
         .sheet(item: $inviteTargetSpace) { sp in
-            invitePeersSheet(for: sp)
-                .environment(\.runPalette, palette)
+            let candidates = devices.filter { sp.members[$0.deviceId.lowercased()]?.status != "active" }
+            InvitePeersSheetView(
+                space: sp,
+                candidates: candidates
+            ) { selectedIds in
+                Task {
+                    busy = true
+                    do {
+                        let cnt = try await viewModel.syncBridge.sharedSpaces.inviteToSpace(
+                            spaceId: sp.id,
+                            deviceIds: Array(selectedIds)
+                        )
+                        await viewModel.refreshSpaces()
+                        onStatusMessage(cnt > 0 ? "已发送邀请" : "未发送邀请")
+                    } catch {
+                        onStatusMessage(error.localizedDescription)
+                    }
+                    busy = false
+                }
+            }
+            .environment(\.runPalette, palette)
         }
         .confirmationDialog(
-            "退出共享空间？",
+            isSpaceOwnedByMe(confirmLeaveSpace) ? "解散共享空间？" : "退出共享空间？",
             isPresented: Binding(
                 get: { confirmLeaveSpace != nil },
                 set: { if !$0 { confirmLeaveSpace = nil } }
@@ -107,19 +125,27 @@ public struct SharedSpacesTabView: View {
             titleVisibility: .visible
         ) {
             if let sp = confirmLeaveSpace {
-                Button("退出「\(sp.name)」", role: .destructive) {
+                let owned = isSpaceOwnedByMe(sp)
+                Button(owned ? "解散「\(sp.name)」" : "退出「\(sp.name)」", role: .destructive) {
                     confirmLeaveSpace = nil
                     Task {
                         busy = true
                         try? await viewModel.syncBridge.sharedSpaces.leaveSpace(spaceId: sp.id)
                         await viewModel.refreshSpaces()
-                        onStatusMessage("已退出空间")
+                        onStatusMessage(owned ? "已解散空间" : "已退出空间")
                         busy = false
                     }
                 }
             }
             Button("取消", role: .cancel) { confirmLeaveSpace = nil }
         }
+    }
+
+    private func isSpaceOwnedByMe(_ sp: SharedSpaceRecord?) -> Bool {
+        guard let sp else { return false }
+        let owner = sp.ownerDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let myId = viewModel.spacesSnapshot.localDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return owner.isEmpty || myId.isEmpty || owner == myId
     }
 
     @ViewBuilder
@@ -268,8 +294,19 @@ public struct SharedSpacesTabView: View {
 
     @ViewBuilder
     private func spaceCard(_ sp: SharedSpaceRecord) -> some View {
+        let isOwner = isSpaceOwnedByMe(sp)
+        let ownerId = sp.ownerDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ownerLabel: String = {
+            if let lbl = devices.first(where: { $0.deviceId.lowercased() == ownerId })?.label, !lbl.isEmpty {
+                return lbl
+            }
+            if let lbl = sp.members[ownerId]?.label, !lbl.isEmpty {
+                return lbl
+            }
+            return "已配对设备"
+        }()
         let sortedMembers = sp.members.values.sorted { $0.label < $1.label }
-        let inviteable = devices.filter { sp.members[$0.deviceId.lowercased()]?.status != "active" }
+        let inviteable = isOwner ? devices.filter { sp.members[$0.deviceId.lowercased()]?.status != "active" } : []
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -280,9 +317,8 @@ public struct SharedSpacesTabView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
-                if !inviteable.isEmpty {
+                if isOwner && !inviteable.isEmpty {
                     Button("邀请") {
-                        invitePeerSelection = Set(inviteable.map(\.deviceId))
                         inviteTargetSpace = sp
                     }
                     .font(.system(size: 12, weight: .semibold))
@@ -292,7 +328,7 @@ public struct SharedSpacesTabView: View {
                     .background(palette.accentSoft, in: Capsule())
                     .buttonStyle(.plain)
                 }
-                Button("退出") {
+                Button(isOwner ? "解散" : "退出") {
                     confirmLeaveSpace = sp
                 }
                 .font(.system(size: 12, weight: .medium))
@@ -303,14 +339,18 @@ public struct SharedSpacesTabView: View {
                 .buttonStyle(.plain)
             }
 
-            if sortedMembers.isEmpty {
+            if !isOwner {
+                Text("由 \(ownerLabel) 创建")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.textMuted)
+            } else if sortedMembers.isEmpty {
                 Text("仅本机")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.textMuted)
             } else {
                 VStack(spacing: 6) {
                     ForEach(sortedMembers) { m in
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(m.label)
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.textPrimary)
@@ -321,6 +361,22 @@ public struct SharedSpacesTabView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(m.status == "active" ? palette.accentSoft : palette.bgInset, in: Capsule())
+                            Button {
+                                Task {
+                                    busy = true
+                                    try? await viewModel.syncBridge.sharedSpaces.leaveSpace(spaceId: sp.id, targetDeviceId: m.deviceId)
+                                    await viewModel.refreshSpaces()
+                                    onStatusMessage("已移除")
+                                    busy = false
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.textMuted)
+                                    .frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy)
                         }
                     }
                 }
@@ -333,54 +389,100 @@ public struct SharedSpacesTabView: View {
                 .strokeBorder(palette.borderSubtle, lineWidth: 1)
         )
     }
+}
 
-    @ViewBuilder
-    private func invitePeersSheet(for sp: SharedSpaceRecord) -> some View {
-        let candidates = devices.filter { sp.members[$0.deviceId.lowercased()]?.status != "active" }
+// MARK: - Standalone Invite Peers Sheet (Independent Selection State + Glacial-Jade Styling)
+
+private struct InvitePeersSheetView: View {
+    let space: SharedSpaceRecord
+    let candidates: [SyncBridge.PairedDevice]
+    let onSend: (Set<String>) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.runPalette) private var palette
+    @State private var selectedIds: Set<String>
+
+    init(
+        space: SharedSpaceRecord,
+        candidates: [SyncBridge.PairedDevice],
+        onSend: @escaping (Set<String>) -> Void
+    ) {
+        self.space = space
+        self.candidates = candidates
+        self.onSend = onSend
+        self._selectedIds = State(initialValue: Set(candidates.map(\.deviceId)))
+    }
+
+    var body: some View {
         NavigationStack {
-            List {
-                ForEach(candidates) { dev in
-                    let chosen = invitePeerSelection.contains(dev.deviceId)
-                    Button {
-                        if chosen {
-                            invitePeerSelection.remove(dev.deviceId)
-                        } else {
-                            invitePeerSelection.insert(dev.deviceId)
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(chosen ? palette.accent : palette.textMuted)
-                            Text(dev.label)
-                                .foregroundStyle(palette.textPrimary)
-                            Spacer()
+            ScrollView {
+                VStack(spacing: 10) {
+                    if candidates.isEmpty {
+                        Text("暂无可邀请设备")
+                            .font(.system(size: 14))
+                            .foregroundStyle(palette.textMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 36)
+                    } else {
+                        ForEach(candidates) { dev in
+                            let chosen = selectedIds.contains(dev.deviceId)
+                            Button {
+                                if chosen {
+                                    selectedIds.remove(dev.deviceId)
+                                } else {
+                                    selectedIds.insert(dev.deviceId)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(chosen ? palette.accent : palette.textMuted)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(dev.label)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(palette.textPrimary)
+                                        if !dev.platform.isEmpty {
+                                            Text(dev.platform)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(palette.textMuted)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                .padding(14)
+                                .background(
+                                    chosen ? palette.accentSoft : palette.bgSurface,
+                                    in: RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous)
+                                        .strokeBorder(
+                                            chosen ? palette.accent.opacity(0.45) : palette.borderSubtle,
+                                            lineWidth: 1
+                                        )
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: RunNoteRadii.card, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
+                .padding(16)
             }
-            .navigationTitle("邀请加入「\(sp.name)」")
+            .background(palette.bgApp.ignoresSafeArea())
+            .navigationTitle("邀请加入「\(space.name)」")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { inviteTargetSpace = nil }
+                    Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("发送") {
-                        let ids = Array(invitePeerSelection)
-                        inviteTargetSpace = nil
-                        Task {
-                            busy = true
-                            do {
-                                let cnt = try await viewModel.syncBridge.sharedSpaces.inviteToSpace(spaceId: sp.id, deviceIds: ids)
-                                await viewModel.refreshSpaces()
-                                onStatusMessage(cnt > 0 ? "已发送邀请" : "未发送邀请")
-                            } catch {
-                                onStatusMessage(error.localizedDescription)
-                            }
-                            busy = false
-                        }
+                        let chosen = selectedIds
+                        dismiss()
+                        onSend(chosen)
                     }
-                    .disabled(invitePeerSelection.isEmpty)
+                    .disabled(selectedIds.isEmpty)
                 }
             }
         }

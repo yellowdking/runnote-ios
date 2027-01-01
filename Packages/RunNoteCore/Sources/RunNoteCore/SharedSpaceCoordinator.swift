@@ -160,7 +160,61 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
     }
 
     internal func removePeerFromAllSpaces(_ peerId: String) async {
-        try? await keyStore.removePeerFromSpaces(peerId)
+        let clean = peerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        let myId = await localDeviceId()
+        let snap = try? await keyStore.getSpacesSnapshot()
+        var evictedSids: [String] = []
+        var prunedMemberSids: [String] = []
+        if let snap {
+            for (sid, sp) in snap.spaces {
+                let owner = sp.ownerDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !owner.isEmpty && owner == clean && (myId.isEmpty || owner != myId) {
+                    try? await keyStore.deleteSharedSpace(sid)
+                    evictedSids.append(sid)
+                } else if sp.members.keys.contains(where: { $0.lowercased() == clean }) {
+                    prunedMemberSids.append(sid)
+                }
+            }
+        }
+        try? await keyStore.removePeerFromSpaces(clean)
+        for sid in evictedSids {
+            await cleanupSpaceNotesOnLeave(spaceId: sid)
+        }
+        for sid in prunedMemberSids {
+            await cleanupSpaceNotesOnLeave(spaceId: sid, onlyOwnerId: clean)
+        }
+        if let firstSid = evictedSids.first ?? prunedMemberSids.first {
+            postChange(kind: "member_left", spaceId: firstSid)
+        }
+    }
+
+    private func sweepOrphanSpaces(myId: String, activeById: [String: DeviceCard]) async {
+        guard let snap = try? await keyStore.getSpacesSnapshot() else { return }
+        for (sid, var sp) in snap.spaces {
+            let owner = sp.ownerDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !owner.isEmpty && !myId.isEmpty && owner != myId && activeById[owner] == nil {
+                try? await keyStore.deleteSharedSpace(sid)
+                await cleanupSpaceNotesOnLeave(spaceId: sid)
+                continue
+            }
+            let staleMembers = sp.members.keys.filter { activeById[$0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] == nil }
+            if !staleMembers.isEmpty {
+                for pid in staleMembers {
+                    sp.members.removeValue(forKey: pid)
+                }
+                try? await keyStore.putSharedSpace(sp)
+                for pid in staleMembers {
+                    await cleanupSpaceNotesOnLeave(spaceId: sid, onlyOwnerId: pid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                }
+            }
+        }
+        for (sid, inv) in snap.invites {
+            let fromId = inv.fromDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !fromId.isEmpty && activeById[fromId] == nil {
+                _ = try? await keyStore.removeIncomingSpaceInvite(sid)
+            }
+        }
     }
 
     public func localDeviceId() async -> String {
@@ -178,13 +232,16 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
     // MARK: - Public Space Management API
 
     public func listSpaces() async -> SpacesSnapshot {
-        guard vault.isUnlocked,
-              let snap = try? await keyStore.getSpacesSnapshot() else {
+        guard vault.isUnlocked else {
             return SpacesSnapshot()
         }
         let myId = await localDeviceId()
         let devices = (try? await keyStore.listDevices()) ?? []
         let activeById = Dictionary(uniqueKeysWithValues: devices.map { ($0.deviceId.lowercased(), $0) })
+        await sweepOrphanSpaces(myId: myId, activeById: activeById)
+        guard let snap = try? await keyStore.getSpacesSnapshot() else {
+            return SpacesSnapshot(localDeviceId: myId)
+        }
 
         var enrichedSpaces: [SharedSpaceRecord] = []
         for var sp in snap.spaces.values {
@@ -261,6 +318,11 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
         guard var rec = try await keyStore.getSharedSpace(sid) else {
             throw SyncUserError(code: "ERR_NOT_FOUND", message: "找不到该共享空间")
         }
+        let myId = await localDeviceId()
+        let owner = rec.ownerDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !owner.isEmpty && !myId.isEmpty && owner != myId {
+            throw SyncUserError(code: "ERR_FORBIDDEN", message: "仅空间创建方可邀请设备")
+        }
         let now = Int64(Date().timeIntervalSince1970)
         var invited = 0
         var seen = Set<String>()
@@ -274,6 +336,7 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
                 payload: [
                     "op": .string("space_invite"),
                     "spaceId": .string(sid),
+                    "ownerDeviceId": .string(myId.isEmpty ? owner : myId),
                     "name": .string(rec.name),
                     "color": .string(Self.normalizeColorHex(rec.color)),
                     "sentAt": .int(now),
@@ -363,8 +426,14 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
         guard var rec = try await keyStore.getSharedSpace(sid) else { return }
         let now = Int64(Date().timeIntervalSince1970)
         let target = targetDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let myId = await localDeviceId()
+        let owner = rec.ownerDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isOwner = owner.isEmpty || myId.isEmpty || owner == myId
 
         if !target.isEmpty {
+            guard isOwner else {
+                throw SyncUserError(code: "ERR_FORBIDDEN", message: "仅空间创建方可移除成员")
+            }
             rec.members.removeValue(forKey: target)
             try await keyStore.putSharedSpace(rec)
             await cleanupSpaceNotesOnLeave(spaceId: sid, onlyOwnerId: target)
@@ -383,14 +452,21 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
             return
         }
 
-        for pid in rec.members.keys {
-            if await isActivePairedDevice(pid) {
+        let notifyTargets: [String] = isOwner
+            ? Array(rec.members.keys)
+            : (owner.isEmpty ? Array(rec.members.keys) : [owner])
+        var sentSet = Set<String>()
+        for pid in notifyTargets {
+            let cleanPid = pid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanPid.isEmpty, sentSet.insert(cleanPid).inserted else { continue }
+            if await isActivePairedDevice(cleanPid) {
                 _ = await sendSpaceFrame(
-                    targetDeviceId: pid,
+                    targetDeviceId: cleanPid,
                     payload: [
                         "op": .string("space_leave"),
                         "spaceId": .string(sid),
-                        "removed": .bool(false),
+                        "removed": .bool(isOwner),
+                        "dissolved": .bool(isOwner),
                         "sentAt": .int(now),
                     ]
                 )
@@ -417,8 +493,9 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
                 continue
             }
             let isMine = owner.isEmpty || (!myId.isEmpty && owner == myId)
-            let hasLocalSource = !entry.spaceSourceNoteId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if isMine && !hasLocalSource {
+            let srcId = entry.spaceSourceNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasLiveLocalSource = !srcId.isEmpty && ((try? vault.getNote(noteId: srcId))?.trashed == false)
+            if isMine && !hasLiveLocalSource {
                 if var n = try? vault.getNote(noteId: entry.id) {
                     n.notebookId = nil
                     n.spaceOwnerId = ""
@@ -823,10 +900,15 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
 
         switch op {
         case "space_invite":
+            let myId = await localDeviceId()
+            let rawClaimed = (inline?["ownerDeviceId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let claimedOwner = rawClaimed.isEmpty ? senderId : rawClaimed
+            guard claimedOwner == senderId, (myId.isEmpty || claimedOwner != myId) else { return }
             let rawName = (inline?["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let name = rawName.isEmpty ? "共享空间" : String(rawName.prefix(48))
             let color = Self.normalizeColorHex(inline?["color"]?.stringValue)
             if var existing = try? await keyStore.getSharedSpace(sid) {
+                guard existing.ownerDeviceId.lowercased() == senderId else { return }
                 existing.members[senderId] = SharedSpaceMember(
                     deviceId: senderId,
                     label: effLabel,
@@ -887,7 +969,8 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
         case "space_leave":
             try? await keyStore.removeIncomingSpaceInviteIfFrom(spaceId: sid, fromDeviceId: senderId)
             guard var existing = try? await keyStore.getSharedSpace(sid) else { return }
-            let removedByOwner = (inline?["removed"]?.boolValue == true)
+            let isRemovedOrDissolved = (inline?["removed"]?.boolValue == true) || (inline?["dissolved"]?.boolValue == true)
+            let removedByOwner = isRemovedOrDissolved
                 && existing.ownerDeviceId.lowercased() == senderId
             if removedByOwner {
                 try? await keyStore.deleteSharedSpace(sid)
@@ -924,9 +1007,23 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
             }
 
         case "space_manifest":
-            guard vault.isUnlocked,
-                  var existing = try? await keyStore.getSharedSpace(sid),
-                  existing.members[senderId]?.status == "active" else { return }
+            guard vault.isUnlocked else { return }
+            let maybeSpace = try? await keyStore.getSharedSpace(sid)
+            guard var existing = maybeSpace, existing.members[senderId]?.status == "active" else {
+                let myId = await localDeviceId()
+                let isOwner = maybeSpace.map { $0.ownerDeviceId.isEmpty || $0.ownerDeviceId.lowercased() == myId } ?? false
+                _ = await sendSpaceFrame(
+                    targetDeviceId: senderId,
+                    payload: [
+                        "op": .string("space_leave"),
+                        "spaceId": .string(sid),
+                        "removed": .bool(isOwner),
+                        "dissolved": .bool(maybeSpace == nil),
+                        "sentAt": .int(now),
+                    ]
+                )
+                return
+            }
             var tombs = Self.pruneTombstones(existing.tombstones, nowSec: now)
             var tombDirty = false
             var deletedAny = false
@@ -1018,8 +1115,23 @@ public final class SharedSpaceCoordinator: @unchecked Sendable {
     ) async {
         let sid = (inline?["spaceId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard Self.isValidSpaceId(sid), vault.isUnlocked else { return }
-        guard let space = try? await keyStore.getSharedSpace(sid),
-              space.members[senderId]?.status == "active" else { return }
+        let maybeSpace = try? await keyStore.getSharedSpace(sid)
+        guard let space = maybeSpace,
+              space.members[senderId]?.status == "active" else {
+            let myId = await localDeviceId()
+            let isOwner = maybeSpace.map { $0.ownerDeviceId.isEmpty || $0.ownerDeviceId.lowercased() == myId } ?? false
+            _ = await sendSpaceFrame(
+                targetDeviceId: senderId,
+                payload: [
+                    "op": .string("space_leave"),
+                    "spaceId": .string(sid),
+                    "removed": .bool(isOwner),
+                    "dissolved": .bool(maybeSpace == nil),
+                    "sentAt": .int(Int64(Date().timeIntervalSince1970)),
+                ]
+            )
+            return
+        }
         let rawOwner = (inline?["ownerDeviceId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let ownerId = rawOwner.isEmpty ? senderId : rawOwner
         guard ownerId == senderId else { return }

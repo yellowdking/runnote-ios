@@ -101,26 +101,26 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 1. Version 4.9.6 / 40906 invariants
+        // 1. Version 5.0.0 / 50000 invariants
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "4.9.6")
+        XCTAssertEqual(verStr, "5.0.0")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"4.9.6\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"40906\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.0\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50000\""))
 
         let appVmSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/AppViewModel.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"4.9.6\")"))
+        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.0\")"))
 
         let settingsSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/SettingsSheet.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"4.9.6\")"))
+        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.0\")"))
         XCTAssertFalse(settingsSrc.contains("appearanceCard"))
         XCTAssertFalse(settingsSrc.contains("羊脂浅色"))
         XCTAssertFalse(settingsSrc.contains("墨玉深色"))

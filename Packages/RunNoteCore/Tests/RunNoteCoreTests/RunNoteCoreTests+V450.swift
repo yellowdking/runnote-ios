@@ -509,10 +509,10 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "4.9.6")
+        XCTAssertEqual(verStr, "5.0.0")
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"4.9.6\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"40906\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.0\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50000\""))
         XCTAssertEqual(PdfZoneProcessor.defaultOcrRenderMaxEdge, 2600)
 
         // 6b. PUA / replacement-char garbled font validation check

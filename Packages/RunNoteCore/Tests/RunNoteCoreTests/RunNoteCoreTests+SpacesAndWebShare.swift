@@ -9,7 +9,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-space-parity-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "4.9.6")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.0")
         _ = try vault.initVault(mode: "local", password: "")
 
         // 1. Canonical hash parity (`1.0 == 1`, `0.0 == 0`) prevents false Sketch conflicts across platforms
@@ -104,7 +104,7 @@ extension RunNoteCoreTests {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-space-flow-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "4.9.6")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.0")
         _ = try vault.initVault(mode: "local", password: "")
         let bridge = SyncBridge(vault: vault, tempDir: tmp.appendingPathComponent("tmp", isDirectory: true))
         let myId = await bridge.sharedSpaces.localDeviceId()
@@ -229,13 +229,46 @@ extension RunNoteCoreTests {
         XCTAssertTrue(afterMyUnshare.isEmpty)
         let updatedSpace = try await bridge.keyStore.getSharedSpace(space.id)
         XCTAssertNotNil(updatedSpace?.tombstones[shared.noteId])
+
+        // Single-owner governance: member cannot invite/kick in peer-owned space & unpairing owner auto-evicts space
+        let foreignSpaceId = "space_abcdef1234567890"
+        let foreignRec = SharedSpaceRecord(
+            id: foreignSpaceId,
+            name: "电脑共享",
+            color: "#4B8B78",
+            ownerDeviceId: peerId,
+            createdAt: 1_750_000_000,
+            members: [peerId: SharedSpaceMember(deviceId: peerId, label: "桌面电脑", platform: "windows", status: "active", updatedAt: 1_750_000_000)]
+        )
+        _ = try vault.ensureSpaceNotebook(spaceId: foreignSpaceId, name: "电脑共享")
+        try await bridge.keyStore.putSharedSpace(foreignRec)
+        let peerPublished = try vault.createPreparedNote(
+            Note(id: "peer-pub-1", type: "text", title: "电脑笔记", notebookId: foreignSpaceId, spaceOwnerId: peerId)
+        )
+        let mySpaceOriginal = try vault.createPreparedNote(
+            Note(id: "my-space-orig-1", type: "text", title: "我在空间里新建的", notebookId: foreignSpaceId, spaceOwnerId: myId)
+        )
+        do {
+            _ = try await bridge.sharedSpaces.inviteToSpace(spaceId: foreignSpaceId, deviceIds: [peerId])
+            XCTFail("Non-owner must not be able to invite peers into someone else's space")
+        } catch {
+            // Expected
+        }
+        // Unpair owner -> member auto-evicts foreign space (zero zombie!), deletes peer's note, rescues own original!
+        await bridge.sharedSpaces.removePeerFromAllSpaces(peerId)
+        let remainingForeign = try await bridge.keyStore.getSharedSpace(foreignSpaceId)
+        XCTAssertNil(remainingForeign)
+        XCTAssertThrowsError(try vault.getNote(noteId: peerPublished.id))
+        let rescued = try vault.getNote(noteId: mySpaceOriginal.id)
+        XCTAssertFalse(VaultManager.isSpaceId(rescued.notebookId))
+        XCTAssertEqual(rescued.spaceOwnerId, "")
     }
 
     func testZeroTrustWebSharePackEncryptDecryptLockGuardAndStore() async throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rn-ios-webshare-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let vault = VaultManager(dataDir: tmp, appVersion: "4.9.6")
+        let vault = VaultManager(dataDir: tmp, appVersion: "5.0.0")
         _ = try vault.initVault(mode: "local", password: "")
         let bridge = SyncBridge(vault: vault, tempDir: tmp.appendingPathComponent("tmp", isDirectory: true))
 
