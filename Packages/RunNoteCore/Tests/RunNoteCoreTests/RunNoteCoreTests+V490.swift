@@ -42,10 +42,10 @@ extension RunNoteCoreTests {
 
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "5.0.0")
+        XCTAssertEqual(verStr, "5.0.1")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.0\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.1\""))
         XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50000\""))
 
         let componentsSrc = try String(

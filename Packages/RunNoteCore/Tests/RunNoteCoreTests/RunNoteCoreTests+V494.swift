@@ -13,26 +13,26 @@ extension RunNoteCoreTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
 
-        // 1. Version 5.0.0 / 50000 invariants
+        // 1. Version 5.0.1 / 50001 invariants
         let verStr = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(verStr, "5.0.0")
+        XCTAssertEqual(verStr, "5.0.1")
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.0\""))
+        XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.1\""))
         XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50000\""))
 
         let appVmSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/AppViewModel.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.0\")"))
+        XCTAssertTrue(appVmSrc.contains("VaultManager(appVersion: \"5.0.1\")"))
 
         let settingsSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/SettingsSheet.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.0\")"))
+        XCTAssertTrue(settingsSrc.contains("exportJSON(appVersion: \"5.0.1\")"))
 
         // 2. ios-canvas-bridge.js contracts
         let bridgeSrc = try String(
