@@ -604,13 +604,6 @@ public final class AppViewModel: ObservableObject {
         return vault.isNoteLockedEffective(noteId)
     }
 
-    public func canUseBiometricForNote(_ note: Note) -> Bool {
-        guard let nl = note.noteLock, nl.enabled, nl.biometricAllowed else {
-            return false
-        }
-        return NotePrivacyLockEngine.canUseBiometrics()
-    }
-
     public func openNoteLockSetup(forNoteId noteId: String) async {
         recordUserActivity()
         if activeNote?.id == noteId && !isCurrentNoteLocked {
@@ -628,25 +621,9 @@ public final class AppViewModel: ObservableObject {
         refreshNotes()
     }
 
-    @discardableResult
-    public func unlockActiveNoteWithBiometrics() async -> Bool {
-        recordUserActivity()
-        guard let cur = activeNote, canUseBiometricForNote(cur) else { return false }
-        let ok = await NotePrivacyLockEngine.evaluateBiometrics(reason: "解锁笔记")
-        guard ok else { return false }
-        guard let unlocked = try? vault.unlockNoteWithBiometrics(noteId: cur.id) else {
-            return false
-        }
-        activeNote = unlocked
-        noteLockStateRevision &+= 1
-        refreshNotes()
-        return true
-    }
-
     public func configureNoteLock(
         noteId: String,
         passcode: String,
-        biometricAllowed: Bool,
         currentPasscode: String = ""
     ) async throws {
         recordUserActivity()
@@ -657,7 +634,6 @@ public final class AppViewModel: ObservableObject {
         _ = try vault.setNoteLock(
             noteId: noteId,
             passcode: passcode,
-            biometricAllowed: biometricAllowed,
             currentPasscode: currentPasscode
         )
         if activeNote?.id == noteId, let refreshed = try? vault.getNote(noteId: noteId) {
@@ -686,8 +662,7 @@ public final class AppViewModel: ObservableObject {
 
     public func removeNoteLock(
         noteId: String,
-        passcode: String = "",
-        biometricVerified: Bool = false
+        passcode: String = ""
     ) async throws {
         recordUserActivity()
         if activeNote?.id == noteId && !isCurrentNoteLocked {
@@ -695,8 +670,7 @@ public final class AppViewModel: ObservableObject {
         }
         _ = try vault.removeNoteLock(
             noteId: noteId,
-            passcode: passcode,
-            biometricVerified: biometricVerified
+            passcode: passcode
         )
         if activeNote?.id == noteId, let refreshed = try? vault.getNote(noteId: noteId) {
             activeNote = refreshed

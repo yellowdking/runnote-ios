@@ -22,10 +22,6 @@ public struct LockedNoteGateView: View {
         self.onToggleSidebar = onToggleSidebar
     }
 
-    private var biometricSymbolName: String {
-        NotePrivacyLockEngine.biometricSymbolName()
-    }
-
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -100,21 +96,6 @@ public struct LockedNoteGateView: View {
                         .background(palette.accent, in: Capsule())
                 }
                 .disabled(busy)
-
-                if viewModel.canUseBiometricForNote(note) {
-                    Button {
-                        triggerBiometricUnlock()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: biometricSymbolName)
-                            Text("生物识别解锁")
-                        }
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(palette.accent)
-                    }
-                    .disabled(busy)
-                    .padding(.top, 2)
-                }
             }
             .padding(26)
             .frame(maxWidth: 360)
@@ -131,9 +112,6 @@ public struct LockedNoteGateView: View {
         .task(id: note.id) {
             passcode = ""
             errorText = ""
-            if viewModel.canUseBiometricForNote(note) {
-                _ = await viewModel.unlockActiveNoteWithBiometrics()
-            }
         }
     }
 
@@ -153,15 +131,6 @@ public struct LockedNoteGateView: View {
         }
         busy = false
     }
-
-    private func triggerBiometricUnlock() {
-        guard !busy else { return }
-        busy = true
-        Task {
-            _ = await viewModel.unlockActiveNoteWithBiometrics()
-            busy = false
-        }
-    }
 }
 
 public struct NoteLockSetupSheet: View {
@@ -175,7 +144,6 @@ public struct NoteLockSetupSheet: View {
     @State private var currentPasscode: String = ""
     @State private var passcode: String = ""
     @State private var confirmPasscode: String = ""
-    @State private var biometricAllowed: Bool = true
     @State private var errorText: String = ""
     @State private var busy: Bool = false
 
@@ -241,13 +209,6 @@ public struct NoteLockSetupSheet: View {
                             .modifier(RunInputBoxModifier())
                             .onChange(of: confirmPasscode) { _ in errorText = "" }
 
-                        Toggle(isOn: $biometricAllowed) {
-                            Text("允许生物识别")
-                                .font(.system(size: 14))
-                                .foregroundStyle(palette.textPrimary)
-                        }
-                        .tint(palette.accent)
-
                         if !errorText.isEmpty {
                             Text(errorText)
                                 .font(.system(size: 12))
@@ -300,7 +261,6 @@ public struct NoteLockSetupSheet: View {
             .onAppear {
                 if let fetched = try? viewModel.vault.getNote(noteId: noteId) {
                     loadedNote = fetched
-                    biometricAllowed = fetched.noteLock?.biometricAllowed ?? true
                 }
             }
         }
@@ -328,7 +288,6 @@ public struct NoteLockSetupSheet: View {
                 try await viewModel.configureNoteLock(
                     noteId: noteId,
                     passcode: passcode,
-                    biometricAllowed: biometricAllowed,
                     currentPasscode: currentPasscode
                 )
                 busy = false
@@ -343,48 +302,23 @@ public struct NoteLockSetupSheet: View {
     private func submitRemoveLock() {
         guard !busy else { return }
         errorText = ""
+        guard !currentPasscode.isEmpty else {
+            errorText = "请输入当前口令"
+            return
+        }
         busy = true
         Task {
-            if !currentPasscode.isEmpty {
-                do {
-                    try await viewModel.removeNoteLock(
-                        noteId: noteId,
-                        passcode: currentPasscode,
-                        biometricVerified: false
-                    )
-                    busy = false
-                    dismiss()
-                } catch {
-                    errorText = "口令错误"
-                    busy = false
-                }
-                return
+            do {
+                try await viewModel.removeNoteLock(
+                    noteId: noteId,
+                    passcode: currentPasscode
+                )
+                busy = false
+                dismiss()
+            } catch {
+                errorText = "口令错误"
+                busy = false
             }
-
-            if let note = loadedNote,
-               note.noteLock?.biometricAllowed == true,
-               NotePrivacyLockEngine.canUseBiometrics() {
-                let bioOk = await NotePrivacyLockEngine.evaluateBiometrics(reason: "解锁笔记")
-                if bioOk {
-                    do {
-                        try await viewModel.removeNoteLock(
-                            noteId: noteId,
-                            passcode: "",
-                            biometricVerified: true
-                        )
-                        busy = false
-                        dismiss()
-                        return
-                    } catch {
-                        errorText = "口令错误"
-                        busy = false
-                        return
-                    }
-                }
-            }
-
-            errorText = "请输入当前口令"
-            busy = false
         }
     }
 }

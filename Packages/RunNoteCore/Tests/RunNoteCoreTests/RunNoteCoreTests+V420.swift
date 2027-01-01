@@ -80,7 +80,6 @@ extension RunNoteCoreTests {
         let asciiLock = try NotePrivacyLockEngine.createNoteLockInfo(
             noteId: asciiNoteId,
             passcode: asciiPasscode,
-            biometricAllowed: true,
             iterations: 10_000,
             saltData: asciiSalt,
             nowIso: "2026-12-06T18:00:00Z"
@@ -89,7 +88,6 @@ extension RunNoteCoreTests {
         XCTAssertEqual(asciiLock.salt, "AQIDBAUGBwgJCgsMDQ4PEA==")
         XCTAssertEqual(asciiLock.iterations, 10_000)
         XCTAssertEqual(asciiLock.verifier, "Fy1548mO6smK7PaXO0TeWTjtwDeBF/sX/oagvl5QKIs=")
-        XCTAssertTrue(asciiLock.biometricAllowed)
         XCTAssertTrue(NotePrivacyLockEngine.verifyNotePasscode(noteId: asciiNoteId, passcode: asciiPasscode, lockInfo: asciiLock))
         XCTAssertFalse(NotePrivacyLockEngine.verifyNotePasscode(noteId: asciiNoteId, passcode: "Pass#4200?", lockInfo: asciiLock))
         XCTAssertFalse(NotePrivacyLockEngine.verifyNotePasscode(noteId: "different-note-id", passcode: asciiPasscode, lockInfo: asciiLock))
@@ -112,14 +110,12 @@ extension RunNoteCoreTests {
         let cjkLock = try NotePrivacyLockEngine.createNoteLockInfo(
             noteId: cjkNoteId,
             passcode: cjkPasscode,
-            biometricAllowed: false,
             iterations: 12_000,
             saltData: cjkSalt,
             nowIso: "2026-12-06T18:05:00Z"
         )
         XCTAssertEqual(cjkLock.salt, "paWlpaWlpaWlpaWlpaWlpQ==")
         XCTAssertEqual(cjkLock.verifier, "WKQ/FSVU+DRQCE2C+Toy4dR8MPGoI54r0dF6R+SLzCw=")
-        XCTAssertFalse(cjkLock.biometricAllowed)
         XCTAssertTrue(NotePrivacyLockEngine.verifyNotePasscode(noteId: cjkNoteId, passcode: cjkPasscode, lockInfo: cjkLock))
         XCTAssertFalse(NotePrivacyLockEngine.verifyNotePasscode(noteId: cjkNoteId, passcode: "芝麻开门2025", lockInfo: cjkLock))
 
@@ -230,11 +226,9 @@ extension RunNoteCoreTests {
         let hashBeforeLock = try vault.getNote(noteId: privateNote.id).syncMeta.contentHash
         let lockedSummary = try vault.setNoteLock(
             noteId: privateNote.id,
-            passcode: "松风明月88",
-            biometricAllowed: true
+            passcode: "松风明月88"
         )
         XCTAssertTrue(lockedSummary.noteLocked)
-        XCTAssertTrue(lockedSummary.noteLockBiometric)
         XCTAssertEqual(lockedSummary.excerpt, "已加锁")
         XCTAssertEqual(lockedSummary.ocrText, "")
         let hashAfterLock = try vault.getNote(noteId: privateNote.id).syncMeta.contentHash
@@ -316,30 +310,21 @@ extension RunNoteCoreTests {
         XCTAssertTrue(try vault.searchNotes(query: secretOcrToken, scope: "ocr").isEmpty)
         XCTAssertFalse(try TodoAggregator.listTodos(in: vault).contains { $0.noteId == privateNote.id })
 
-        // Unlock via biometrics when biometricAllowed == true
-        _ = try vault.unlockNoteWithBiometrics(noteId: privateNote.id)
-        XCTAssertFalse(vault.isNoteLockedEffective(privateNote.id))
-        XCTAssertEqual(try vault.searchNotes(query: secretBodyToken).map(\.summary.id), [privateNote.id])
-
-        // Change passcode + disable biometrics; verify currentPasscode enforcement
+        // Change passcode; verify currentPasscode enforcement
         XCTAssertThrowsError(
             try vault.setNoteLock(
                 noteId: privateNote.id,
                 passcode: "NewPass#99",
-                biometricAllowed: false,
                 currentPasscode: "WrongOldPass"
             )
         )
         let rotatedSummary = try vault.setNoteLock(
             noteId: privateNote.id,
             passcode: "NewPass#99",
-            biometricAllowed: false,
             currentPasscode: "松风明月88"
         )
         XCTAssertTrue(rotatedSummary.noteLocked)
-        XCTAssertFalse(rotatedSummary.noteLockBiometric)
         _ = try vault.relockNote(noteId: privateNote.id)
-        XCTAssertThrowsError(try vault.unlockNoteWithBiometrics(noteId: privateNote.id))
         XCTAssertThrowsError(try vault.unlockNoteWithPasscode(noteId: privateNote.id, passcode: "松风明月88"))
         _ = try vault.unlockNoteWithPasscode(noteId: privateNote.id, passcode: "NewPass#99")
         XCTAssertFalse(vault.isNoteLockedEffective(privateNote.id))
@@ -348,7 +333,6 @@ extension RunNoteCoreTests {
         XCTAssertThrowsError(try vault.removeNoteLock(noteId: privateNote.id, passcode: "bad"))
         let unlockedForeverSummary = try vault.removeNoteLock(noteId: privateNote.id, passcode: "NewPass#99")
         XCTAssertFalse(unlockedForeverSummary.noteLocked)
-        XCTAssertFalse(unlockedForeverSummary.noteLockBiometric)
         XCTAssertNotEqual(unlockedForeverSummary.excerpt, "已加锁")
         XCTAssertTrue(unlockedForeverSummary.excerpt.contains(secretBodyToken))
         XCTAssertNil(try vault.getNote(noteId: privateNote.id).noteLock)
@@ -394,8 +378,7 @@ extension RunNoteCoreTests {
         )
         _ = try senderVault.setNoteLock(
             noteId: created.id,
-            passcode: syncPasscode,
-            biometricAllowed: true
+            passcode: syncPasscode
         )
 
         let senderNote = try senderVault.getNote(noteId: created.id)
@@ -444,7 +427,6 @@ extension RunNoteCoreTests {
         _ = try senderVault.setNoteLock(
             noteId: created.id,
             passcode: rotatedPasscode,
-            biometricAllowed: false,
             currentPasscode: syncPasscode
         )
         let senderRotated = try senderVault.getNote(noteId: created.id)

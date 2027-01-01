@@ -1,9 +1,6 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
-#if canImport(LocalAuthentication)
-import LocalAuthentication
-#endif
 
 public enum NotePrivacyLockEngine {
     public static let defaultIterations: Int = 120_000
@@ -91,7 +88,6 @@ public enum NotePrivacyLockEngine {
     public static func createNoteLockInfo(
         noteId: String,
         passcode: String,
-        biometricAllowed: Bool = true,
         iterations: Int = defaultIterations,
         saltData: Data? = nil,
         nowIso: String = NoteCodec.utcNowIso()
@@ -122,7 +118,6 @@ public enum NotePrivacyLockEngine {
             salt: effSalt.base64EncodedString(),
             iterations: effIterations,
             verifier: verifierData.base64EncodedString(),
-            biometricAllowed: biometricAllowed,
             updatedAt: resolvedIso
         )
     }
@@ -150,53 +145,6 @@ public enum NotePrivacyLockEngine {
             return false
         }
         return constantTimeEquals(candidateVerifier, expectedVerifier)
-    }
-
-    public static func canUseBiometrics() -> Bool {
-        #if canImport(LocalAuthentication)
-        let context = LAContext()
-        var authError: NSError?
-        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError)
-        #else
-        return false
-        #endif
-    }
-
-    public static func biometricSymbolName() -> String {
-        #if canImport(LocalAuthentication)
-        let context = LAContext()
-        var authError: NSError?
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError)
-        if context.biometryType == .touchID {
-            return "touchid"
-        }
-        return "faceid"
-        #else
-        return "faceid"
-        #endif
-    }
-
-    public static func evaluateBiometrics(reason: String = "解锁笔记") async -> Bool {
-        #if canImport(LocalAuthentication)
-        let context = LAContext()
-        context.localizedCancelTitle = "口令"
-        var authError: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
-            return false
-        }
-        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveReason = trimmedReason.isEmpty ? "解锁笔记" : trimmedReason
-        do {
-            return try await context.evaluatePolicy(
-                .deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: effectiveReason
-            )
-        } catch {
-            return false
-        }
-        #else
-        return false
-        #endif
     }
 
     internal static func decodeBase64Flexible(_ raw: String) -> Data? {

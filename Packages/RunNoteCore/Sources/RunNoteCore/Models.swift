@@ -38,7 +38,6 @@ public struct NoteLockInfo: Codable, Sendable, Equatable {
     public var salt: String
     public var iterations: Int
     public var verifier: String
-    public var biometricAllowed: Bool
     public var updatedAt: String
 
     public init(
@@ -46,19 +45,17 @@ public struct NoteLockInfo: Codable, Sendable, Equatable {
         salt: String,
         iterations: Int = NotePrivacyLockEngine.defaultIterations,
         verifier: String,
-        biometricAllowed: Bool = true,
         updatedAt: String = ""
     ) {
         self.enabled = enabled
         self.salt = salt.trimmingCharacters(in: .whitespacesAndNewlines)
         self.iterations = max(1, iterations)
         self.verifier = verifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.biometricAllowed = biometricAllowed
         self.updatedAt = updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, salt, iterations, verifier, biometricAllowed, updatedAt
+        case enabled, salt, iterations, verifier, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,7 +69,6 @@ public struct NoteLockInfo: Codable, Sendable, Equatable {
         )
         self.verifier = ((try? c.decodeIfPresent(String.self, forKey: .verifier)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.biometricAllowed = (try? c.decodeIfPresent(Bool.self, forKey: .biometricAllowed)) ?? true
         self.updatedAt = ((try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -83,7 +79,6 @@ public struct NoteLockInfo: Codable, Sendable, Equatable {
         let salt = (obj["salt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let iterations = max(1, obj["iterations"]?.intValue ?? NotePrivacyLockEngine.defaultIterations)
         let verifier = (obj["verifier"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let biometricAllowed = obj["biometricAllowed"]?.boolValue ?? true
         let updatedAt = (obj["updatedAt"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if enabled && (salt.isEmpty || verifier.isEmpty) {
             return nil
@@ -93,7 +88,6 @@ public struct NoteLockInfo: Codable, Sendable, Equatable {
             salt: salt,
             iterations: iterations,
             verifier: verifier,
-            biometricAllowed: biometricAllowed,
             updatedAt: updatedAt
         )
     }
@@ -104,7 +98,6 @@ public struct NoteLockInfo: Codable, Sendable, Equatable {
             "salt": .string(salt),
             "iterations": .int(Int64(iterations)),
             "verifier": .string(verifier),
-            "biometricAllowed": .bool(biometricAllowed),
             "updatedAt": .string(updatedAt),
         ])
     }
@@ -612,7 +605,6 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     public var searchText: String
     public var ocrText: String
     public var noteLocked: Bool
-    public var noteLockBiometric: Bool
     public var spaceOwnerId: String
     public var spaceSourceNoteId: String
 
@@ -637,7 +629,6 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         searchText: String = "",
         ocrText: String = "",
         noteLocked: Bool = false,
-        noteLockBiometric: Bool = false,
         spaceOwnerId: String = "",
         spaceSourceNoteId: String = ""
     ) {
@@ -661,7 +652,6 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.searchText = searchText
         self.ocrText = ocrText
         self.noteLocked = noteLocked
-        self.noteLockBiometric = noteLockBiometric
         self.spaceOwnerId = spaceOwnerId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.spaceSourceNoteId = spaceSourceNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -669,7 +659,7 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, type, title, notebookId, tags, pinned, favorite, trashed, trashedAt
         case createdAt, updatedAt, sortOrder, rev, syncBadge, syncedPeers, autoPush, excerpt, searchText, ocrText
-        case noteLocked, noteLockBiometric, spaceOwnerId, spaceSourceNoteId
+        case noteLocked, spaceOwnerId, spaceSourceNoteId
     }
 
     public init(from decoder: Decoder) throws {
@@ -696,7 +686,6 @@ public struct NoteSummary: Codable, Sendable, Equatable, Identifiable {
         self.searchText = (try? c.decodeIfPresent(String.self, forKey: .searchText)) ?? ""
         self.ocrText = (try? c.decodeIfPresent(String.self, forKey: .ocrText)) ?? ""
         self.noteLocked = (try? c.decodeIfPresent(Bool.self, forKey: .noteLocked)) ?? false
-        self.noteLockBiometric = (try? c.decodeIfPresent(Bool.self, forKey: .noteLockBiometric)) ?? false
         self.spaceOwnerId = ((try? c.decodeIfPresent(String.self, forKey: .spaceOwnerId)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.spaceSourceNoteId = ((try? c.decodeIfPresent(String.self, forKey: .spaceSourceNoteId)) ?? "")

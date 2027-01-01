@@ -1416,7 +1416,6 @@ public enum NoteCodec {
             searchText: isLocked ? maskedSearchText : rawSearchText,
             ocrText: isLocked ? "" : String(effOcr.prefix(4000)),
             noteLocked: isLocked,
-            noteLockBiometric: isLocked ? (note.noteLock?.biometricAllowed ?? false) : false,
             spaceOwnerId: note.spaceOwnerId,
             spaceSourceNoteId: note.spaceSourceNoteId
         )

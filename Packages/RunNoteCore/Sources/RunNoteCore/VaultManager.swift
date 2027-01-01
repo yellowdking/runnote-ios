@@ -1164,7 +1164,6 @@ public final class VaultManager: @unchecked Sendable {
     public func setNoteLock(
         noteId: String,
         passcode: String,
-        biometricAllowed: Bool = true,
         currentPasscode: String = ""
     ) throws -> NoteSummary {
         try synchronized {
@@ -1181,7 +1180,6 @@ public final class VaultManager: @unchecked Sendable {
             let newLock = try NotePrivacyLockEngine.createNoteLockInfo(
                 noteId: note.id,
                 passcode: passcode,
-                biometricAllowed: biometricAllowed,
                 nowIso: NoteCodec.utcNowIso()
             )
             note.noteLock = newLock
@@ -1209,24 +1207,6 @@ public final class VaultManager: @unchecked Sendable {
     }
 
     @discardableResult
-    public func unlockNoteWithBiometrics(noteId: String) throws -> Note {
-        try synchronized {
-            _ = try requireUnlocked()
-            let note = try getNote(noteId: noteId)
-            if let lockInfo = note.noteLock, lockInfo.enabled {
-                guard lockInfo.biometricAllowed else {
-                    throw VaultError.authFailed("未允许生物识别")
-                }
-            }
-            unlockedNoteIds.insert(note.id)
-            let summary = index[note.id] ?? NoteCodec.makeNoteSummary(note: note, prevOcrText: note.syncMeta.ocrText)
-            index[note.id] = summary
-            syncFtsForNoteUnlocked(note, summary: summary, persistDocCache: true)
-            return note
-        }
-    }
-
-    @discardableResult
     public func relockNote(noteId: String) throws -> NoteSummary {
         try synchronized {
             _ = try requireUnlocked()
@@ -1242,16 +1222,14 @@ public final class VaultManager: @unchecked Sendable {
     @discardableResult
     public func removeNoteLock(
         noteId: String,
-        passcode: String = "",
-        biometricVerified: Bool = false
+        passcode: String = ""
     ) throws -> NoteSummary {
         try synchronized {
             _ = try requireUnlocked()
             var note = try getNote(noteId: noteId)
             if let lockInfo = note.noteLock, lockInfo.enabled {
-                let bioOk = biometricVerified && lockInfo.biometricAllowed
                 let passOk = !passcode.isEmpty && matchesNotePasscode(note, passcode: passcode, lockInfo: lockInfo)
-                guard bioOk || passOk else {
+                guard passOk else {
                     throw VaultError.authFailed("口令错误")
                 }
             }
