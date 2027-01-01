@@ -160,7 +160,7 @@ extension RunNoteCoreTests {
 
         let projYml = try String(contentsOf: repoRoot.appendingPathComponent("project.yml"), encoding: .utf8)
         XCTAssertTrue(projYml.contains("MARKETING_VERSION: \"5.0.1\""))
-        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50000\""))
+        XCTAssertTrue(projYml.contains("CURRENT_PROJECT_VERSION: \"50001\""))
 
         let representablesSrc = try String(
             contentsOf: repoRoot.appendingPathComponent("RunNoteApp/Sources/TextEditorRepresentables.swift"),
