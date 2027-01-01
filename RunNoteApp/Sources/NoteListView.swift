@@ -11,6 +11,7 @@ public struct NoteListView: View {
     @State private var renamingNotebook: Notebook?
     @State private var renameNotebookText: String = ""
     @State private var showEmptyTrashConfirm: Bool = false
+    @State private var showTypePicker: Bool = false
 
     public init(isSplitSidebar: Bool = false) {
         self.isSplitSidebar = isSplitSidebar
@@ -51,6 +52,9 @@ public struct NoteListView: View {
                         icon: nil,
                         tint: palette.accent
                     ) {
+                        if showTypePicker {
+                            withAnimation(.snappy(duration: 0.2)) { showTypePicker = false }
+                        }
                         if isAllActive && viewModel.filterType != nil {
                             viewModel.filterType = nil
                         }
@@ -68,6 +72,9 @@ public struct NoteListView: View {
                         icon: "star.fill",
                         tint: palette.amber
                     ) {
+                        if showTypePicker {
+                            withAnimation(.snappy(duration: 0.2)) { showTypePicker = false }
+                        }
                         viewModel.trashedOnly = false
                         viewModel.favoriteOnly.toggle()
                         if viewModel.favoriteOnly && VaultManager.isSpaceId(viewModel.selectedNotebookId) {
@@ -79,6 +86,9 @@ public struct NoteListView: View {
                     Spacer(minLength: 0)
 
                     Button {
+                        if showTypePicker {
+                            withAnimation(.snappy(duration: 0.2)) { showTypePicker = false }
+                        }
                         viewModel.trashedOnly.toggle()
                         if viewModel.trashedOnly {
                             viewModel.purgeExpiredTrashIfNeeded(force: true)
@@ -99,6 +109,11 @@ public struct NoteListView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
+
+                if showTypePicker {
+                    typeFilterInlineStrip
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
 
                 // Row 2: Destinations (Shared Spaces FIRST, then local notebooks + add)
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -550,18 +565,10 @@ public struct NoteListView: View {
     private var typeFilterMenuChip: some View {
         let activeOpt = Self.typeFilterOptions.first { $0.key == viewModel.filterType }
         let isFiltered = viewModel.filterType != nil
-        return Menu {
-            ForEach(Self.typeFilterOptions, id: \.label) { opt in
-                Button {
-                    viewModel.filterType = opt.key
-                    viewModel.refreshNotes()
-                } label: {
-                    if viewModel.filterType == opt.key {
-                        Label(opt.label, systemImage: "checkmark")
-                    } else {
-                        Label(opt.label, systemImage: opt.icon)
-                    }
-                }
+        let isHighlighted = isFiltered || showTypePicker
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                showTypePicker.toggle()
             }
         } label: {
             HStack(spacing: 4) {
@@ -571,24 +578,62 @@ public struct NoteListView: View {
                         .foregroundStyle(palette.accent)
                 }
                 Text(isFiltered ? (activeOpt?.label ?? "类型") : "类型")
-                    .font(.system(size: 12, weight: isFiltered ? .semibold : .medium))
-                    .foregroundStyle(isFiltered ? palette.accent : palette.textSecondary)
+                    .font(.system(size: 12, weight: isHighlighted ? .semibold : .medium))
+                    .foregroundStyle(isHighlighted ? palette.accent : palette.textSecondary)
                     .lineLimit(1)
-                Image(systemName: "chevron.down")
+                Image(systemName: showTypePicker ? "chevron.up" : "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(isFiltered ? palette.accent : palette.textMuted)
+                    .foregroundStyle(isHighlighted ? palette.accent : palette.textMuted)
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
             .background(isFiltered ? palette.accentSoft : palette.bgSurface, in: Capsule())
             .overlay(
                 Capsule().strokeBorder(
-                    isFiltered ? palette.accent.opacity(0.35) : palette.borderSubtle,
+                    isHighlighted ? palette.accent.opacity(0.4) : palette.borderSubtle,
                     lineWidth: 1
                 )
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private var typeFilterInlineStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Self.typeFilterOptions, id: \.label) { opt in
+                    let active = viewModel.filterType == opt.key
+                    Button {
+                        viewModel.filterType = opt.key
+                        withAnimation(.snappy(duration: 0.2)) {
+                            showTypePicker = false
+                        }
+                        viewModel.refreshNotes()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: opt.icon)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                            Text(opt.label)
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(active ? palette.accent : palette.textSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(active ? palette.accentSoft : palette.bgSurface, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                active ? palette.accent.opacity(0.4) : palette.borderSubtle,
+                                lineWidth: 1
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
+        }
     }
 
     @ViewBuilder
